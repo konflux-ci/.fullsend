@@ -1,0 +1,129 @@
+name: Manifest Check
+
+# Every manifest in the repo is validated and gated: the fleet manifest and one
+# nested manifest per team. Team manifests are authoritative for the repos they
+# list, so a repo declared twice is a hard failure.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      manifests: ${{ steps.list.outputs.manifests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(manifests/*/repos.yaml manifests/*/*/repos.yaml)
+          printf '%s\n' "${files[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))' > manifests.json
+          cat manifests.json
+          echo "manifests=$(cat manifests.json)" >> "$GITHUB_OUTPUT"
+
+  overlap:
+    name: manifest-overlap
+    needs: discover
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject repos declared in more than one manifest
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bash hack/check-manifest-overlap.sh manifests/*/repos.yaml manifests/*/*/repos.yaml
+
+  validate:
+    name: validate-manifest (${{ matrix.manifest }})
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: ${{ fromJSON(needs.discover.outputs.manifests) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build installer and validator from the manifest's fullsend_ref
+        run: |
+          set -euo pipefail
+          bash hack/build-fullsend.sh "$RUNNER_TEMP/fullsend-bin" "${{ matrix.manifest }}"
+          echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
+
+      - name: Validate manifest
+        run: |
+          set -euo pipefail
+          validate-manifest "${{ matrix.manifest }}"
+
+  status:
+    name: status-gate (${{ matrix.manifest }})
+    needs: [discover, validate]
+    # Fork PRs never receive the App private key; they get validation only.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: ${{ fromJSON(needs.discover.outputs.manifests) }}
+    steps:
+      # Privileged checks run tooling from the reviewed base branch, not the PR head.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        if: github.event_name != 'pull_request'
+        with:
+          persist-credentials: false
+
+      - name: Build trusted CLI
+        run: |
+          set -euo pipefail
+          if [[ -d trusted ]]; then
+            bash trusted/hack/build-fullsend.sh "$RUNNER_TEMP/fullsend-bin" "trusted/${{ matrix.manifest }}"
+          else
+            bash hack/build-fullsend.sh "$RUNNER_TEMP/fullsend-bin" "${{ matrix.manifest }}"
+          fi
+          echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
+
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.KONFLUX_CI_SYNC_APP_ID }}
+          private-key: ${{ secrets.KONFLUX_CI_SYNC_PRIVATE_KEY }}
+          owner: konflux-ci
+
+      # Fail closed: 0 = converged, non-zero = drift or could-not-check. Either
+      # way the merge is blocked until the drift is repaired or the entry is
+      # corrected. Convergence itself is a human act (see apply.yml).
+      - name: repos status
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          fullsend repos status -f "${{ matrix.manifest }}" 2>&1 | tee "status-$(echo '${{ matrix.manifest }}' | tr '/' '_').log"

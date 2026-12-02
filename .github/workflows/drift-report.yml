@@ -1,0 +1,84 @@
+name: Drift Report
+
+# Read-only reporting. This job never converges anything: it opens or updates one
+# tracking issue per manifest so drift is visible between merges.
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: drift-report
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      manifests: ${{ steps.list.outputs.manifests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(manifests/*/repos.yaml manifests/*/*/repos.yaml)
+          printf '%s\n' "${files[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))' > manifests.json
+          echo "manifests=$(cat manifests.json)" >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: ${{ fromJSON(needs.discover.outputs.manifests) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build installer from the manifest's fullsend_ref
+        run: |
+          set -euo pipefail
+          bash hack/build-fullsend.sh "$RUNNER_TEMP/fullsend-bin" "${{ matrix.manifest }}"
+          echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
+
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.KONFLUX_CI_SYNC_APP_ID }}
+          private-key: ${{ secrets.KONFLUX_CI_SYNC_PRIVATE_KEY }}
+          owner: konflux-ci
+
+      - name: Collect status
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -o pipefail
+          fullsend repos status -f "${{ matrix.manifest }}" > status.txt 2>&1 || true
+          cat status.txt
+
+      - name: Maintain tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ matrix.manifest }}
+        run: |
+          set -euo pipefail
+          title="fullsend drift: ${MANIFEST}"
+          body=$(printf 'Status of `%s` as of %s.\n\n```\n%s\n```\n' \
+            "${MANIFEST}" "$(date -u +%FT%TZ)" "$(cat status.txt)")
+          number=$(gh issue list --state open --label fullsend-drift --search "${title} in:title" --json number --jq '.[0].number // ""')
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" --body "$body" >/dev/null
+            echo "Updated issue #$number"
+          else
+            gh issue create --title "$title" --label fullsend-drift --body "$body"
+          fi
