@@ -16,29 +16,41 @@ manifest edit here, reviewed as a pull request.
 | `manifests/konflux-ci/repos.yaml` | Declared repositories for the org. The only place fleet configuration is edited. |
 | `hack/build-fullsend.sh` | Builds the `fullsend` CLI and `validate-manifest` from the manifest's own `github.fullsend_ref`. |
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
-| `.github/workflows/manifest-check.yml` | Required `validate` job; `status-gate` fails the merge on drift. |
-| `.github/workflows/drift-report.yml` | Nightly read-only status, maintained as one `fullsend-drift` issue per org. |
-| `.github/workflows/apply.yml` | Human-triggered convergence. Previews by default, never uses `--direct`. |
+| `.github/workflows/manifest-check.yml` | `manifest-overlap` and `validate-manifest (<manifest>)` on every pull request. No credential, so fork pull requests are checked the same way. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
 ## What runs, and when
 
-- **On every PR and merge queue entry:** the manifest is validated with the
-  pinned CLI, and `repos status` runs against the org. Any drift fails the
-  merge. Fork PRs get validation only, because they cannot read the App key.
-- **Nightly:** `repos status` per org, written into one `fullsend-drift` issue
-  per org. The job never converges anything.
-- **On demand:** `Apply Manifest` converges one org. `dry_run` defaults to
-  `true`; setting it to `false` requires approval on the
-  `fullsend-apply-<org>` environment.
+- **On every pull request and merge queue entry:** `manifest-overlap` rejects a
+  repository declared in two manifests, and `validate-manifest` parses each
+  manifest with a validator built from that manifest's own `fullsend_ref`.
+- **Nothing else yet.** There is no drift check, no nightly job and no apply
+  workflow in this repository.
+
+## Not here yet
+
+The rest of the loop lands one ticket at a time. None of it is implied by what
+is committed today:
+
+| gap | ticket |
+|---|---|
+| `status-gate`: change-scoped drift check on a pull request | KFLUXDP-1461 |
+| `Apply Manifest`: install on merge, opening pull requests in the targets | KFLUXDP-1462 |
+| Nightly drift issues, one per repo, closed on converge | KFLUXDP-1463 |
+| One fleet pin and one CLI per pipeline | KFLUXDP-1460 |
+| Bump automation with release notes | KFLUXDP-1465 |
+| Declared expected-drift beside a manifest | KFLUXDP-1468 |
 
 ## Converging a change
 
-1. Merge the manifest PR. Its `status-gate` must be green, which means the
-   fleet is already converged with the *old* manifest.
-2. Run **Apply Manifest** for that org with `dry_run: true` and read the log.
-3. Re-run with `dry_run: false`. Scaffold changes arrive as pull requests in
-   each managed repository and take effect when those merge.
+Until apply lands (KFLUXDP-1462), convergence is manual:
+
+1. Merge the manifest pull request. Only shape and uniqueness are checked, so a
+   merge does not mean the fleet matches the manifest.
+2. Run `fullsend repos install -f manifests/konflux-ci/repos.yaml` locally, with
+   a token that can write the targets, then `repos status` to confirm.
+3. Scaffold changes arrive as pull requests in each managed repository and take
+   effect when those merge.
 
 The pin lives in each manifest (`github.fullsend_ref`). Bump it in a commit of
 its own: every job builds its tooling from that ref, so a bad pin fails at

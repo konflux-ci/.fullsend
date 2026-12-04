@@ -6,6 +6,13 @@ is removed from fullsend (per-org installation is gone; `repos migrate` was
 removed with it). Converting means standing up the manifest plane above and
 decommissioning the old one, in this order.
 
+> **Where this stands.** The manifest plane landed with validation only: overlap
+> and `validate-manifest` run on every pull request. The drift check, the nightly
+> report and the apply workflow are not in the repository yet — they are tracked
+> as KFLUXDP-1461, KFLUXDP-1463 and KFLUXDP-1462 under KFLUXDP-1459. Where this
+> document names one of those, it describes the target, and the ticket is the
+> source of truth for how it works.
+
 ## 0. Prerequisites
 
 - **A GitHub App** installed on `konflux-ci`, with repository permissions
