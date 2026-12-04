@@ -73,3 +73,20 @@ jobs:
         run: |
           set -euo pipefail
           validate-manifest "${{ matrix.manifest }}"
+
+  # One stable name to require. `validate` is a matrix, so its checks carry a
+  # per-manifest name and a manifest added later would not be required by
+  # branch protection. This job turns every manifest check into a single
+  # verdict; `if: always()` keeps it running when a dependency fails, so a
+  # skipped job cannot be mistaken for a passed one.
+  valid:
+    name: manifest-valid
+    needs: [overlap, validate]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail if any manifest check failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - name: Report
+        run: echo "manifest-overlap and every validate-manifest job passed"
