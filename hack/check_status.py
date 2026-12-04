@@ -22,7 +22,9 @@ and does not block:
   config.inference.project, config.inference.wif_provider
   config.tracker, config.create_issues
   an agents entry differing only in enabled, runtime, model, effort,
-  subagents or trigger (the switch and its tuning)
+  subagents or trigger (the switch and its tuning), or, for the review
+  agent, in REVIEW_FINDING_SEVERITY_THRESHOLD under harness.env.runner or
+  harness.env.sandbox
 
 Drift on a new entry blocks unless the entry is also not installed and every
 drifted field is one a first install creates (FIRST_INSTALL_FIELDS). Comments,
@@ -86,8 +88,15 @@ AGENT_TUNING_FIELDS = (
     "trigger",
 )
 
+# The review agent's severity threshold is a documented per-agent tuning
+# variable, so adding or changing it is the same routine edit as the switch.
+REVIEW_AGENT = "review"
+REVIEW_SEVERITY_THRESHOLD = "REVIEW_FINDING_SEVERITY_THRESHOLD"
+
 # Drift fields that a first install creates, so a new entry cannot have drifted
-# from them. Any other drift can exist before install and is not repaired by it.
+# from them (ADR 0024). `protected-ref-pipeline` is GitLab-only, and the pinned
+# CLI already withholds it from a not-installed row; it stays listed so a
+# regression to the pre-#9705 behaviour cannot deadlock a first install.
 FIRST_INSTALL_FIELDS = ("protected-ref-pipeline",)
 
 
@@ -224,12 +233,56 @@ def attach_rows(rows, declared, label):
         )
 
 
+def scrub_review_harness(harness):
+    """Drop the review agent's severity threshold and the empty maps it leaves.
+
+    The threshold sits under harness.env.runner and harness.env.sandbox; an
+    edit that only adds it leaves otherwise empty maps, which must compare
+    equal to no block at all. Every other harness field still counts.
+    """
+    harness = dict(harness)
+    env = harness.get("env")
+    if isinstance(env, dict):
+        env = dict(env)
+        for scope in ("runner", "sandbox"):
+            block = env.get(scope)
+            if not isinstance(block, dict):
+                continue
+            block = {
+                key: value
+                for key, value in block.items()
+                if key != REVIEW_SEVERITY_THRESHOLD
+            }
+            if block:
+                env[scope] = block
+            else:
+                del env[scope]
+        if env:
+            harness["env"] = env
+        else:
+            del harness["env"]
+    return harness
+
+
 def scrub_agent(agent):
     if not isinstance(agent, dict):
         return agent
-    return {
+    agent = {
         key: value for key, value in agent.items() if key not in AGENT_TUNING_FIELDS
     }
+    name = agent.get("name")
+    harness = agent.get("harness")
+    if (
+        isinstance(name, str)
+        and name.lower() == REVIEW_AGENT
+        and isinstance(harness, dict)
+    ):
+        harness = scrub_review_harness(harness)
+        if harness:
+            agent["harness"] = harness
+        else:
+            del agent["harness"]
+    return agent
 
 
 def scrub_config(config):
