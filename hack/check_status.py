@@ -27,7 +27,9 @@ and does not block:
   harness.env.sandbox
 
 Drift on a new entry blocks unless the entry is also not installed and every
-drifted field is one a first install creates (FIRST_INSTALL_FIELDS). Comments,
+drifted field is one a first install creates for its forge: GitLab's
+protected-ref-pipeline, and no GitHub field today, because everything GitHub
+reports before an install is drift an install will not repair. Comments,
 formatting and key order are not a change: both revisions are compared as
 parsed documents.
 
@@ -93,11 +95,14 @@ AGENT_TUNING_FIELDS = (
 REVIEW_AGENT = "review"
 REVIEW_SEVERITY_THRESHOLD = "REVIEW_FINDING_SEVERITY_THRESHOLD"
 
-# Drift fields that a first install creates, so a new entry cannot have drifted
-# from them (ADR 0024). `protected-ref-pipeline` is GitLab-only, and the pinned
-# CLI already withholds it from a not-installed row; it stays listed so a
-# regression to the pre-#9705 behaviour cannot deadlock a first install.
-FIRST_INSTALL_FIELDS = ("protected-ref-pipeline",)
+# Drift fields that a first install creates, by forge (ADR 0024). Only GitLab
+# has one: `protected-ref-pipeline`, where install mints the poller before it
+# can grant access. No GitHub field exists only because of an install; every
+# drift GitHub reports before one is drift install will not repair, so a
+# GitHub entry gets no exemption.
+FIRST_INSTALL_FIELDS = {
+    "gitlab": ("protected-ref-pipeline",),
+}
 
 
 class CannotCheck(Exception):
@@ -353,8 +358,9 @@ def state_of(row):
     return "installed"
 
 
-def first_install_drift_only(fields):
-    return all(field in FIRST_INSTALL_FIELDS for field in fields)
+def first_install_drift_only(fields, forge):
+    allowed = FIRST_INSTALL_FIELDS.get(forge, ())
+    return all(field in allowed for field in fields)
 
 
 def classify(head_text, base_text, payload_text):
@@ -418,7 +424,7 @@ def classify(head_text, base_text, payload_text):
             if (
                 is_new
                 and not row["installed"]
-                and first_install_drift_only(row["fields"])
+                and first_install_drift_only(row["fields"], forge)
             ):
                 notes.append(
                     f"note: {name} has drifted on fields its first install creates; "
