@@ -9,15 +9,24 @@ written: this is the decision half of apply-on-merge.
 usage:
   plan_apply.py BASE_DIR HEAD_DIR
 
+`build_plan(base_docs, head_docs)` makes the same decision over the two
+parsed manifest sets -- {path relative to the revision: document} -- so a
+caller that has already parsed them can skip the filesystem.
+
 Every `repos.yaml` under a revision, at any depth, is one manifest. A
 repository is identified by its `name` and may be declared only once across
 all the manifests of one revision.
 
 A repository is planned when it appears in only one revision, when the
-manifest that declares it differs, or when its declaration changed. A move
-between the fleet manifest and a team manifest is one change, never an
-unrelated removal plus addition. Declarations are compared as parsed
-documents, so a comment-only or formatting-only edit is not a change.
+manifest that declares it differs, or when its declaration changed.
+Declarations are compared as parsed documents, so a comment-only or
+formatting-only edit is not a change.
+
+A move between manifests is one record and one install. The manifest is what
+renders a repository, and a manifest's own settings -- the pin, the mint URL
+-- take part in that render, so the plan does not assume the bytes are the
+same after a move. When the declaration did not change the install is
+idempotent and opens nothing.
 
 Output: one JSON object on stdout.
 
@@ -68,6 +77,7 @@ import argparse
 import json
 import os
 import sys
+from typing import NamedTuple
 
 import yaml
 
@@ -100,65 +110,67 @@ class CannotPlan(Exception):
     """An input the planner will not judge. Always exit 2, never a plan."""
 
 
-def manifest_paths(root, label):
-    """Every manifest file under one revision, named relative to its root."""
+class Declared(NamedTuple):
+    """Where one revision declares a repository, and what it declares."""
+
+    manifest: str
+    entry: dict
+
+
+def read_revision(root, label):
+    """Every manifest under one revision, parsed, keyed by relative path."""
     if not os.path.isdir(root):
         raise CannotPlan(f"{label} is not a directory: {root}")
-    found = []
+    docs = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        if MANIFEST_NAME in filenames:
-            path = os.path.join(dirpath, MANIFEST_NAME)
-            found.append(os.path.relpath(path, root).replace(os.sep, "/"))
-    if not found:
-        raise CannotPlan(f"{label} holds no {MANIFEST_NAME}: {root}")
-    return sorted(found)
-
-
-def manifest_entries(text, where):
-    """The (name, entry) pairs a manifest declares, in file order."""
-    try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise CannotPlan(f"{where} does not parse as YAML: {exc}")
-    if not isinstance(doc, dict):
-        raise CannotPlan(f"{where} is not a YAML mapping")
-    entries = []
-    for forge in FORGES:
-        section = doc.get(forge)
-        if section is None:
+        if MANIFEST_NAME not in filenames:
             continue
-        if not isinstance(section, dict):
-            raise CannotPlan(f"{where}: {forge} is not a mapping")
-        repos = section.get("repos")
-        if repos is None:
-            continue
-        if not isinstance(repos, list):
-            raise CannotPlan(f"{where}: {forge}.repos is not a list")
-        for entry in repos:
-            name = entry.get("name") if isinstance(entry, dict) else None
-            if not isinstance(name, str) or not name:
-                raise CannotPlan(f"{where}: a {forge}.repos entry has no name")
-            entries.append((name, entry))
-    return entries
-
-
-def load_revision(root, label):
-    """Map each repository declared in a revision to (manifest, entry)."""
-    declared = {}
-    for rel in manifest_paths(root, label):
-        where = f"{label}/{rel}"
+        path = os.path.join(dirpath, MANIFEST_NAME)
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
         try:
-            with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 text = fh.read()
         except OSError as exc:
-            raise CannotPlan(f"{where}: cannot read: {exc}")
-        for name, entry in manifest_entries(text, where):
-            if name in declared:
-                raise CannotPlan(
-                    f"{name} is declared twice: {declared[name][0]} and {rel}"
-                )
-            declared[name] = (rel, entry)
+            raise CannotPlan(f"{label}/{rel}: cannot read: {exc}")
+        try:
+            docs[rel] = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise CannotPlan(f"{label}/{rel} does not parse as YAML: {exc}")
+    if not docs:
+        raise CannotPlan(f"{label} holds no {MANIFEST_NAME}: {root}")
+    return docs
+
+
+def declared_entries(docs):
+    """Map each repository one revision declares to where and to what."""
+    declared = {}
+    for rel in sorted(docs):
+        doc = docs[rel]
+        if not isinstance(doc, dict):
+            raise CannotPlan(f"{rel} is not a YAML mapping")
+        for forge in FORGES:
+            section = doc.get(forge)
+            if section is None:
+                continue
+            if not isinstance(section, dict):
+                raise CannotPlan(f"{rel}: {forge} is not a mapping")
+            repos = section.get("repos")
+            if repos is None:
+                continue
+            if not isinstance(repos, list):
+                raise CannotPlan(f"{rel}: {forge}.repos is not a list")
+            for entry in repos:
+                name = entry.get("name") if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name:
+                    raise CannotPlan(
+                        f"{rel}: a {forge}.repos entry has no name"
+                    )
+                if name in declared:
+                    raise CannotPlan(
+                        f"{name} is declared twice: "
+                        f"{declared[name].manifest} and {rel}"
+                    )
+                declared[name] = Declared(rel, entry)
     return declared
 
 
@@ -184,37 +196,35 @@ def is_repaired(path):
     )
 
 
-def plan_repositories(base, head):
-    """The records one change produces, sorted by repository name."""
-    records = []
-    for name in sorted(set(base) | set(head)):
-        before = base.get(name)
-        after = head.get(name)
-        record = {"name": name}
-        if before is None:
-            record.update(
-                change="added", manifest=after[0], manifest_before=None
-            )
-        elif after is None:
-            record.update(
-                change="removed",
-                manifest=None,
-                manifest_before=before[0],
-            )
-        else:
-            fields = changed_fields(before[1], after[1])
-            if before[0] == after[0] and not fields:
-                continue
-            record.update(
-                change="moved" if before[0] != after[0] else "updated",
-                manifest=after[0],
-                manifest_before=before[0],
-            )
-            if fields:
-                record["fields"] = fields
-                record["repaired_only"] = all(is_repaired(f) for f in fields)
-        records.append(record)
-    return records
+def plan_one(name, before, after):
+    """The record for one repository, or None when nothing about it changed."""
+    if before is None:
+        return {
+            "name": name,
+            "change": "added",
+            "manifest": after.manifest,
+            "manifest_before": None,
+        }
+    if after is None:
+        return {
+            "name": name,
+            "change": "removed",
+            "manifest": None,
+            "manifest_before": before.manifest,
+        }
+    fields = changed_fields(before.entry, after.entry)
+    if before.manifest == after.manifest and not fields:
+        return None
+    record = {
+        "name": name,
+        "change": "moved" if before.manifest != after.manifest else "updated",
+        "manifest": after.manifest,
+        "manifest_before": before.manifest,
+    }
+    if fields:
+        record["fields"] = fields
+        record["repaired_only"] = all(is_repaired(f) for f in fields)
+    return record
 
 
 def summarize(records):
@@ -231,20 +241,31 @@ def summarize(records):
     return f"{len(records)} {noun}: {detail}; {to_install} to install"
 
 
+def build_plan(base_docs, head_docs):
+    """The plan for one change: its records and their summary."""
+    base = declared_entries(base_docs)
+    head = declared_entries(head_docs)
+    records = []
+    for name in sorted(set(base) | set(head)):
+        record = plan_one(name, base.get(name), head.get(name))
+        if record is not None:
+            records.append(record)
+    return {"repositories": records, "summary": summarize(records)}
+
+
 def main(argv):
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("base", help="base revision of the manifests")
     parser.add_argument("head", help="head revision of the manifests")
     args = parser.parse_args(argv)
     try:
-        base = load_revision(args.base, "base")
-        head = load_revision(args.head, "head")
+        plan = build_plan(
+            read_revision(args.base, "base"), read_revision(args.head, "head")
+        )
     except CannotPlan as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CANNOT_PLAN
-    records = plan_repositories(base, head)
-    plan_doc = {"repositories": records, "summary": summarize(records)}
-    print(json.dumps(plan_doc, indent=2))
+    print(json.dumps(plan, indent=2))
     return EXIT_PLANNED
 
 
