@@ -1,0 +1,172 @@
+"""Tests for the change-scoped status gate.
+
+Every rule is a fixture under fixtures/status/<case>/: the base revision (or
+its absence), the head revision, the repos status payload, and the expected
+exit status and problem lines. The cases listed in REQUIRED are the ones the
+ticket names; the rest pin down rules those cases depend on.
+
+The classifier is pure text in, verdict out, so nothing here touches the
+network or the fullsend CLI.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HACK)
+
+import check_status as cs  # noqa: E402
+
+SCRIPT = os.path.join(HACK, "check_status.py")
+FIXTURES = os.path.join(HACK, "tests", "fixtures", "status")
+
+REQUIRED = {
+    "pin-only-drift",
+    "tracker-only-drift",
+    "agent-toggle-drift",
+    "comment-only",
+    "formatting-only",
+    "unrelated-entry-drift",
+    "new-entry-not-installed",
+    "new-entry-erroring",
+    "new-entry-first-install-drift",
+    "existing-not-installed",
+    "existing-erroring",
+    "unparseable-base",
+    "unparseable-head",
+    "unparseable-payload",
+    "missing-from-payload",
+}
+
+
+def cases():
+    return sorted(
+        name
+        for name in os.listdir(FIXTURES)
+        if os.path.isdir(os.path.join(FIXTURES, name))
+    )
+
+
+def run_case(name):
+    path = os.path.join(FIXTURES, name)
+    args = [
+        sys.executable,
+        "-B",
+        SCRIPT,
+        "--manifest",
+        os.path.join(path, "head.yaml"),
+        "--json",
+        os.path.join(path, "status.json"),
+    ]
+    base = os.path.join(path, "base.yaml")
+    if os.path.exists(base):
+        args += ["--base", base]
+    else:
+        args += ["--base-absent"]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def expected(name):
+    with open(os.path.join(FIXTURES, name, "expected.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def problem_lines(stdout):
+    return [line for line in stdout.splitlines() if line.startswith("problem: ")]
+
+
+class FixtureTests(unittest.TestCase):
+    def test_the_ticket_s_named_cases_have_fixtures(self):
+        self.assertEqual(REQUIRED - set(cases()), set())
+
+    def test_every_case(self):
+        for name in cases():
+            with self.subTest(case=name):
+                want = expected(name)
+                out = run_case(name)
+                self.assertEqual(
+                    out.returncode,
+                    want["exit"],
+                    out.stdout + out.stderr,
+                )
+                self.assertEqual(problem_lines(out.stdout), want["problems"])
+                if want["exit"] == cs.EXIT_CANNOT_CHECK:
+                    self.assertNotIn("verdict:", out.stdout)
+                    self.assertIn("error:", out.stderr)
+                    if "error" in want:
+                        self.assertIn(want["error"], out.stderr)
+                    continue
+                verdict = "verdict: fail" if want["exit"] else "verdict: pass"
+                self.assertEqual(out.stdout.splitlines()[-1], verdict)
+
+    def test_every_case_renders_its_payload_rows(self):
+        for name in cases():
+            with self.subTest(case=name):
+                path = os.path.join(FIXTURES, name)
+                try:
+                    status_path = os.path.join(path, "status.json")
+                    with open(status_path, encoding="utf-8") as fh:
+                        payload = json.load(fh)
+                except json.JSONDecodeError:
+                    continue
+                if expected(name)["exit"] == cs.EXIT_CANNOT_CHECK:
+                    continue
+                out = run_case(name)
+                self.assertIn("repo", out.stdout)
+                for row in payload["repos"]:
+                    self.assertIn(f"{row['owner']}/{row['repo']}", out.stdout)
+
+
+class RuleTests(unittest.TestCase):
+    """The rules fixtures cannot express without a lot of duplicated YAML."""
+
+    def test_a_glob_entry_is_covered_by_the_repositories_it_matches(self):
+        head = (
+            "version: 1\n"
+            "github:\n"
+            "  repos:\n"
+            "    - name: konflux-ci/*\n"
+        )
+        payload = json.dumps(
+            {"repos": [{"owner": "konflux-ci", "repo": "one", "installed": True}]}
+        )
+        rendered, notes, problems = cs.classify(head, head, payload)
+        self.assertEqual(problems, [])
+        self.assertEqual(rendered, [("konflux-ci/one", "installed", "-")])
+
+    def test_a_star_does_not_cross_a_slash(self):
+        self.assertTrue(cs.name_matches("konflux-ci/*", "konflux-ci/one"))
+        self.assertFalse(cs.name_matches("konflux-ci/*", "konflux-ci/team/one"))
+
+    def test_a_payload_row_the_manifest_does_not_declare_fails_closed(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        payload = json.dumps(
+            {"repos": [{"owner": "other", "repo": "two", "installed": True}]}
+        )
+        with self.assertRaises(cs.CannotCheck):
+            cs.classify(head, head, payload)
+
+    def test_a_payload_with_null_drifts_is_no_drift(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "drifts": None,
+                    }
+                ]
+            }
+        )
+        rendered, notes, problems = cs.classify(head, head, payload)
+        self.assertEqual(rendered, [("konflux-ci/one", "installed", "-")])
+        self.assertEqual(problems, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true
+    },
+    {
+      "owner": "konflux-ci",
+      "repo": "two",
+      "installed": true,
+      "drifts": [
+        {
+          "field": ".github/workflows/fullsend.yml",
+          "expected": "x",
+          "actual": "y"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total": 2,
+    "installed": 2,
+    "not_installed": 0,
+    "drifted": 1,
+    "errored": 0
+  }
+}
