@@ -79,8 +79,8 @@ jobs:
   # branch protection. This job turns every manifest check into a single
   # verdict; `if: always()` keeps it running when a dependency fails, so a
   # skipped job cannot be mistaken for a passed one.
-  valid:
-    name: manifest-valid
+  checked:
+    name: manifests-checked
     needs: [overlap, validate]
     if: always()
     runs-on: ubuntu-24.04

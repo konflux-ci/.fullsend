@@ -16,7 +16,7 @@ manifest edit here, reviewed as a pull request.
 | `manifests/konflux-ci/repos.yaml` | Declared repositories for the org. The only place fleet configuration is edited. |
 | `hack/build-fullsend.sh` | Builds the `fullsend` CLI and `validate-manifest` from the manifest's own `github.fullsend_ref`. |
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
-| `.github/workflows/manifest-check.yml` | `manifest-overlap` and `validate-manifest (<manifest>)` on every pull request, reported as one `manifest-valid` check. No credential, so fork pull requests are checked the same way. |
+| `.github/workflows/manifest-check.yml` | `manifest-overlap` and `validate-manifest (<manifest>)` on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
 ## What runs, and when
@@ -24,7 +24,7 @@ manifest edit here, reviewed as a pull request.
 - **On every pull request and merge queue entry:** `manifest-overlap` rejects a
   repository declared in two manifests, and `validate-manifest` parses each
   manifest with a validator built from that manifest's own `fullsend_ref`.
-  Both are rolled up into `manifest-valid`, which is the name to require: the
+  Both are rolled up into `manifests-checked`, which is the name to require: the
   matrix gives each manifest its own `validate-manifest (...)` check, so
   requiring those by name would leave a manifest added later unrequired.
 - **Nothing else yet.** There is no drift check, no nightly job and no apply
