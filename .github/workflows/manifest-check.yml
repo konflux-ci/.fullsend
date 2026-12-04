@@ -35,6 +35,43 @@ jobs:
           cat manifests.json
           echo "manifests=$(cat manifests.json)" >> "$GITHUB_OUTPUT"
 
+  # The fleet runs one Fullsend release, so the pipeline builds one CLI from the
+  # pin and the validate jobs download this artifact. A pin that does not
+  # resolve to a release commit fails here, before any manifest is judged.
+  pin:
+    name: fleet-pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test the pin checks
+        run: python3 -B -m unittest discover -s hack/tests
+
+      - name: Build installer and validator once from the fleet pin
+        id: build
+        run: |
+          set -euo pipefail
+          bash hack/build-fullsend.sh --pin "$RUNNER_TEMP/fullsend-bin" fullsend.pin
+          echo "tag=$(cat "$RUNNER_TEMP/fullsend-bin/fullsend-source-ref")" >> "$GITHUB_OUTPUT"
+          echo "commit=$(cat "$RUNNER_TEMP/fullsend-bin/fullsend-source-revision")" >> "$GITHUB_OUTPUT"
+
+      - name: Check rendered reusable-workflow refs against the pin
+        run: |
+          set -euo pipefail
+          python3 hack/check_fleet_pin.py refs \
+            --tag "${{ steps.build.outputs.tag }}" \
+            --commit "${{ steps.build.outputs.commit }}" \
+            .github
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fullsend-bin
+          path: ${{ runner.temp }}/fullsend-bin
+          retention-days: 1
+
   overlap:
     name: manifest-overlap
     needs: discover
@@ -51,7 +88,7 @@ jobs:
 
   validate:
     name: validate-manifest (${{ matrix.manifest }})
-    needs: discover
+    needs: [discover, pin]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -63,11 +100,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build installer and validator from the manifest's fullsend_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: fullsend-bin
+          path: ${{ runner.temp }}/fullsend-bin
+      - name: Put the shared CLI on PATH
         run: |
           set -euo pipefail
-          bash hack/build-fullsend.sh "$RUNNER_TEMP/fullsend-bin" "${{ matrix.manifest }}"
+          chmod +x "$RUNNER_TEMP"/fullsend-bin/fullsend \
+            "$RUNNER_TEMP"/fullsend-bin/validate-manifest
           echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
+
+      - name: Fail a manifest whose pin differs from the fleet pin
+        run: |
+          set -euo pipefail
+          python3 hack/check_fleet_pin.py manifest fullsend.pin "${{ matrix.manifest }}"
 
       - name: Validate manifest
         run: |
@@ -81,7 +128,7 @@ jobs:
   # skipped job cannot be mistaken for a passed one.
   checked:
     name: manifests-checked
-    needs: [overlap, validate]
+    needs: [pin, overlap, validate]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -89,4 +136,4 @@ jobs:
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
       - name: Report
-        run: echo "manifest-overlap and every validate-manifest job passed"
+        run: echo "fleet-pin, manifest-overlap and every validate-manifest job passed"
