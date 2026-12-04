@@ -79,7 +79,7 @@ def problem_lines(stdout):
 
 
 class FixtureTests(unittest.TestCase):
-    def test_the_ticket_s_named_cases_have_fixtures(self):
+    def test_named_cases_have_fixtures(self):
         self.assertEqual(REQUIRED - set(cases()), set())
 
     def test_every_case(self):
@@ -133,13 +133,26 @@ class RuleTests(unittest.TestCase):
         payload = json.dumps(
             {"repos": [{"owner": "konflux-ci", "repo": "one", "installed": True}]}
         )
-        rendered, notes, problems = cs.classify(head, head, payload)
-        self.assertEqual(problems, [])
-        self.assertEqual(rendered, [("konflux-ci/one", "installed", "-")])
+        report = cs.classify(head, head, payload)
+        self.assertEqual(report.problems, [])
+        self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
 
-    def test_a_star_does_not_cross_a_slash(self):
-        self.assertTrue(cs.name_matches("konflux-ci/*", "konflux-ci/one"))
-        self.assertFalse(cs.name_matches("konflux-ci/*", "konflux-ci/team/one"))
+    def test_a_star_does_not_cover_a_deeper_name(self):
+        head = (
+            "version: 1\n"
+            "github:\n"
+            "  repos:\n"
+            "    - name: konflux-ci/*\n"
+        )
+        payload = json.dumps(
+            {
+                "repos": [
+                    {"owner": "konflux-ci", "repo": "team/one", "installed": True}
+                ]
+            }
+        )
+        with self.assertRaises(cs.CannotCheck):
+            cs.classify(head, head, payload)
 
     def test_a_payload_row_the_manifest_does_not_declare_fails_closed(self):
         head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
@@ -148,6 +161,22 @@ class RuleTests(unittest.TestCase):
         )
         with self.assertRaises(cs.CannotCheck):
             cs.classify(head, head, payload)
+
+    def test_the_report_carries_its_verdict_and_exit_status(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        passing = json.dumps(
+            {"repos": [{"owner": "konflux-ci", "repo": "one", "installed": True}]}
+        )
+        failing = json.dumps(
+            {"repos": [{"owner": "konflux-ci", "repo": "one", "installed": False}]}
+        )
+        report = cs.classify(head, head, passing)
+        self.assertEqual(report.verdict, "pass")
+        self.assertEqual(report.exit_status, cs.EXIT_PASS)
+        self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
+        report = cs.classify(head, head, failing)
+        self.assertEqual(report.verdict, "fail")
+        self.assertEqual(report.exit_status, cs.EXIT_FAIL)
 
     def test_a_payload_with_null_drifts_is_no_drift(self):
         head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
@@ -163,9 +192,9 @@ class RuleTests(unittest.TestCase):
                 ]
             }
         )
-        rendered, notes, problems = cs.classify(head, head, payload)
-        self.assertEqual(rendered, [("konflux-ci/one", "installed", "-")])
-        self.assertEqual(problems, [])
+        report = cs.classify(head, head, payload)
+        self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
+        self.assertEqual(report.problems, [])
 
 
 if __name__ == "__main__":

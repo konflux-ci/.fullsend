@@ -18,9 +18,4 @@ github:
                     allowed_targets:
                         repos:
                             - konflux-ci/one
-            tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/one
                             - fullsend-ai/fullsend

@@ -20,7 +20,7 @@ and does not block:
 
   fullsend_ref, agent_runner_tags, control_runner_tags, runner_tags
   config.inference.project, config.inference.wif_provider
-  config.tracker, config.create_issues
+  a repo entry's config.tracker and config.create_issues
   an agents entry differing only in enabled, runtime, model, effort,
   subagents or trigger (the switch and its tuning), or, for the review
   agent, in REVIEW_FINDING_SEVERITY_THRESHOLD under harness.env.runner or
@@ -44,7 +44,13 @@ Assumed status payload (internal/repos/status.go, pinned release):
       "drifts": [{"field": "...", "expected": "...", "actual": "...",
                   "detail": "..."}],
       "error": "...",
-      "config_compatibility": "...", "gitlab_roles_*": "..."
+      "config_compatibility": "...",
+      "config_compatibility_reason": "...", "config_schema_ref": "...",
+      "gitlab_roles_ready": true, "gitlab_roles_partial": false,
+      "gitlab_role_diagnostics": ["..."],
+      "gitlab_service_accounts": [{"..."}],
+      "gitlab_trigger_account": {"..."}, "gitlab_webhook": {"..."},
+      "gitlab_unrelated_ci_work": ["..."]
     }],
     "summary": {"total": 0, "installed": 0, "not_installed": 0,
                 "drifted": 0, "errored": 0},
@@ -63,6 +69,7 @@ import argparse
 import fnmatch
 import json
 import sys
+from typing import NamedTuple
 
 import yaml
 
@@ -109,6 +116,22 @@ class CannotCheck(Exception):
     """An input this classifier cannot judge. Always exit 2, never a pass."""
 
 
+class Report(NamedTuple):
+    """What the classifier returns: the table rows, notes, problems, verdict."""
+
+    table: list
+    notes: list
+    problems: list
+
+    @property
+    def verdict(self):
+        return "fail" if self.problems else "pass"
+
+    @property
+    def exit_status(self):
+        return EXIT_FAIL if self.problems else EXIT_PASS
+
+
 def parse_manifest(text, label):
     try:
         doc = yaml.safe_load(text)
@@ -134,11 +157,11 @@ def declared_entries(doc, label):
         if not isinstance(repos, list):
             raise CannotCheck(f"{label}: {forge}.repos is not a list")
         for entry in repos:
-            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
-                raise CannotCheck(f"{label}: {forge}.repos has an entry without a name")
-            name = entry["name"]
-            if not name:
-                raise CannotCheck(f"{label}: {forge}.repos has an entry without a name")
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not name:
+                raise CannotCheck(
+                    f"{label}: {forge}.repos has an entry without a name"
+                )
             if name in entries:
                 raise CannotCheck(f"{label} declares {name} more than once")
             entries[name] = (forge, entry)
@@ -159,9 +182,12 @@ def parse_payload(text):
             raise CannotCheck(f"status payload entry {index} is not an object")
         owner = row.get("owner")
         repo = row.get("repo")
-        if not isinstance(owner, str) or not owner:
-            raise CannotCheck(f"status payload entry {index} names no repository")
-        if not isinstance(repo, str) or not repo:
+        if not (
+            isinstance(owner, str)
+            and owner
+            and isinstance(repo, str)
+            and repo
+        ):
             raise CannotCheck(f"status payload entry {index} names no repository")
         name = f"{owner}/{repo}"
         installed = row.get("installed")
@@ -181,15 +207,12 @@ def parse_payload(text):
             )
         fields = []
         for drift in drifts:
-            if not isinstance(drift, dict) or not isinstance(drift.get("field"), str):
+            field = drift.get("field") if isinstance(drift, dict) else None
+            if not isinstance(field, str) or not field:
                 raise CannotCheck(
                     f"status payload entry {name} has drift without a field"
                 )
-            if not drift["field"]:
-                raise CannotCheck(
-                    f"status payload entry {name} has drift without a field"
-                )
-            fields.append(drift["field"])
+            fields.append(field)
         rows.append(
             {"name": name, "installed": installed, "error": error, "fields": fields}
         )
@@ -213,8 +236,9 @@ def name_matches(pattern, name):
 
 
 def attach_rows(rows, declared, label):
-    """Match every payload row to exactly one declared entry, and back."""
-    matched = {}
+    """Match every payload row to one declared entry and return the pairs."""
+    pairs = []
+    covered = set()
     for row in rows:
         owners = [name for name in declared if name_matches(name, row["name"])]
         if not owners:
@@ -227,15 +251,21 @@ def attach_rows(rows, declared, label):
                 f"the status payload entry {row['name']} matches more than one "
                 f"declared entry: {', '.join(sorted(owners))}"
             )
-        row["entry"] = owners[0]
-        matched.setdefault(owners[0], []).append(row)
-    missing = sorted(name for name in declared if name not in matched)
+        pairs.append((row, owners[0]))
+        covered.add(owners[0])
+    missing = sorted(name for name in declared if name not in covered)
     if missing:
         raise CannotCheck(
             "the status payload does not mention "
             + ", ".join(missing)
             + f", which {label} declares"
         )
+    return pairs
+
+
+def drop_if_empty(mapping, key):
+    if isinstance(mapping.get(key), dict) and not mapping[key]:
+        del mapping[key]
 
 
 def scrub_review_harness(harness):
@@ -253,19 +283,14 @@ def scrub_review_harness(harness):
             block = env.get(scope)
             if not isinstance(block, dict):
                 continue
-            block = {
+            env[scope] = {
                 key: value
                 for key, value in block.items()
                 if key != REVIEW_SEVERITY_THRESHOLD
             }
-            if block:
-                env[scope] = block
-            else:
-                del env[scope]
-        if env:
-            harness["env"] = env
-        else:
-            del harness["env"]
+            drop_if_empty(env, scope)
+        harness["env"] = env
+        drop_if_empty(harness, "env")
     return harness
 
 
@@ -282,22 +307,21 @@ def scrub_agent(agent):
         and name.lower() == REVIEW_AGENT
         and isinstance(harness, dict)
     ):
-        harness = scrub_review_harness(harness)
-        if harness:
-            agent["harness"] = harness
-        else:
-            del agent["harness"]
+        agent["harness"] = scrub_review_harness(harness)
+        drop_if_empty(agent, "harness")
     return agent
 
 
-def scrub_config(config):
+def scrub_config(config, per_repo=True):
     if not isinstance(config, dict):
         return config
-    config = {
-        key: value
-        for key, value in config.items()
-        if key not in REPAIRED_CONFIG_FIELDS
-    }
+    config = dict(config)
+    if per_repo:
+        config = {
+            key: value
+            for key, value in config.items()
+            if key not in REPAIRED_CONFIG_FIELDS
+        }
     inference = config.get("inference")
     if isinstance(inference, dict):
         config["inference"] = {
@@ -305,40 +329,48 @@ def scrub_config(config):
             for key, value in inference.items()
             if key not in REPAIRED_INFERENCE_FIELDS
         }
-    agents = config.get("agents")
+        drop_if_empty(config, "inference")
+    agents = config.get("agents") if per_repo else None
     if isinstance(agents, list):
         config["agents"] = [scrub_agent(agent) for agent in agents]
     return config
 
 
-def declaration(doc, forge, entry):
-    """One entry's declaration with repaired fields removed.
-
-    It is the entry's forge section holding only that entry, plus defaults, so
-    two revisions compare as parsed documents rather than text.
-    """
-    section = doc.get(forge) or {}
-    if not isinstance(section, dict):
-        return None
-    section = dict(section)
+def entry_document(doc, forge, entry):
+    """The entry's forge section holding only that entry, plus defaults."""
+    section = dict(doc.get(forge) or {})
     for key in REPAIRED_FIELDS:
         section.pop(key, None)
-    if "config" in section:
-        section["config"] = scrub_config(section["config"])
-
     entry = dict(entry)
     for key in REPAIRED_FIELDS:
         entry.pop(key, None)
+    return {"defaults": doc.get("defaults"), forge: dict(section, repos=[entry])}
+
+
+def declaration(doc, forge, entry):
+    """One entry's declaration with the fields apply repairs removed.
+
+    Tracker, create-issues and agent tuning are per-repo blocks, so only the
+    entry's own config is scrubbed for them. Inference project/WIF apply at
+    whichever layer declares them, so the section and defaults layers are
+    scrubbed for those too. A removed block leaves no empty config behind.
+    """
+    document = entry_document(doc, forge, entry)
+    section = document[forge]
+    if "config" in section:
+        section["config"] = scrub_config(section["config"], per_repo=False)
+        drop_if_empty(section, "config")
+    defaults = document["defaults"]
+    if isinstance(defaults, dict) and "config" in defaults:
+        defaults = dict(defaults)
+        defaults["config"] = scrub_config(defaults["config"], per_repo=False)
+        drop_if_empty(defaults, "config")
+        document["defaults"] = defaults
+    entry = section["repos"][0]
     if "config" in entry:
         entry["config"] = scrub_config(entry["config"])
-
-    defaults = doc.get("defaults")
-    if isinstance(defaults, dict):
-        defaults = dict(defaults)
-        if "config" in defaults:
-            defaults["config"] = scrub_config(defaults["config"])
-
-    return {"defaults": defaults, forge: dict(section, repos=[entry])}
+        drop_if_empty(entry, "config")
+    return document
 
 
 def same_document(first, second):
@@ -364,7 +396,7 @@ def first_install_drift_only(fields, forge):
 
 
 def classify(head_text, base_text, payload_text):
-    """Classify one change. Returns (rows, notes, problems).
+    """Classify one change and return the report the CLI prints.
 
     base_text is None for a manifest new in this change.
     Raises CannotCheck when an input cannot be judged.
@@ -376,16 +408,15 @@ def classify(head_text, base_text, payload_text):
     base_entries = (
         declared_entries(base, "the base manifest") if base is not None else {}
     )
-    attach_rows(rows, declared, "the head manifest")
+    pairs = attach_rows(rows, declared, "the head manifest")
 
-    rendered = []
+    table = []
     notes = []
     problems = []
-    for row in rows:
+    for row, entry_name in pairs:
         name = row["name"]
-        entry_name = row["entry"]
         forge, entry = declared[entry_name]
-        rendered.append((name, state_of(row), ", ".join(row["fields"]) or "-"))
+        table.append((name, state_of(row), ", ".join(row["fields"]) or "-"))
 
         is_new = entry_name not in base_entries
         if is_new:
@@ -393,8 +424,8 @@ def classify(head_text, base_text, payload_text):
         else:
             base_forge, base_entry = base_entries[entry_name]
             raw_changed = not same_document(
-                raw_declaration(base, base_forge, base_entry),
-                raw_declaration(head, forge, entry),
+                entry_document(base, base_forge, base_entry),
+                entry_document(head, forge, entry),
             )
             scrubbed_changed = not same_document(
                 declaration(base, base_forge, base_entry),
@@ -450,32 +481,19 @@ def classify(head_text, base_text, payload_text):
                     f"problem: {name} has drifted: {fields} (the entry's "
                     "declaration changed)"
                 )
-    return rendered, notes, problems
+    return Report(table, notes, problems)
 
 
-def raw_declaration(doc, forge, entry):
-    """The same shape as declaration() without removing repaired fields."""
-    section = doc.get(forge) or {}
-    if not isinstance(section, dict):
-        return None
-    section = dict(section)
-    defaults = doc.get("defaults")
-    return {"defaults": defaults, forge: dict(section, repos=[dict(entry)])}
-
-
-def render(manifest_path, rendered, notes, problems):
+def render(manifest_path, report):
     print(f"manifest: {manifest_path}")
     print(f"{'repo':<44} {'state':<14} drift")
-    for name, state, drift in rendered:
+    for name, state, drift in report.table:
         print(f"{name:<44} {state:<14} {drift}")
-    for note in notes:
+    for note in report.notes:
         print(note)
-    for problem in problems:
+    for problem in report.problems:
         print(problem)
-    if problems:
-        print("verdict: fail")
-    else:
-        print("verdict: pass")
+    print(f"verdict: {report.verdict}")
 
 
 def read_text(path, label):
@@ -507,13 +525,13 @@ def main(argv):
             None if args.base_absent else read_text(args.base, "the base manifest")
         )
         payload_text = read_text(args.json, "the status payload")
-        rendered, notes, problems = classify(head_text, base_text, payload_text)
+        report = classify(head_text, base_text, payload_text)
     except CannotCheck as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CANNOT_CHECK
 
-    render(args.manifest, rendered, notes, problems)
-    return EXIT_FAIL if problems else EXIT_PASS
+    render(args.manifest, report)
+    return report.exit_status
 
 
 if __name__ == "__main__":
