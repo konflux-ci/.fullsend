@@ -1,0 +1,16 @@
+version: 1
+defaults:
+    config:
+        agents:
+            - name: triage
+              trigger: event.x
+github:
+    mint_url: https://mint.fullsend.sh
+    fullsend_ref: v0.57.1
+    inference:
+        auth: vertex-wif
+    repos:
+        - name: konflux-ci/one
+          config:
+            roles:
+                - fullsend

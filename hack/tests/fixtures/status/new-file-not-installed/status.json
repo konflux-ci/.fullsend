@@ -1,0 +1,16 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": false
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "installed": 0,
+    "not_installed": 1,
+    "drifted": 0,
+    "errored": 0
+  }
+}

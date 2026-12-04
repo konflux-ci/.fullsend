@@ -1,0 +1,15 @@
+version: 1
+gitlab:
+    url: https://gitlab.cee.redhat.com
+    fullsend_ref: v0.57.1
+    inference:
+        auth: vertex-wif
+    repos:
+        - name: konflux/devprod/one
+          config:
+            roles:
+                - fullsend
+        - name: konflux/devprod/two
+          config:
+            roles:
+                - fullsend

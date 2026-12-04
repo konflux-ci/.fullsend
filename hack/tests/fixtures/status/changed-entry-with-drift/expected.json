@@ -1,0 +1,6 @@
+{
+  "exit": 1,
+  "problems": [
+    "problem: konflux-ci/one has drifted: .github/workflows/fullsend.yml (the entry's declaration changed)"
+  ]
+}

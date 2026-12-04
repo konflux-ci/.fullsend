@@ -1,0 +1,28 @@
+{
+  "repos": [
+    {
+      "owner": "konflux",
+      "repo": "devprod/one",
+      "installed": true
+    },
+    {
+      "owner": "konflux",
+      "repo": "devprod/two",
+      "installed": false,
+      "drifts": [
+        {
+          "field": "protected-ref-pipeline",
+          "expected": "poller can create pipelines on main",
+          "actual": "merge=maintainer+; push=maintainer+"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total": 2,
+    "installed": 1,
+    "not_installed": 1,
+    "drifted": 1,
+    "errored": 0
+  }
+}

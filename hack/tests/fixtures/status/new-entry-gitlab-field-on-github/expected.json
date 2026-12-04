@@ -1,0 +1,6 @@
+{
+  "exit": 1,
+  "problems": [
+    "problem: konflux-ci/two has drifted: protected-ref-pipeline (the entry is new and the drift is not one its first install creates)"
+  ]
+}

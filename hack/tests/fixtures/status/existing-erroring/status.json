@@ -1,0 +1,17 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "error": "list variables: 401 Unauthorized"
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "installed": 1,
+    "not_installed": 0,
+    "drifted": 0,
+    "errored": 1
+  }
+}
