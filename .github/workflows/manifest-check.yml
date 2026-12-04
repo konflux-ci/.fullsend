@@ -1,0 +1,92 @@
+name: Manifest Check
+
+# Every manifest in the repo is validated and gated: the fleet manifest and one
+# nested manifest per team. Team manifests are authoritative for the repos they
+# list, so a repo declared twice is a hard failure.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      manifests: ${{ steps.list.outputs.manifests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(manifests/*/repos.yaml manifests/*/*/repos.yaml)
+          printf '%s\n' "${files[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))' > manifests.json
+          cat manifests.json
+          echo "manifests=$(cat manifests.json)" >> "$GITHUB_OUTPUT"
+
+  overlap:
+    name: manifest-overlap
+    needs: discover
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject repos declared in more than one manifest
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bash hack/check-manifest-overlap.sh manifests/*/repos.yaml manifests/*/*/repos.yaml
+
+  validate:
+    name: validate-manifest (${{ matrix.manifest }})
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: ${{ fromJSON(needs.discover.outputs.manifests) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build installer and validator from the manifest's fullsend_ref
+        run: |
+          set -euo pipefail
+          bash hack/build-fullsend.sh "$RUNNER_TEMP/fullsend-bin" "${{ matrix.manifest }}"
+          echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
+
+      - name: Validate manifest
+        run: |
+          set -euo pipefail
+          validate-manifest "${{ matrix.manifest }}"
+
+  # One stable name to require. `validate` is a matrix, so its checks carry a
+  # per-manifest name and a manifest added later would not be required by
+  # branch protection. This job turns every manifest check into a single
+  # verdict; `if: always()` keeps it running when a dependency fails, so a
+  # skipped job cannot be mistaken for a passed one.
+  checked:
+    name: manifests-checked
+    needs: [overlap, validate]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail if any manifest check failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - name: Report
+        run: echo "manifest-overlap and every validate-manifest job passed"

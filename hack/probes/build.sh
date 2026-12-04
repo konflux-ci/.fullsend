@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Build the probes binary against a pinned fullsend release.
+#
+#   ./build.sh [ref] [tag]
+#
+# Defaults match the day-0 manifest (v0.56.1). Copies main.go into a worktree of
+# the fullsend source at <ref> and builds it there, so internal packages line up
+# with that release.
+set -euo pipefail
+
+REF="${1:-27c1d6ce1d384fa8b85b6789653fb3505d93c9d3}"
+TAG="${2:-v0.56.1}"
+SRC="${FULLSEND_SRC:-$HOME/Projects/cve-rollout/sources/fullsend}"
+WT="${WORKTREE:-/tmp/fs-$TAG}"
+OUT="${OUT:-/tmp/bin/probes}"
+
+if [ ! -d "$WT" ]; then
+  git -C "$SRC" worktree add --detach "$WT" "$REF" >/dev/null
+fi
+
+mkdir -p "$WT/cmd/probes" "$(dirname "$OUT")"
+cp "$(dirname "$0")/main.go" "$WT/cmd/probes/main.go"
+(cd "$WT" && go build -o "$OUT" ./cmd/probes)
+# Compatibility wrappers: older handoff docs call these names directly.
+mk_wrapper() {
+  name="$1"; sub="$2"
+  cat > "$(dirname "$OUT")/$name" <<WRAP
+#!/bin/sh
+exec "$OUT" $sub "\$@"
+WRAP
+  chmod +x "$(dirname "$OUT")/$name"
+}
+mk_wrapper renderprobe render
+mk_wrapper shimprobe shim
+mk_wrapper scaffoldprobe scaffold
+mk_wrapper validate-manifest validate
+
+echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe wrappers)"
