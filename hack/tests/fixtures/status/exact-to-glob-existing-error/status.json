@@ -1,0 +1,11 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "error": "boom"
+    }
+  ]
+}
+

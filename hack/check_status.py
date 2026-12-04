@@ -11,9 +11,10 @@ usage:
   check_status.py --manifest HEAD --json STATUS --base-absent
 
 Repos are judged one entry at a time. Drift blocks only for an entry whose
-declaration changed. An entry is new when the base does not declare it (or the
-base does not exist); a new entry is exempt from not-installed and error,
-because its first install is the apply that follows the merge.
+declaration changed. A repository is new when no base declaration covers it,
+by name or by glob (or there is no base); a new entry is exempt from
+not-installed and error, because its first install is the apply that follows
+the merge.
 
 These changes are repaired by apply, so drift while they change is reported
 and does not block:
@@ -235,24 +236,29 @@ def name_matches(pattern, name):
     )
 
 
+def match_entry(name, entries, label):
+    """The one declared entry covering a concrete repository, or None."""
+    owners = [key for key in entries if name_matches(key, name)]
+    if len(owners) > 1:
+        raise CannotCheck(
+            f"{label} declares {name} more than once: {', '.join(sorted(owners))}"
+        )
+    return owners[0] if owners else None
+
+
 def attach_rows(rows, declared, label):
     """Match every payload row to one declared entry and return the pairs."""
     pairs = []
     covered = set()
     for row in rows:
-        owners = [name for name in declared if name_matches(name, row["name"])]
-        if not owners:
+        entry = match_entry(row["name"], declared, label)
+        if entry is None:
             raise CannotCheck(
                 f"the status payload mentions {row['name']}, which {label} "
                 "does not declare"
             )
-        if len(owners) > 1:
-            raise CannotCheck(
-                f"the status payload entry {row['name']} matches more than one "
-                f"declared entry: {', '.join(sorted(owners))}"
-            )
-        pairs.append((row, owners[0]))
-        covered.add(owners[0])
+        pairs.append((row, entry))
+        covered.add(entry)
     missing = sorted(name for name in declared if name not in covered)
     if missing:
         raise CannotCheck(
@@ -330,7 +336,7 @@ def scrub_config(config, per_repo=True):
             if key not in REPAIRED_INFERENCE_FIELDS
         }
         drop_if_empty(config, "inference")
-    agents = config.get("agents") if per_repo else None
+    agents = config.get("agents")
     if isinstance(agents, list):
         config["agents"] = [scrub_agent(agent) for agent in agents]
     return config
@@ -350,9 +356,9 @@ def entry_document(doc, forge, entry):
 def declaration(doc, forge, entry):
     """One entry's declaration with the fields apply repairs removed.
 
-    Tracker, create-issues and agent tuning are per-repo blocks, so only the
-    entry's own config is scrubbed for them. Inference project/WIF apply at
-    whichever layer declares them, so the section and defaults layers are
+    Tracker and create-issues are per-repo blocks, so only the entry's own
+    config is scrubbed for them. Inference project/WIF and agent tuning apply
+    at whichever layer declares them, so the section and defaults layers are
     scrubbed for those too. A removed block leaves no empty config behind.
     """
     document = entry_document(doc, forge, entry)
@@ -361,11 +367,12 @@ def declaration(doc, forge, entry):
         section["config"] = scrub_config(section["config"], per_repo=False)
         drop_if_empty(section, "config")
     defaults = document["defaults"]
-    if isinstance(defaults, dict) and "config" in defaults:
-        defaults = dict(defaults)
-        defaults["config"] = scrub_config(defaults["config"], per_repo=False)
-        drop_if_empty(defaults, "config")
-        document["defaults"] = defaults
+    if isinstance(defaults, dict):
+        if "config" in defaults:
+            defaults = dict(defaults)
+            defaults["config"] = scrub_config(defaults["config"], per_repo=False)
+            drop_if_empty(defaults, "config")
+        document["defaults"] = defaults or None
     entry = section["repos"][0]
     if "config" in entry:
         entry["config"] = scrub_config(entry["config"])
@@ -418,11 +425,16 @@ def classify(head_text, base_text, payload_text):
         forge, entry = declared[entry_name]
         table.append((name, state_of(row), ", ".join(row["fields"]) or "-"))
 
-        is_new = entry_name not in base_entries
+        base_entry_name = (
+            match_entry(name, base_entries, "the base manifest")
+            if base is not None
+            else None
+        )
+        is_new = base_entry_name is None
         if is_new:
             raw_changed = scrubbed_changed = True
         else:
-            base_forge, base_entry = base_entries[entry_name]
+            base_forge, base_entry = base_entries[base_entry_name]
             raw_changed = not same_document(
                 entry_document(base, base_forge, base_entry),
                 entry_document(head, forge, entry),
