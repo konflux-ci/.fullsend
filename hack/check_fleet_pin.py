@@ -26,10 +26,16 @@ import yaml
 
 PIN_RE = re.compile(r"\A[a-zA-Z0-9._-]+\Z")
 # uses: fullsend-ai/fullsend/.github/workflows/<file>@<ref>  # <tag>
+# The value may be unquoted or wrapped in matching single/double quotes.
 REF_RE = re.compile(
-    r"^\s*(?:-\s*)?uses:\s*"
-    r"(?P<target>fullsend-ai/fullsend/\.github/(?:workflows|actions)/[^@\s]+)@"
-    r"(?P<ref>[^\s#]+)(?P<rest>.*)$"
+    r"""^\s*(?:-\s*)?uses:\s*
+        (?P<quote>['"]?)
+        (?P<target>fullsend-ai/fullsend/\.github/(?:workflows|actions)/[^@\s'"]+)@
+        (?P<ref>[^\s#'"]+)
+        (?P=quote)
+        (?P<rest>.*)$
+    """,
+    re.VERBOSE,
 )
 COMMENT_RE = re.compile(r"#\s*(\S+)")
 FULL_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40}\Z")
@@ -99,10 +105,15 @@ def check_workflow_text(text, tag, commit, path="<text>"):
                 f"{where} uses an abbreviated SHA {ref}; a reusable-workflow "
                 "reference needs the full commit"
             )
+        elif commit is not None:
+            problems.append(
+                f"{where} is pinned to the mutable ref {ref}, not the fleet pin "
+                f"commit {commit}"
+            )
         elif ref != tag:
             problems.append(
                 f"{where} is pinned to {ref}, neither the fleet pin tag {tag} "
-                f"nor its commit {commit or '<unresolved>'}"
+                "nor its commit <unresolved>"
             )
     return problems
 

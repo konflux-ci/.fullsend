@@ -36,6 +36,15 @@ def workflow(ref=COMMIT, comment=PIN, spaces="  "):
     )
 
 
+def quoted_workflow(ref=COMMIT, comment=PIN, quote='"'):
+    tail = "" if comment is None else f"  # {comment}"
+    return (
+        "jobs:\n"
+        "  dispatch:\n"
+        f"    uses: {quote}fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@{ref}{quote}{tail}\n"
+    )
+
+
 class PinFileTests(unittest.TestCase):
     def test_single_line_pin(self):
         self.assertEqual(cfp.read_pin("v0.57.1\n"), PIN)
@@ -101,10 +110,18 @@ class RenderedRefTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("comment", problems[0])
 
-    def test_tag_ref_equal_to_the_pin_passes(self):
+    def test_tag_ref_passes_before_the_commit_is_resolved(self):
         self.assertEqual(
-            cfp.check_workflow_text(workflow(ref=PIN, comment=PIN), PIN, COMMIT), []
+            cfp.check_workflow_text(workflow(ref=PIN, comment=PIN), PIN, None), []
         )
+
+    def test_mutable_tag_ref_fails_once_the_commit_is_resolved(self):
+        problems = cfp.check_workflow_text(
+            workflow(ref=PIN, comment=PIN), PIN, COMMIT
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn(PIN, problems[0])
+        self.assertIn(COMMIT, problems[0])
 
     def test_sha_ref_without_a_resolved_commit_fails_closed(self):
         problems = cfp.check_workflow_text(workflow(), PIN, None)
@@ -129,6 +146,52 @@ class RenderedRefTests(unittest.TestCase):
             problems, files, refs = cfp.check_paths([root], PIN, COMMIT)
             self.assertEqual(files, 1)
             self.assertEqual(refs, 1)
+            self.assertEqual(len(problems), 1)
+
+
+class QuotedRefTests(unittest.TestCase):
+    def test_double_quoted_ref_passes(self):
+        self.assertEqual(
+            cfp.check_workflow_text(quoted_workflow(), PIN, COMMIT), []
+        )
+
+    def test_single_quoted_ref_passes(self):
+        self.assertEqual(
+            cfp.check_workflow_text(quoted_workflow(quote="'"), PIN, COMMIT), []
+        )
+
+    def test_quoted_comment_mismatch_fails(self):
+        problems = cfp.check_workflow_text(
+            quoted_workflow(comment="v0.56.1"), PIN, COMMIT
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("v0.56.1", problems[0])
+
+    def test_quoted_ref_mismatch_fails(self):
+        problems = cfp.check_workflow_text(
+            quoted_workflow(ref="0" * 40), PIN, COMMIT
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn(COMMIT, problems[0])
+
+    def test_quoted_refs_are_counted(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "fullsend.yaml")
+            with open(path, "w") as fh:
+                fh.write(quoted_workflow())
+                fh.write(quoted_workflow(quote="'"))
+            problems, files, refs = cfp.check_paths([path], PIN, COMMIT)
+            self.assertEqual((files, refs, problems), (1, 2, []))
+
+    def test_file_with_every_ref_quoted_still_fails_a_bad_one(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "fullsend.yaml")
+            with open(path, "w") as fh:
+                fh.write(quoted_workflow())
+                fh.write(quoted_workflow(ref="0" * 40, quote="'"))
+            problems, files, refs = cfp.check_paths([path], PIN, COMMIT)
+            self.assertEqual(files, 1)
+            self.assertEqual(refs, 2)
             self.assertEqual(len(problems), 1)
 
 
@@ -169,6 +232,15 @@ class CliTests(unittest.TestCase):
                 fh.write("v0.57.1\nv0.58.0\n")
             out = self.run_cli("pin", pin_file)
             self.assertEqual(out.returncode, 2)
+
+    def test_refs_cli_fails_a_quoted_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = os.path.join(tmp, "fullsend.yaml")
+            with open(bad, "w") as fh:
+                fh.write(quoted_workflow(comment="v0.56.1"))
+            out = self.run_cli("refs", "--tag", PIN, "--commit", COMMIT, bad)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("v0.56.1", out.stdout)
 
     def test_refs_cli_exit_status(self):
         with tempfile.TemporaryDirectory() as tmp:
