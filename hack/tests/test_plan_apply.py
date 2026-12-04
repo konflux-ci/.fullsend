@@ -28,10 +28,9 @@ TEAM = "konflux-ci/release-team/repos.yaml"
 THIRD = "konflux-ci/other-team/repos.yaml"
 
 
-def entry(name, ref="v0.57.1", roles=("fullsend", "triage"), project=None):
+def entry(name, roles=("fullsend", "triage"), project=None):
     return {
         "name": name,
-        "fullsend_ref": ref,
         "config": {
             "version": "1",
             "tracker": {"github": {"allowed_targets": {"repos": [name]}}},
@@ -247,6 +246,22 @@ class ManifestFileTests(unittest.TestCase):
         )
         self.assertTrue(planned["summary"].endswith("0 to install"))
 
+    def test_a_manifest_may_declare_a_gitlab_repository(self):
+        gitlab = yaml.safe_dump(
+            {"version": 1, "gitlab": {"repos": [{"name": "group/project"}]}},
+            sort_keys=False,
+        )
+        self.assertEqual(
+            [
+                (record["name"], record["change"])
+                for record in records(
+                    {FLEET: manifest()},
+                    {"konflux-ci/gitlab/repos.yaml": gitlab},
+                )
+            ],
+            [("group/project", "added")],
+        )
+
     def test_a_manifest_at_any_path_is_read(self):
         self.assertEqual(
             by_name(
@@ -272,7 +287,6 @@ class UnchangedTests(unittest.TestCase):
             "    fullsend_ref: v0.57.1\n"
             "    repos:\n"
             "        - name: konflux-ci/a\n"
-            "          fullsend_ref: v0.57.1\n"
             "          config:\n"
             "              version: '1'\n"
             "              tracker:\n"
@@ -292,7 +306,6 @@ class UnchangedTests(unittest.TestCase):
             '{repos: ["konflux-ci/a"]}}}, '
             'inference: {project: "konflux-ci/a"}, '
             'version: "1", roles: [fullsend, triage]}\n'
-            '          fullsend_ref: "v0.57.1"\n'
             '          name: "konflux-ci/a"\n'
             "    fullsend_ref: v0.57.1\n"
             "    mint_url: https://mint.fullsend.sh\n"
@@ -307,25 +320,7 @@ class UnchangedTests(unittest.TestCase):
 
 
 class FieldTests(unittest.TestCase):
-    def test_a_repaired_field_change_is_flagged_as_repaired(self):
-        self.assertEqual(
-            records(
-                {FLEET: manifest(entry("konflux-ci/a", ref="v0.56.1"))},
-                {FLEET: manifest(entry("konflux-ci/a", ref="v0.57.1"))},
-            ),
-            [
-                {
-                    "name": "konflux-ci/a",
-                    "change": "updated",
-                    "manifest": FLEET,
-                    "manifest_before": FLEET,
-                    "fields": ["fullsend_ref"],
-                    "repaired_only": True,
-                }
-            ],
-        )
-
-    def test_a_change_under_a_repaired_field_is_flagged_as_repaired(self):
+    def test_a_repaired_block_change_is_flagged_as_repaired(self):
         base = entry("konflux-ci/a")
         head = entry("konflux-ci/a")
         head["config"]["tracker"]["github"]["allowed_targets"]["repos"].append(
@@ -333,12 +328,21 @@ class FieldTests(unittest.TestCase):
         )
         record = by_name(
             records({FLEET: manifest(base)}, {FLEET: manifest(head)})
-        )
+        )["konflux-ci/a"]
         self.assertEqual(
-            record["konflux-ci/a"]["fields"],
-            ["config.tracker.github.allowed_targets.repos"],
+            record["fields"], ["config.tracker.github.allowed_targets.repos"]
         )
-        self.assertTrue(record["konflux-ci/a"]["repaired_only"])
+        self.assertTrue(record["repaired_only"])
+
+    def test_another_repaired_block_is_flagged_as_repaired(self):
+        record = by_name(
+            records(
+                {FLEET: manifest(entry("konflux-ci/a"))},
+                {FLEET: manifest(entry("konflux-ci/a", project="elsewhere"))},
+            )
+        )["konflux-ci/a"]
+        self.assertEqual(record["fields"], ["config.inference.project"])
+        self.assertTrue(record["repaired_only"])
 
     def test_a_declared_field_change_is_not_flagged_as_repaired(self):
         record = by_name(
@@ -351,13 +355,18 @@ class FieldTests(unittest.TestCase):
         self.assertFalse(record["repaired_only"])
 
     def test_a_change_of_both_kinds_lists_every_field(self):
+        base = entry("konflux-ci/a")
+        head = entry("konflux-ci/a", roles=("fullsend",))
+        head["config"]["tracker"]["github"]["allowed_targets"]["repos"].append(
+            "fullsend-ai/fullsend"
+        )
         record = by_name(
-            records(
-                {FLEET: manifest(entry("konflux-ci/a", ref="v0.56.1"))},
-                {FLEET: manifest(entry("konflux-ci/a", roles=("fullsend",)))},
-            )
+            records({FLEET: manifest(base)}, {FLEET: manifest(head)})
         )["konflux-ci/a"]
-        self.assertEqual(record["fields"], ["config.roles", "fullsend_ref"])
+        self.assertEqual(
+            record["fields"],
+            ["config.roles", "config.tracker.github.allowed_targets.repos"],
+        )
         self.assertFalse(record["repaired_only"])
 
     def test_a_manifest_level_change_is_not_a_repository_change(self):
@@ -384,14 +393,14 @@ class SummaryTests(unittest.TestCase):
             plan(
                 {
                     FLEET: manifest(
-                        entry("konflux-ci/a", ref="v0.56.1"),
+                        entry("konflux-ci/a", project="before"),
                         entry("konflux-ci/b"),
                     ),
                     TEAM: manifest(entry("konflux-ci/c")),
                 },
                 {
                     FLEET: manifest(
-                        entry("konflux-ci/a", ref="v0.57.1"),
+                        entry("konflux-ci/a", project="after"),
                         entry("konflux-ci/d"),
                     ),
                     TEAM: manifest(entry("konflux-ci/b")),

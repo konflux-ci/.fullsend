@@ -52,8 +52,9 @@ Output: one JSON object on stdout.
 removed), `manifest_before` where the base revision declares it (null when
 added); both are relative to the revision directory. `fields` lists the
 dotted paths of the declaration that differ, and `repaired_only` says whether
-every one of them is a field apply rewrites; both appear only when the
-declaration changed. Lists compare as a whole, so a changed list is one path.
+every one of them is inside a block apply renders wholesale
+(`config.tracker`, `config.inference`); both appear only when the declaration
+changed. Lists compare as a whole, so a changed list is one path.
 
 Only entries under `repos:` are compared. A change to a manifest's own
 settings -- the pin, the mint URL -- is not attributed to one repository
@@ -87,20 +88,11 @@ EXIT_CANNOT_PLAN = 2
 MANIFEST_NAME = "repos.yaml"
 FORGES = ("github", "gitlab")
 
-# Fields apply rewrites wholesale, so a change confined to one of them, or to
-# anything under it, is repaired by the install that follows the merge. Any
-# other change, including the agent list and the roles, is a declaration
-# change.
-REPAIRED_FIELDS = (
-    "fullsend_ref",
-    "agent_runner_tags",
-    "control_runner_tags",
-    "runner_tags",
-    "config.inference.project",
-    "config.inference.wif_provider",
-    "config.tracker",
-    "config.create_issues",
-)
+# Blocks apply renders wholesale from an entry, so a change confined to one of
+# them, or to anything under it, is repaired by the install that follows the
+# merge. Any other change in an entry -- the roles, the allowed resources, the
+# agent list -- is a declaration change.
+REPAIRED_FIELDS = ("config.tracker", "config.inference")
 
 CHANGE_ORDER = ("added", "updated", "moved", "removed")
 INSTALLED = ("added", "updated", "moved")
