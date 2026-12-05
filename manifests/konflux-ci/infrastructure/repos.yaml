@@ -7,6 +7,44 @@ github:
     inference:
         auth: vertex-wif
     repos:
+        - name: konflux-ci/kube-shard
+          config:
+            version: "1"
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/kube-shard
+                            - fullsend-ai/fullsend
+            roles:
+                - fullsend
+                - triage
+                - coder
+                - fix
+                - review
+                - prioritize
+            allowed_remote_resources:
+                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
+                - https://raw.githubusercontent.com/fullsend-ai/agents/
+        - name: konflux-ci/may
+          config:
+            version: "1"
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/may
+                            - fullsend-ai/fullsend
+            roles:
+                - fullsend
+                - triage
+                - coder
+                - fix
+                - review
+                - prioritize
+            allowed_remote_resources:
+                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
+                - https://raw.githubusercontent.com/fullsend-ai/agents/
         - name: konflux-ci/multi-platform-controller
           config:
             version: "1"

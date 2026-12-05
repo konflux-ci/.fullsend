@@ -29,3 +29,19 @@ github:
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/
+        - name: konflux-ci/operator-sdk-builder
+          config:
+            version: "1"
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/operator-sdk-builder
+                            - fullsend-ai/fullsend
+            roles:
+                - triage
+                - coder
+                - review
+                - fix
+                - retro
+                - prioritize

@@ -152,3 +152,25 @@ github:
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/
+        - name: konflux-ci/renovate-log-analyzer
+          config:
+            version: "1"
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/renovate-log-analyzer
+                            - fullsend-ai/fullsend
+            roles:
+                - fullsend
+                - triage
+                - coder
+                - fix
+                - review
+                - prioritize
+            agents:
+                - name: review
+                  source: harness/review.yaml
+            allowed_remote_resources:
+                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
+                - https://raw.githubusercontent.com/fullsend-ai/agents/

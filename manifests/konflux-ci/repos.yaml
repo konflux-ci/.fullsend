@@ -7,6 +7,25 @@ github:
     inference:
         auth: vertex-wif
     repos:
+        - name: konflux-ci/build-definitions
+          config:
+            version: "1"
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/build-definitions
+                            - fullsend-ai/fullsend
+            roles:
+                - fullsend
+                - triage
+                - coder
+                - fix
+                - review
+                - prioritize
+            allowed_remote_resources:
+                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
+                - https://raw.githubusercontent.com/fullsend-ai/agents/
         - name: konflux-ci/konflux-ui
           config:
             version: "1"
@@ -43,60 +62,6 @@ github:
             artifacts:
                 by_source:
                     jira: metadata
-        - name: konflux-ci/kube-shard
-          config:
-            version: "1"
-            tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/kube-shard
-                            - fullsend-ai/fullsend
-            roles:
-                - fullsend
-                - triage
-                - coder
-                - fix
-                - review
-                - prioritize
-            allowed_remote_resources:
-                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
-                - https://raw.githubusercontent.com/fullsend-ai/agents/
-        - name: konflux-ci/may
-          config:
-            version: "1"
-            tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/may
-                            - fullsend-ai/fullsend
-            roles:
-                - fullsend
-                - triage
-                - coder
-                - fix
-                - review
-                - prioritize
-            allowed_remote_resources:
-                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
-                - https://raw.githubusercontent.com/fullsend-ai/agents/
-        - name: konflux-ci/operator-sdk-builder
-          config:
-            version: "1"
-            tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/operator-sdk-builder
-                            - fullsend-ai/fullsend
-            roles:
-                - triage
-                - coder
-                - review
-                - fix
-                - retro
-                - prioritize
         - name: konflux-ci/oras-container
           config:
             version: "1"
@@ -141,14 +106,14 @@ github:
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/
-        - name: konflux-ci/renovate-log-analyzer
+        - name: konflux-ci/testrepo-updater
           config:
             version: "1"
             tracker:
                 github:
                     allowed_targets:
                         repos:
-                            - konflux-ci/renovate-log-analyzer
+                            - konflux-ci/testrepo-updater
                             - fullsend-ai/fullsend
             roles:
                 - fullsend
@@ -159,7 +124,9 @@ github:
                 - prioritize
             agents:
                 - name: review
-                  source: harness/review.yaml
+                  trigger: event.transition.kind == "comment_added" && has(event.entity.linked_change_proposal) && has(event.transition.comment.command) && event.transition.comment.command == "/fs-review" && event.actor.kind == "human"
+                - name: retro
+                  trigger: event.transition.kind == "comment_added" && has(event.transition.comment.command) && event.transition.comment.command == "/fs-retro" && event.actor.kind == "human"
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/

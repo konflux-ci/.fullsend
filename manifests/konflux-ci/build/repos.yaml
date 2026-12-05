@@ -7,25 +7,6 @@ github:
     inference:
         auth: vertex-wif
     repos:
-        - name: konflux-ci/build-definitions
-          config:
-            version: "1"
-            tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/build-definitions
-                            - fullsend-ai/fullsend
-            roles:
-                - fullsend
-                - triage
-                - coder
-                - fix
-                - review
-                - prioritize
-            allowed_remote_resources:
-                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
-                - https://raw.githubusercontent.com/fullsend-ai/agents/
         - name: konflux-ci/build-service
           config:
             version: "1"
