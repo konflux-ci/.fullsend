@@ -40,11 +40,14 @@ def entry(name, roles=("fullsend", "triage"), project=None):
     }
 
 
-def manifest(*entries, fullsend_ref="v0.57.1"):
+MINT = "https://mint.fullsend.sh"
+
+
+def manifest(*entries, forge="github", fullsend_ref="v0.57.1", mint_url=MINT):
     doc = {
         "version": 1,
-        "github": {
-            "mint_url": "https://mint.fullsend.sh",
+        forge: {
+            "mint_url": mint_url,
             "fullsend_ref": fullsend_ref,
             "repos": list(entries),
         },
@@ -187,6 +190,45 @@ class MoveTests(unittest.TestCase):
             )["summary"],
             "1 repository: 1 moved; 0 to install",
         )
+
+    def test_a_move_onto_a_differently_pinned_manifest_is_installed(self):
+        all_records = records(
+            {FLEET: manifest(entry("konflux-ci/b")), TEAM: manifest()},
+            {
+                FLEET: manifest(),
+                TEAM: manifest(entry("konflux-ci/b"), fullsend_ref="v0.58.0"),
+            },
+        )
+        self.assertEqual(len(all_records), 1)
+        self.assertEqual(all_records[0]["change"], "moved")
+        self.assertTrue(all_records[0]["install"])
+
+    def test_a_move_onto_a_manifest_with_another_mint_url_is_installed(self):
+        all_records = records(
+            {FLEET: manifest(entry("konflux-ci/b")), TEAM: manifest()},
+            {
+                FLEET: manifest(),
+                TEAM: manifest(
+                    entry("konflux-ci/b"), mint_url="https://mint.example"
+                ),
+            },
+        )
+        self.assertEqual(len(all_records), 1)
+        self.assertTrue(all_records[0]["install"])
+
+    def test_a_move_across_forges_is_installed(self):
+        all_records = records(
+            {
+                FLEET: manifest(entry("konflux-ci/b")),
+                TEAM: manifest(forge="gitlab"),
+            },
+            {
+                FLEET: manifest(),
+                TEAM: manifest(entry("konflux-ci/b"), forge="gitlab"),
+            },
+        )
+        self.assertEqual(len(all_records), 1)
+        self.assertTrue(all_records[0]["install"])
 
     def test_a_move_with_a_changed_field_is_installed_once(self):
         all_records = records(

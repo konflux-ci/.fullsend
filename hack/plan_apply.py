@@ -22,9 +22,11 @@ manifest that declares it differs, or when its declaration changed.
 Declarations are compared as parsed documents, so a comment-only or
 formatting-only edit is not a change.
 
-A move between manifests is one record, and it is installed only when the
-declaration changed with it. A pure move changes which manifest owns the
-repository, not what the repository should contain, so it plans no install.
+A move between manifests is one record, and it installs only when the
+destination would render differently: the declaration changed with it, or the
+two manifests differ in what they render from -- the forge their entry sits
+under, the pin, the mint URL, inference. A move between manifests that agree
+on those plans no install.
 
 Output: one JSON object on stdout.
 
@@ -51,8 +53,8 @@ Output: one JSON object on stdout.
 
 `change` is added, removed, moved or updated; records are sorted by name.
 `install` says whether the apply job runs the installer for it: yes for an
-added or updated entry, and for a move that also changed the declaration; no
-for a pure move or a removal.
+added or updated entry, and for a move whose destination renders differently;
+no for a move between equivalent manifests or for a removal.
 `manifest` is where the head revision declares the repository (null when
 removed), `manifest_before` where the base revision declares it (null when
 added); both are relative to the revision directory. `fields` lists the
@@ -61,10 +63,11 @@ every one of them is inside a block apply renders wholesale
 (`config.tracker`, `config.inference`); both appear only when the declaration
 changed. Lists compare as a whole, so a changed list is one path.
 
-Only entries under `repos:` are compared. A change to a manifest's own
-settings -- the pin, the mint URL -- is not attributed to one repository
-here; whether it reinstalls that manifest's repositories is the apply job's
-call, not the plan's.
+Only entries under `repos:` decide which repositories a change touches, and
+a change to a manifest's own settings -- the pin, the mint URL -- is not
+attributed to one repository here; whether it reinstalls that manifest's
+repositories is the apply job's call. A move does compare them, because the
+destination manifest is what would render the repository.
 
 The summary counts repositories, and "to install" is the number of records
 with `install` true -- the installs the apply job runs from the head
@@ -127,6 +130,7 @@ class Declared(NamedTuple):
     """Where one revision declares a repository, and what it declares."""
 
     manifest: str
+    settings: dict
     entry: dict
 
 
@@ -160,6 +164,13 @@ def read_revision(root, label):
     return docs
 
 
+def render_settings(doc, forge):
+    """What a manifest contributes to a render besides one entry."""
+    settings = {k: v for k, v in doc.items() if k not in FORGES}
+    settings[forge] = {k: v for k, v in doc[forge].items() if k != "repos"}
+    return settings
+
+
 def declared_entries(docs):
     """Map each repository one revision declares to where and to what."""
     declared = {}
@@ -178,6 +189,7 @@ def declared_entries(docs):
                 continue
             if not isinstance(repos, list):
                 raise CannotPlan(f"{rel}: {forge}.repos is not a list")
+            settings = render_settings(doc, forge)
             for entry in repos:
                 name = entry.get("name") if isinstance(entry, dict) else None
                 if not isinstance(name, str) or not name:
@@ -189,7 +201,7 @@ def declared_entries(docs):
                         f"{name} is declared twice: "
                         f"{declared[name].manifest} and {rel}"
                     )
-                declared[name] = Declared(rel, entry)
+                declared[name] = Declared(rel, settings, entry)
     return declared
 
 
@@ -237,12 +249,13 @@ def plan_one(name, before, after):
     moved = before.manifest != after.manifest
     if not moved and not fields:
         return None
+    rerender = bool(fields) or before.settings != after.settings
     record = {
         "name": name,
         "change": "moved" if moved else "updated",
         "manifest": after.manifest,
         "manifest_before": before.manifest,
-        "install": bool(fields) if moved else True,
+        "install": rerender if moved else True,
     }
     if fields:
         record["fields"] = fields
