@@ -1,0 +1,28 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true
+    },
+    {
+      "owner": "konflux-ci",
+      "repo": "two",
+      "installed": false,
+      "drifts": [
+        {
+          "field": ".fullsend/config.base.yaml",
+          "expected": "x",
+          "actual": "y"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total": 2,
+    "installed": 1,
+    "not_installed": 1,
+    "drifted": 1,
+    "errored": 0
+  }
+}

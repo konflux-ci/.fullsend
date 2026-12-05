@@ -1,0 +1,13 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "drifts": [
+        {"field": ".fullsend/config.yaml", "expected": "managed", "actual": "differs"}
+      ]
+    }
+  ]
+}
+

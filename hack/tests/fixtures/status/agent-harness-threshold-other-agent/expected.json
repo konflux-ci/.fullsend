@@ -1,0 +1,6 @@
+{
+  "exit": 1,
+  "problems": [
+    "problem: konflux-ci/one has drifted: .fullsend/config.yaml (the entry's declaration changed)"
+  ]
+}

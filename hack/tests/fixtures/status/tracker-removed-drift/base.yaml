@@ -1,0 +1,18 @@
+version: 1
+github:
+    mint_url: https://mint.fullsend.sh
+    fullsend_ref: v0.57.1
+    inference:
+        auth: vertex-wif
+    config:
+        inference:
+            project: example-inference
+            wif_provider: projects/example/providers/example
+    repos:
+        - name: konflux-ci/one
+          config:
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/one

@@ -1,0 +1,23 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "drifts": [
+        {
+          "field": "fullsend_ref",
+          "expected": "x",
+          "actual": "y"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "installed": 1,
+    "not_installed": 0,
+    "drifted": 1,
+    "errored": 0
+  }
+}

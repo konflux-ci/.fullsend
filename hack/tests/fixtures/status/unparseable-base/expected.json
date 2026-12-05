@@ -1,0 +1,5 @@
+{
+  "exit": 2,
+  "problems": [],
+  "error": "the base manifest does not parse as YAML"
+}
