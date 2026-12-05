@@ -1,0 +1,5 @@
+# Expected drift: fields a reviewer has declared structural for a repository,
+# each with the reason. Checked against repos.yaml beside it; a drift field not
+# named here is reported normally.
+version: 1
+repos: []
