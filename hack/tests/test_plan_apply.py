@@ -73,8 +73,12 @@ def write_tree(root, files):
     for rel, text in files.items():
         path = os.path.join(root, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        if isinstance(text, bytes):
+            with open(path, "wb") as fh:
+                fh.write(text)
+        else:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
 
 
 class AddedAndRemovedTests(unittest.TestCase):
@@ -369,6 +373,15 @@ class FieldTests(unittest.TestCase):
         )
         self.assertFalse(record["repaired_only"])
 
+    def test_a_non_string_key_does_not_crash_the_plan(self):
+        base = entry("konflux-ci/a")
+        head = entry("konflux-ci/a")
+        head[7] = "numeric"
+        record = by_name(
+            records({FLEET: manifest(base)}, {FLEET: manifest(head)})
+        )["konflux-ci/a"]
+        self.assertEqual(record["fields"], ["7"])
+
     def test_a_manifest_level_change_is_not_a_repository_change(self):
         self.assertEqual(
             records(
@@ -507,6 +520,62 @@ class CliTests(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         self.assertEqual(out.stdout, "")
         self.assertIn("holds no repos.yaml", out.stderr)
+
+    def test_the_cli_exits_two_for_a_manifest_that_is_not_utf8(self):
+        out = self.run_cli(
+            {FLEET: manifest(entry("konflux-ci/a"))},
+            {FLEET: b"github:\n  repos: [\xff]\n"},
+        )
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("cannot read", out.stderr)
+
+    def test_the_cli_exits_two_for_a_repeated_mapping_key(self):
+        # Parsed naively, this head declares only konflux-ci/other: the plan
+        # would report a removal the manifest never made.
+        head = (
+            "version: 1\n"
+            "github:\n"
+            "    repos: [{name: konflux-ci/kept}]\n"
+            "github:\n"
+            "    repos: [{name: konflux-ci/other}]\n"
+        )
+        out = self.run_cli(
+            {FLEET: manifest(entry("konflux-ci/kept"))}, {FLEET: head}
+        )
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("duplicate", out.stderr)
+
+    def test_the_cli_exits_two_for_an_unreadable_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base")
+            head = os.path.join(tmp, "head")
+            write_tree(base, {FLEET: manifest(entry("konflux-ci/a"))})
+            write_tree(head, {FLEET: manifest(entry("konflux-ci/a"))})
+            team = {
+                "konflux-ci/team/repos.yaml": manifest(entry("konflux-ci/b"))
+            }
+            write_tree(head, team)
+            hidden = os.path.join(head, "konflux-ci", "team")
+            os.chmod(hidden, 0o000)
+            try:
+                try:
+                    os.listdir(hidden)
+                except PermissionError:
+                    pass
+                else:
+                    self.skipTest("this user can read a mode-000 directory")
+                out = subprocess.run(
+                    [sys.executable, "-B", SCRIPT, base, head],
+                    capture_output=True,
+                    text=True,
+                )
+            finally:
+                os.chmod(hidden, 0o755)
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("cannot read", out.stderr)
 
     def test_the_cli_exits_two_for_a_revision_that_is_not_there(self):
         with tempfile.TemporaryDirectory() as tmp:

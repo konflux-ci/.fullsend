@@ -67,9 +67,9 @@ Removed repositories are reported so the change is visible, but nothing
 uninstalls them.
 
 A revision that is not a directory, holds no manifest (a wrong path cannot be
-told apart from a total deletion), a manifest that does not parse or carries
-an entry without a name, or a repository declared twice in one revision
-cannot be planned.
+told apart from a total deletion), a manifest that cannot be read, does not
+parse, repeats a key or carries an entry without a name, or a repository
+declared twice in one revision cannot be planned.
 
 Exit status: 0 planned, 2 could not plan. On 2 nothing is printed to stdout.
 """
@@ -102,6 +102,23 @@ class CannotPlan(Exception):
     """An input the planner will not judge. Always exit 2, never a plan."""
 
 
+class _ManifestLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a mapping repeating a key.
+
+    `yaml.safe_load` keeps the last value of a repeated key, which would drop
+    the repositories an earlier value declared before they are checked.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        keys = []
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in keys:
+                raise yaml.YAMLError(f"duplicate key {key!r}")
+            keys.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 class Declared(NamedTuple):
     """Where one revision declares a repository, and what it declares."""
 
@@ -113,8 +130,14 @@ def read_revision(root, label):
     """Every manifest under one revision, parsed, keyed by relative path."""
     if not os.path.isdir(root):
         raise CannotPlan(f"{label} is not a directory: {root}")
+
+    def failed(error):
+        raise CannotPlan(
+            f"{label}: cannot read {error.filename}: {error.strerror}"
+        )
+
     docs = {}
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=failed):
         if MANIFEST_NAME not in filenames:
             continue
         path = os.path.join(dirpath, MANIFEST_NAME)
@@ -122,10 +145,10 @@ def read_revision(root, label):
         try:
             with open(path, encoding="utf-8") as fh:
                 text = fh.read()
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise CannotPlan(f"{label}/{rel}: cannot read: {exc}")
         try:
-            docs[rel] = yaml.safe_load(text)
+            docs[rel] = yaml.load(text, Loader=_ManifestLoader)
         except yaml.YAMLError as exc:
             raise CannotPlan(f"{label}/{rel} does not parse as YAML: {exc}")
     if not docs:
@@ -170,8 +193,8 @@ def changed_fields(before, after, prefix=""):
     """Dotted paths whose value differs between two parsed declarations."""
     if isinstance(before, dict) and isinstance(after, dict):
         paths = []
-        for key in sorted(set(before) | set(after)):
-            path = f"{prefix}.{key}" if prefix else key
+        for key in sorted(set(before) | set(after), key=str):
+            path = f"{prefix}.{key}" if prefix else str(key)
             if key not in before or key not in after:
                 paths.append(path)
             else:
