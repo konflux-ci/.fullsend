@@ -2,10 +2,11 @@
 """Check a manifest's expected-drift declarations.
 
 `expected-drift.yaml` sits beside the manifest it qualifies. It names
-repositories the manifest declares and, for each, drift fields a reviewer has
-declared structural, each with a reason. This check is the guard over that
-file: a stale repository name, a field listed twice, or a field without a
-reason is a problem a reviewer cannot see.
+concrete repositories the manifest declares and, for each, drift fields a
+reviewer has declared structural, each with a reason. This check is the guard
+over that file: a stale repository name, a pattern that could never match a
+`repos status` row, a field listed twice, or a field without a reason is a
+problem a reviewer cannot see.
 
 The `field` value must equal the `field` `repos status --json` reports for the
 drift on that repository. The names come from the pinned fullsend source
@@ -53,7 +54,7 @@ def check(expected_text, manifest_text):
     declared = list(
         declared_entries(parse_manifest(manifest_text, "the manifest"), "the manifest")
     )
-    doc, problems = _document(expected_text)
+    doc, problems = _parse_declaration(expected_text)
     if doc is None:
         return problems
     repos = doc.get("repos")
@@ -69,6 +70,9 @@ def check(expected_text, manifest_text):
         if not isinstance(name, str) or not name:
             problems.append(f"repository entry {index} has no name")
             continue
+        if any(char in name for char in "*?["):
+            problems.append(f"project {name} is a pattern, not one repository")
+            continue
         if name.lower() in seen:
             problems.append(f"project {name} is listed twice")
             continue
@@ -82,7 +86,7 @@ def check(expected_text, manifest_text):
     return problems
 
 
-def _document(text):
+def _parse_declaration(text):
     """The parsed declaration, with its version checked; None when unreadable."""
     try:
         doc = yaml.safe_load(text)

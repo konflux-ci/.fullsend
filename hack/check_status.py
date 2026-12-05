@@ -421,7 +421,7 @@ def first_install_drift_only(fields, forge):
     return all(field in allowed for field in fields)
 
 
-def declared_expected(name, expected_drift):
+def declared_fields(name, expected_drift):
     """The field names a reviewed declaration gives one concrete repository."""
     if not expected_drift:
         return set()
@@ -495,7 +495,7 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
             else:
                 problems.append(f"problem: {name} is not installed")
 
-        expected = declared_expected(name, expected_drift)
+        expected = declared_fields(name, expected_drift)
         undeclared = [field for field in row["fields"] if field not in expected]
         declared_here = [field for field in row["fields"] if field in expected]
         if declared_here:

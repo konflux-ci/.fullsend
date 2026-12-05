@@ -116,6 +116,16 @@ class ProblemTests(unittest.TestCase):
     def test_a_version_other_than_one_is_a_problem(self):
         self.assert_problem("version: 2\nrepos: []\n", "version is 2, not 1")
 
+    def test_a_declaration_for_a_wildcard_is_a_problem(self):
+        # The consumers look up a concrete repository name, so a pattern here
+        # would never match and would look fine forever.
+        manifest = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/*\n"
+        self.assert_problem(
+            DECLARED.replace("konflux-ci/one", "konflux-ci/*"),
+            "project konflux-ci/* is a pattern, not one repository",
+            manifest_text=manifest,
+        )
+
     def test_a_field_entry_with_no_field_name_is_a_problem(self):
         self.assert_problem(
             DECLARED.replace("        - field: event-poll", "        - field: \"\""),

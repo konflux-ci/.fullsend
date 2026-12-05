@@ -98,7 +98,7 @@ from check_status import (
     CannotCheck,
     attach_rows,
     declared_entries,
-    declared_expected,
+    declared_fields,
     parse_manifest,
     parse_payload,
     read_text,
@@ -214,7 +214,7 @@ def newest_open(issues):
 
 def split_drifts(row, name, expected_drift):
     """The reported drifts, split into undeclared and declared expected."""
-    declared = declared_expected(name, expected_drift)
+    declared = declared_fields(name, expected_drift)
     undeclared, expected = [], []
     for drift in row["drifts"] if row is not None else []:
         if drift["field"] in declared:
@@ -280,9 +280,9 @@ def build_report(manifest_text, payload_text, run_url, issues, expected_drift=No
         if row is not None and row["error"]:
             records.append(record(name, "none", None, None))
             continue
-        drifts, expected = split_drifts(row, name, expected_drift)
+        drifts, declared = split_drifts(row, name, expected_drift)
         if drifts:
-            body = render_body(name, drifts, run_url, [d["field"] for d in expected])
+            body = render_body(name, drifts, run_url, [d["field"] for d in declared])
             open_issue = newest_open(repo_issues)
             if open_issue is not None:
                 records.append(record(name, "update", open_issue["number"], body))
