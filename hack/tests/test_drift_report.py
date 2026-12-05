@@ -50,6 +50,19 @@ The drifted fields are listed below, sorted by name.
 Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
 """
 
+BODY_SPACE = """\
+<!-- fullsend drift: konflux-ci/one -->
+
+`konflux-ci/one` no longer matches its fullsend manifest declaration.
+The drifted fields are listed below, sorted by name.
+
+- `.github/workflows/fullsend.yml`
+  - expected: ` `
+  - actual: `y`
+
+Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
+"""
+
 OTHER_RUN = "https://github.com/konflux-ci/.fullsend/actions/runs/456"
 
 BODY_SORTED = """\
@@ -493,6 +506,18 @@ class IssueInputTests(unittest.TestCase):
 
 
 class BodyEscapingTests(unittest.TestCase):
+    def test_a_whitespace_only_value_is_not_padded(self):
+        records = report(
+            manifest("konflux-ci/one"),
+            payload(
+                row(
+                    "konflux-ci/one",
+                    drifts=[drift(".github/workflows/fullsend.yml", " ", "y")],
+                )
+            ),
+        )
+        self.assertEqual(records[0]["body"], BODY_SPACE)
+
     def test_a_backtick_and_newline_stay_in_one_code_span(self):
         records = report(
             manifest("konflux-ci/one"),
@@ -531,6 +556,26 @@ class CannotCheckTests(unittest.TestCase):
             )
         self.assertIn("expected", str(raised.exception))
 
+    def test_case_variant_status_rows_cannot_be_checked(self):
+        with self.assertRaises(dr.CannotCheck) as raised:
+            report(
+                manifest("konflux-ci/one"),
+                payload(row("konflux-ci/one"), row("Konflux-CI/One")),
+            )
+        self.assertIn("more than once", str(raised.exception))
+
+    def test_case_variant_open_issues_cannot_be_checked(self):
+        with self.assertRaises(dr.CannotCheck) as raised:
+            report(
+                manifest("konflux-ci/one"),
+                payload(row("konflux-ci/one")),
+                issues=[
+                    issue(1, "konflux-ci/one", "open"),
+                    issue(2, "Konflux-CI/One", "open"),
+                ],
+            )
+        self.assertIn("more than one open", str(raised.exception))
+
     def test_more_than_one_open_issue_cannot_be_checked(self):
         with self.assertRaises(dr.CannotCheck) as raised:
             report(
@@ -567,6 +612,31 @@ class CannotCheckTests(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         self.assertEqual(out.stdout, "")
         self.assertIn("not text", out.stderr)
+
+
+class CaseJoinTests(unittest.TestCase):
+    def test_a_case_variant_issue_matches_the_payload_row(self):
+        self.assertEqual(
+            report(
+                manifest("konflux-ci/one"),
+                payload(
+                    row(
+                        "konflux-ci/one",
+                        drifts=[drift(".github/workflows/fullsend.yml")],
+                    )
+                ),
+                issues=[issue(7, "Konflux-CI/One", "open")],
+            ),
+            [
+                {
+                    "repo": "konflux-ci/one",
+                    "action": "update",
+                    "issue": 7,
+                    "title": "fullsend drift: konflux-ci/one",
+                    "body": BODY_ONE,
+                }
+            ],
+        )
 
 
 if __name__ == "__main__":

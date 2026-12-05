@@ -50,10 +50,11 @@ not mention is not observed by this run; because this report sees one
 manifest, its issue may belong to another manifest, so it gets `none` rather
 than a close that could hit a repository this run does not own.
 
+Repository names are compared case-insensitively, as manifest matching is.
 The payload must cover the manifest. A declared entry the payload omits, a
-payload row the manifest does not declare, a repository named twice, a drift
-whose expected or actual is not text, or a repository with more than one open
-drift issue cannot be checked (exit 2).
+payload row the manifest does not declare, a repository named twice in any
+capitalization, a drift whose expected or actual is not text, or a repository
+with more than one open drift issue cannot be checked (exit 2).
 
 The body is stable across runs with the same drift: fields are sorted by name,
 there is no timestamp, and the only line that changes is the run link. It looks
@@ -116,6 +117,11 @@ def repo_from_title(title):
     return name
 
 
+def repo_key(name):
+    """Repository names are case-insensitive, as manifest matching is."""
+    return name.lower()
+
+
 def parse_issues(issues):
     """Validate the existing issues and group them by the repository they name."""
     if not isinstance(issues, list):
@@ -134,25 +140,33 @@ def parse_issues(issues):
             )
         state = state.lower()
         name = repo_from_title(item.get("title"))
-        grouped.setdefault(name, []).append(
-            {"number": number, "title": item["title"], "state": state}
+        grouped.setdefault(repo_key(name), []).append(
+            {
+                "number": number,
+                "title": item["title"],
+                "state": state,
+                "repo": name,
+            }
         )
-    for name, items in grouped.items():
+    for items in grouped.values():
         if sum(1 for item in items if item["state"] == "open") > 1:
-            raise CannotCheck(f"{name} has more than one open drift issue")
+            raise CannotCheck(
+                f"{items[0]['repo']} has more than one open drift issue"
+            )
     return grouped
 
 
 def index_rows(rows):
-    """Map repository name to its payload row, refusing a repeated name."""
-    by_name = {}
+    """Map a case-insensitive repository key to its row, refusing a repeat."""
+    by_key = {}
     for row in rows:
-        if row["name"] in by_name:
+        key = repo_key(row["name"])
+        if key in by_key:
             raise CannotCheck(
                 f"the status payload mentions {row['name']} more than once"
             )
-        by_name[row["name"]] = row
-    return by_name
+        by_key[key] = row
+    return by_key
 
 
 def require_text_drifts(rows):
@@ -172,7 +186,11 @@ def code_span(value):
     text = " ".join(value.splitlines())
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     fence = "`" * (longest + 1)
-    pad = " " if text[:1] in ("`", " ") or text[-1:] in ("`", " ") else ""
+    pad = (
+        " "
+        if text.strip() and (text[:1] in ("`", " ") or text[-1:] in ("`", " "))
+        else ""
+    )
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
@@ -232,12 +250,13 @@ def build_report(manifest_text, payload_text, run_url, issues, expected_drift=()
     attach_rows(rows, declared, "the manifest")
     grouped = parse_issues(issues)
 
-    rows_by_name = index_rows(rows)
+    rows_by_key = index_rows(rows)
     require_text_drifts(rows)
     records = []
-    for name in sorted(set(rows_by_name) | set(grouped)):
-        row = rows_by_name.get(name)
-        repo_issues = grouped.get(name, [])
+    for key in sorted(set(rows_by_key) | set(grouped)):
+        row = rows_by_key.get(key)
+        repo_issues = grouped.get(key, [])
+        name = row["name"] if row is not None else newest(repo_issues)["repo"]
         if row is not None and row["error"]:
             records.append(record(name, "none", None, None))
             continue
