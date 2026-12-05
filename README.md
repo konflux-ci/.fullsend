@@ -19,6 +19,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/check_fleet_pin.py` | Fails a manifest whose `github.fullsend_ref` differs from the pin, and a reusable-workflow reference whose rendered `# vX.Y.Z` comment or ref does not match it. |
 | `hack/check_status.py` | Classifies one manifest change against a `repos status --json` payload: drift is judged per entry, repaired fields are reported rather than blocking, and an input it cannot judge exits 2. The job that supplies the payload is KFLUXDP-1472. |
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
+| `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
 | `.github/workflows/manifest-check.yml` | `fleet-pin` builds the CLI once from the pin; `manifest-overlap` and `validate-manifest (<manifest>)` run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
