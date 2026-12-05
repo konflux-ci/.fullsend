@@ -22,32 +22,37 @@ manifest that declares it differs, or when its declaration changed.
 Declarations are compared as parsed documents, so a comment-only or
 formatting-only edit is not a change.
 
-A move between manifests is one record and one install. The manifest is what
-renders a repository, and a manifest's own settings -- the pin, the mint URL
--- take part in that render, so the plan does not assume the bytes are the
-same after a move. When the declaration did not change the install is
-idempotent and opens nothing.
+A move between manifests is one record, and it is installed only when the
+declaration changed with it. A pure move changes which manifest owns the
+repository, not what the repository should contain, so it plans no install.
 
 Output: one JSON object on stdout.
 
   {
     "repositories": [
       {"name": "konflux-ci/x", "change": "added",
-       "manifest": "konflux-ci/repos.yaml", "manifest_before": null},
+       "manifest": "konflux-ci/repos.yaml", "manifest_before": null,
+       "install": true},
       {"name": "konflux-ci/y", "change": "removed",
-       "manifest": null, "manifest_before": "konflux-ci/repos.yaml"},
+       "manifest": null, "manifest_before": "konflux-ci/repos.yaml",
+       "install": false},
       {"name": "konflux-ci/z", "change": "moved",
        "manifest": "konflux-ci/release-team/repos.yaml",
-       "manifest_before": "konflux-ci/repos.yaml"},
+       "manifest_before": "konflux-ci/repos.yaml",
+       "install": false},
       {"name": "konflux-ci/w", "change": "updated",
        "manifest": "konflux-ci/repos.yaml",
        "manifest_before": "konflux-ci/repos.yaml",
-       "fields": ["config.roles"], "repaired_only": false}
+       "fields": ["config.roles"], "repaired_only": false,
+       "install": true}
     ],
-    "summary": "4 repositories: 1 added, 1 updated, 1 moved, 1 removed; 3 to install"
+    "summary": "4 repositories: 1 added, 1 updated, 1 moved, 1 removed; 2 to install"
   }
 
 `change` is added, removed, moved or updated; records are sorted by name.
+`install` says whether the apply job runs the installer for it: yes for an
+added or updated entry, and for a move that also changed the declaration; no
+for a pure move or a removal.
 `manifest` is where the head revision declares the repository (null when
 removed), `manifest_before` where the base revision declares it (null when
 added); both are relative to the revision directory. `fields` lists the
@@ -61,10 +66,10 @@ settings -- the pin, the mint URL -- is not attributed to one repository
 here; whether it reinstalls that manifest's repositories is the apply job's
 call, not the plan's.
 
-The summary counts repositories. "to install" is the added, updated and moved
-ones: they are the installs the apply job runs from the head manifest.
-Removed repositories are reported so the change is visible, but nothing
-uninstalls them.
+The summary counts repositories, and "to install" is the number of records
+with `install` true -- the installs the apply job runs from the head
+manifest. Removed repositories are reported so the change is visible, but
+nothing uninstalls them.
 
 A revision that is not a directory, holds no manifest (a wrong path cannot be
 told apart from a total deletion), a manifest that cannot be read, does not
@@ -95,7 +100,6 @@ FORGES = ("github", "gitlab")
 REPAIRED_FIELDS = ("config.tracker", "config.inference")
 
 CHANGE_ORDER = ("added", "updated", "moved", "removed")
-INSTALLED = ("added", "updated", "moved")
 
 
 class CannotPlan(Exception):
@@ -219,6 +223,7 @@ def plan_one(name, before, after):
             "change": "added",
             "manifest": after.manifest,
             "manifest_before": None,
+            "install": True,
         }
     if after is None:
         return {
@@ -226,15 +231,18 @@ def plan_one(name, before, after):
             "change": "removed",
             "manifest": None,
             "manifest_before": before.manifest,
+            "install": False,
         }
     fields = changed_fields(before.entry, after.entry)
-    if before.manifest == after.manifest and not fields:
+    moved = before.manifest != after.manifest
+    if not moved and not fields:
         return None
     record = {
         "name": name,
-        "change": "moved" if before.manifest != after.manifest else "updated",
+        "change": "moved" if moved else "updated",
         "manifest": after.manifest,
         "manifest_before": before.manifest,
+        "install": bool(fields) if moved else True,
     }
     if fields:
         record["fields"] = fields
@@ -251,7 +259,7 @@ def summarize(records):
         for change in CHANGE_ORDER
     }
     detail = ", ".join(f"{counts[c]} {c}" for c in CHANGE_ORDER if counts[c])
-    to_install = sum(counts[c] for c in INSTALLED)
+    to_install = sum(1 for r in records if r["install"])
     noun = "repository" if len(records) == 1 else "repositories"
     return f"{len(records)} {noun}: {detail}; {to_install} to install"
 

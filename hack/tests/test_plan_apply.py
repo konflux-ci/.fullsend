@@ -98,6 +98,7 @@ class AddedAndRemovedTests(unittest.TestCase):
                     "change": "added",
                     "manifest": FLEET,
                     "manifest_before": None,
+                    "install": True,
                 }
             ],
         )
@@ -118,6 +119,7 @@ class AddedAndRemovedTests(unittest.TestCase):
                     "change": "removed",
                     "manifest": None,
                     "manifest_before": FLEET,
+                    "install": False,
                 }
             ],
         )
@@ -158,6 +160,7 @@ class MoveTests(unittest.TestCase):
                     "change": "moved",
                     "manifest": TEAM,
                     "manifest_before": FLEET,
+                    "install": False,
                 }
             ],
         )
@@ -174,17 +177,18 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(all_records[0]["change"], "moved")
         self.assertEqual(all_records[0]["manifest_before"], TEAM)
         self.assertEqual(all_records[0]["manifest"], FLEET)
+        self.assertFalse(all_records[0]["install"])
 
-    def test_a_moved_entry_is_installed_once(self):
+    def test_a_pure_move_is_not_installed(self):
         self.assertEqual(
             plan(
                 {FLEET: manifest(entry("konflux-ci/b"))},
                 {TEAM: manifest(entry("konflux-ci/b"))},
             )["summary"],
-            "1 repository: 1 moved; 1 to install",
+            "1 repository: 1 moved; 0 to install",
         )
 
-    def test_a_move_with_a_changed_field_stays_one_record(self):
+    def test_a_move_with_a_changed_field_is_installed_once(self):
         all_records = records(
             {FLEET: manifest(entry("konflux-ci/b"))},
             {TEAM: manifest(entry("konflux-ci/b", roles=("fullsend",)))},
@@ -193,6 +197,7 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(all_records[0]["change"], "moved")
         self.assertEqual(all_records[0]["fields"], ["config.roles"])
         self.assertFalse(all_records[0]["repaired_only"])
+        self.assertTrue(all_records[0]["install"])
 
 
 class ManifestFileTests(unittest.TestCase):
@@ -337,6 +342,7 @@ class FieldTests(unittest.TestCase):
             record["fields"], ["config.tracker.github.allowed_targets.repos"]
         )
         self.assertTrue(record["repaired_only"])
+        self.assertTrue(record["install"])
 
     def test_another_repaired_block_is_flagged_as_repaired(self):
         record = by_name(
@@ -420,7 +426,7 @@ class SummaryTests(unittest.TestCase):
                 },
             )["summary"],
             "4 repositories: 1 added, 1 updated, 1 moved, 1 removed; "
-            "3 to install",
+            "2 to install",
         )
 
     def test_one_repository_is_not_a_plural(self):
@@ -487,6 +493,7 @@ class CliTests(unittest.TestCase):
                         "change": "added",
                         "manifest": TEAM,
                         "manifest_before": None,
+                        "install": True,
                     }
                 ],
                 "summary": "1 repository: 1 added; 1 to install",
