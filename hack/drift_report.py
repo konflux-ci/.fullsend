@@ -240,7 +240,7 @@ def render_body(name, drifts, run_url, expected=()):
         lines.append(f"  - expected: {code_span(drift['expected'])}")
         lines.append(f"  - actual: {code_span(drift['actual'])}")
     if expected:
-        names = ", ".join(f"`{field}`" for field in sorted(expected))
+        names = ", ".join(code_span(field) for field in sorted(expected))
         lines.extend(
             [
                 "",

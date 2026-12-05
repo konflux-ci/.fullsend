@@ -126,6 +126,32 @@ class ProblemTests(unittest.TestCase):
             manifest_text=manifest,
         )
 
+    def test_a_repeated_repos_key_is_a_problem(self):
+        # yaml.safe_load keeps the last value, dropping the first list.
+        self.assert_problem(
+            DECLARED
+            + "repos:\n"
+            + "    - name: konflux-ci/two\n      fields:\n"
+            + "        - field: jira-poll\n          reason: again\n",
+            "duplicate key 'repos'",
+        )
+
+    def test_a_repeated_fields_key_is_a_problem(self):
+        self.assert_problem(
+            """\
+version: 1
+repos:
+    - name: konflux-ci/one
+      fields:
+        - field: event-poll
+          reason: first
+      fields:
+        - field: slash-poll
+          reason: second
+""",
+            "duplicate key 'fields'",
+        )
+
     def test_a_field_entry_with_no_field_name_is_a_problem(self):
         self.assert_problem(
             DECLARED.replace("        - field: event-poll", "        - field: \"\""),

@@ -5,8 +5,8 @@
 concrete repositories the manifest declares and, for each, drift fields a
 reviewer has declared structural, each with a reason. This check is the guard
 over that file: a stale repository name, a pattern that could never match a
-`repos status` row, a field listed twice, or a field without a reason is a
-problem a reviewer cannot see.
+`repos status` row, a field listed twice, a repeated mapping key, or a field
+without a reason is a problem a reviewer cannot see.
 
 The `field` value must equal the `field` `repos status --json` reports for the
 drift on that repository. The names come from the pinned fullsend source
@@ -49,6 +49,23 @@ EXIT_PROBLEMS = 1
 EXIT_CANNOT_CHECK = 2
 
 
+class _DeclarationLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a mapping repeating a key.
+
+    `yaml.safe_load` keeps the last value of a repeated key, which would drop
+    the declarations an earlier value made before they are checked.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        keys = []
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in keys:
+                raise yaml.YAMLError(f"duplicate key {key!r}")
+            keys.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def check(expected_text, manifest_text):
     """Every problem with one expected-drift file, read against its manifest."""
     declared = list(
@@ -89,7 +106,7 @@ def check(expected_text, manifest_text):
 def _parse_declaration(text):
     """The parsed declaration, with its version checked; None when unreadable."""
     try:
-        doc = yaml.safe_load(text)
+        doc = yaml.load(text, Loader=_DeclarationLoader)
     except yaml.YAMLError as exc:
         return None, [f"does not parse as YAML: {exc}"]
     if not isinstance(doc, dict):

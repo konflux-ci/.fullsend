@@ -78,6 +78,21 @@ Expected drift, not tracked here (`expected-drift.yaml` beside the manifest): `e
 Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
 """
 
+BODY_DECLARED_ESCAPED = """\
+<!-- fullsend drift: konflux-ci/one -->
+
+`konflux-ci/one` no longer matches its fullsend manifest declaration.
+The drifted fields are listed below, sorted by name.
+
+- `slash-poll`
+  - expected: `active`
+  - actual: `inactive`
+
+Expected drift, not tracked here (`expected-drift.yaml` beside the manifest): ``a`b c``.
+
+Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
+"""
+
 OTHER_RUN = "https://github.com/konflux-ci/.fullsend/actions/runs/456"
 
 BODY_SORTED = """\
@@ -489,6 +504,16 @@ class ExpectedDriftTests(unittest.TestCase):
             expected_drift={"Konflux-CI/One": ["event-poll"]},
         )
         self.assertEqual(record["action"], "close")
+
+    def test_a_declared_field_name_with_a_backtick_stays_a_code_span(self):
+        record = self.record(
+            [
+                drift("a`b\nc", "x", "y"),
+                drift("slash-poll", "active", "inactive"),
+            ],
+            expected_drift={"konflux-ci/one": ["a`b\nc"]},
+        )
+        self.assertEqual(record["body"], BODY_DECLARED_ESCAPED)
 
     def test_an_error_still_does_nothing_when_fields_are_declared(self):
         record = report(
