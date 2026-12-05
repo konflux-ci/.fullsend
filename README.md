@@ -14,11 +14,13 @@ manifest edit here, reviewed as a pull request.
 | Path | What it holds |
 |---|---|
 | `manifests/konflux-ci/repos.yaml` | Declared repositories for the org. The only place fleet configuration is edited. |
+| `manifests/konflux-ci/expected-drift.yaml` | Drift this manifest's reviewer has declared structural, per repository and field with a reason; one sits beside each manifest. A field not named here is reported normally. |
 | `fullsend.pin` | The fleet pin: one release tag, and the only version any CI job uses. |
 | `hack/build-fullsend.sh` | Builds the `fullsend` CLI and `validate-manifest` once from `fullsend.pin` (`--pin`), or from a manifest for the preview probes. |
 | `hack/check_fleet_pin.py` | Fails a manifest whose `github.fullsend_ref` differs from the pin, and a reusable-workflow reference whose rendered `# vX.Y.Z` comment or ref does not match it. |
-| `hack/check_status.py` | Classifies one manifest change against a `repos status --json` payload: drift is judged per entry, repaired fields are reported rather than blocking, and an input it cannot judge exits 2. The job that supplies the payload is KFLUXDP-1472. |
-| `hack/drift_report.py` | Decides the nightly drift issues for one manifest: one record per repository (`open`, `update`, `reopen`, `close`, `none`) plus the stable issue body, from a `repos status --json` payload and the existing issues. The job that acts on the records is KFLUXDP-1474. |
+| `hack/check_expected_drift.py` | Checks the `expected-drift.yaml` beside a manifest: only projects that manifest declares, each field once per project, every field with a reason. Exit 0 clean, 1 problems, 2 could not check. |
+| `hack/check_status.py` | Classifies one manifest change against a `repos status --json` payload: drift is judged per entry, repaired fields and fields declared in the manifest's `expected-drift.yaml` are reported rather than blocking, and an input it cannot judge exits 2. The job that supplies the payload is KFLUXDP-1472. |
+| `hack/drift_report.py` | Decides the nightly drift issues for one manifest: one record per repository (`open`, `update`, `reopen`, `close`, `none`) plus the stable issue body, from a `repos status --json` payload and the existing issues. Drift made only of fields declared in the manifest's `expected-drift.yaml` closes an open issue; a mixed report lists only the undeclared fields. The job that acts on the records is KFLUXDP-1474. |
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
 | `.github/workflows/manifest-check.yml` | `fleet-pin` builds the CLI once from the pin; `manifest-overlap` and `validate-manifest (<manifest>)` run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
@@ -54,7 +56,6 @@ is committed today:
 | `Apply Manifest`: install on merge, opening pull requests in the targets | KFLUXDP-1462 |
 | Nightly drift issues, one per repo, closed on converge | KFLUXDP-1463 |
 | Bump automation with release notes | KFLUXDP-1465 |
-| Declared expected-drift beside a manifest | KFLUXDP-1468 |
 
 ## Converging a change
 

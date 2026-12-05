@@ -101,8 +101,11 @@ breaks the repositories still using the org shim.
   upgraded to a common baseline, and repos move out of it into a team manifest
   once that team takes over the file. Deleting an entry from the fleet manifest
   and adding it to the team manifest is one change, not two.
-- No expected-drift allowlist. Drift is drift; if a repository legitimately
-  differs, declare the difference in its manifest entry instead of exempting it.
+- **No unreviewed drift allowlist.** An allowlist that silences drift stays
+  banned. A difference that is structural for a repository's role is stated
+  per field, with a reason, in the `expected-drift.yaml` beside its manifest,
+  and reviewed with that manifest — not by exempting the repository or the
+  field anywhere else.
 
 ## 6. Jira polling on `konflux-ci/konflux-ui`
 
