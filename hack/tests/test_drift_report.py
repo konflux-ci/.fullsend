@@ -63,6 +63,21 @@ The drifted fields are listed below, sorted by name.
 Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
 """
 
+BODY_MIXED = """\
+<!-- fullsend drift: konflux-ci/one -->
+
+`konflux-ci/one` no longer matches its fullsend manifest declaration.
+The drifted fields are listed below, sorted by name.
+
+- `slash-poll`
+  - expected: `active`
+  - actual: `inactive`
+
+Expected drift, not tracked here (`expected-drift.yaml` beside the manifest): `event-poll`.
+
+Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
+"""
+
 OTHER_RUN = "https://github.com/konflux-ci/.fullsend/actions/runs/456"
 
 BODY_SORTED = """\
@@ -362,29 +377,133 @@ class BodyTests(unittest.TestCase):
         self.assertTrue(first[changed[0]].startswith("Observed by: "))
 
 
-class ExpectedDriftSeamTests(unittest.TestCase):
+class ExpectedDriftTests(unittest.TestCase):
+    """`expected_drift` maps a repository to the fields its reviewed file covers."""
+
+    def record(self, drifts, issues=(), expected_drift=None, name="konflux-ci/one"):
+        return report(
+            manifest(name),
+            payload(row(name, drifts=drifts)),
+            issues=list(issues),
+            expected_drift=expected_drift,
+        )[0]
+
     def test_a_field_declared_expected_does_not_make_a_repo_drifted(self):
         self.assertEqual(
-            report(
-                manifest("konflux-ci/one"),
-                payload(
-                    row(
-                        "konflux-ci/one",
-                        drifts=[drift(".github/workflows/fullsend.yml", "x", "y")],
-                    )
-                ),
-                expected_drift=[".github/workflows/fullsend.yml"],
+            self.record(
+                [drift(".github/workflows/fullsend.yml", "x", "y")],
+                expected_drift={
+                    "konflux-ci/one": [".github/workflows/fullsend.yml"]
+                },
             ),
-            [
-                {
-                    "repo": "konflux-ci/one",
-                    "action": "none",
-                    "issue": None,
-                    "title": "fullsend drift: konflux-ci/one",
-                    "body": None,
-                }
-            ],
+            {
+                "repo": "konflux-ci/one",
+                "action": "none",
+                "issue": None,
+                "title": "fullsend drift: konflux-ci/one",
+                "body": None,
+            },
         )
+
+    def test_all_expected_drift_closes_an_open_issue(self):
+        self.assertEqual(
+            self.record(
+                [drift("event-poll", "active", "inactive")],
+                issues=[issue(5, "konflux-ci/one", "open")],
+                expected_drift={"konflux-ci/one": ["event-poll"]},
+            ),
+            {
+                "repo": "konflux-ci/one",
+                "action": "close",
+                "issue": 5,
+                "title": "fullsend drift: konflux-ci/one",
+                "body": None,
+            },
+        )
+
+    def test_all_expected_drift_does_not_reopen_a_closed_issue(self):
+        self.assertEqual(
+            self.record(
+                [drift("event-poll", "active", "inactive")],
+                issues=[issue(5, "konflux-ci/one", "closed")],
+                expected_drift={"konflux-ci/one": ["event-poll"]},
+            )["action"],
+            "none",
+        )
+
+    def test_a_mixed_report_opens_with_only_the_unexpected_field(self):
+        self.assertEqual(
+            self.record(
+                [
+                    drift("event-poll", "active", "inactive"),
+                    drift("slash-poll", "active", "inactive"),
+                ],
+                expected_drift={"konflux-ci/one": ["event-poll"]},
+            ),
+            {
+                "repo": "konflux-ci/one",
+                "action": "open",
+                "issue": None,
+                "title": "fullsend drift: konflux-ci/one",
+                "body": BODY_MIXED,
+            },
+        )
+
+    def test_a_mixed_report_updates_an_open_issue_with_only_the_unexpected_field(self):
+        record = self.record(
+            [
+                drift("event-poll", "active", "inactive"),
+                drift("slash-poll", "active", "inactive"),
+            ],
+            issues=[issue(7, "konflux-ci/one", "open")],
+            expected_drift={"konflux-ci/one": ["event-poll"]},
+        )
+        self.assertEqual(record["action"], "update")
+        self.assertEqual(record["issue"], 7)
+        self.assertEqual(record["body"], BODY_MIXED)
+
+    def test_a_declaration_for_another_repository_does_not_suppress(self):
+        record = self.record(
+            [drift(".github/workflows/fullsend.yml")],
+            expected_drift={
+                "konflux-ci/two": [".github/workflows/fullsend.yml"]
+            },
+        )
+        self.assertEqual(record["action"], "open")
+        self.assertEqual(record["body"], BODY_ONE)
+
+    def test_a_field_name_that_is_not_exact_still_reports(self):
+        record = self.record(
+            [drift(".github/workflows/fullsend.yml")],
+            expected_drift={
+                "konflux-ci/one": [".github/workflows/fullsend.yml.old"]
+            },
+        )
+        self.assertEqual(record["action"], "open")
+        self.assertEqual(record["body"], BODY_ONE)
+
+    def test_a_repository_key_is_matched_case_insensitively(self):
+        record = self.record(
+            [drift("event-poll")],
+            issues=[issue(5, "konflux-ci/one", "open")],
+            expected_drift={"Konflux-CI/One": ["event-poll"]},
+        )
+        self.assertEqual(record["action"], "close")
+
+    def test_an_error_still_does_nothing_when_fields_are_declared(self):
+        record = report(
+            manifest("konflux-ci/one"),
+            payload(
+                row(
+                    "konflux-ci/one",
+                    error="boom",
+                    drifts=[drift("event-poll")],
+                )
+            ),
+            issues=[issue(5, "konflux-ci/one", "open")],
+            expected_drift={"konflux-ci/one": ["event-poll"]},
+        )[0]
+        self.assertEqual(record["action"], "none")
 
 
 class OrderTests(unittest.TestCase):

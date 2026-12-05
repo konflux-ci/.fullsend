@@ -41,6 +41,10 @@ Output: one JSON object on stdout, records sorted by repository.
   close   observed no drift and an open issue  -> close it
   none    nothing to do; `issue` and `body` null
 
+A repository whose only drift is declared expected behaves like a converged
+one: any open issue is closed. A mixed report still opens, updates or reopens,
+lists only the undeclared fields, and names the declared ones in one line.
+
 A repository is drifted when the payload lists at least one drift field. An
 error is neither drift nor evidence of convergence: a repository that errored
 gets `none` whether or not it has an issue, so a failed run neither opens,
@@ -75,9 +79,12 @@ The transport and label are left to KFLUXDP-1474.
 
 `build_report` takes the same inputs as data and returns the same records; it
 is the seam the tests use. Its `expected_drift` argument is the single seam for
-KFLUXDP-1468: field names listed there are treated as expected and not
-reported. It defaults to nothing expected; interpreting declarations beside a
-manifest is that ticket's job.
+KFLUXDP-1468: a mapping from repository name to the drift fields its reviewed
+`expected-drift.yaml` declares structural. Drift made only of those fields is
+not tracked, so it closes an open issue exactly as convergence does; a mixed
+report lists only the undeclared fields and adds one line naming the declared
+ones and where they are declared. It defaults to nothing expected; reading the
+file beside a manifest is the caller's job.
 
 Exit status: 0 decided, 2 could not check. On 2 nothing is printed to stdout.
 """
@@ -91,6 +98,7 @@ from check_status import (
     CannotCheck,
     attach_rows,
     declared_entries,
+    declared_expected,
     parse_manifest,
     parse_payload,
     read_text,
@@ -204,16 +212,19 @@ def newest_open(issues):
     return newest([item for item in issues if item["state"] == "open"])
 
 
-def active_drifts(row, expected_drift):
-    """The drift entries still worth reporting, minus declared expected ones."""
-    return [
-        drift
-        for drift in (row["drifts"] if row is not None else [])
-        if drift["field"] not in expected_drift
-    ]
+def split_drifts(row, name, expected_drift):
+    """The reported drifts, split into undeclared and declared expected."""
+    declared = declared_expected(name, expected_drift)
+    undeclared, expected = [], []
+    for drift in row["drifts"] if row is not None else []:
+        if drift["field"] in declared:
+            expected.append(drift)
+        else:
+            undeclared.append(drift)
+    return undeclared, expected
 
 
-def render_body(name, drifts, run_url):
+def render_body(name, drifts, run_url, expected=()):
     """The stable issue body: sorted fields and one volatile run line."""
     lines = [
         f"<!-- fullsend drift: {name} -->",
@@ -228,6 +239,15 @@ def render_body(name, drifts, run_url):
         lines.append(f"- {code_span(drift['field'])}")
         lines.append(f"  - expected: {code_span(drift['expected'])}")
         lines.append(f"  - actual: {code_span(drift['actual'])}")
+    if expected:
+        names = ", ".join(f"`{field}`" for field in sorted(expected))
+        lines.extend(
+            [
+                "",
+                "Expected drift, not tracked here "
+                f"(`expected-drift.yaml` beside the manifest): {names}.",
+            ]
+        )
     lines.extend(["", f"Observed by: {run_url}"])
     return "\n".join(lines) + "\n"
 
@@ -242,7 +262,7 @@ def record(name, action, issue, body):
     }
 
 
-def build_report(manifest_text, payload_text, run_url, issues, expected_drift=()):
+def build_report(manifest_text, payload_text, run_url, issues, expected_drift=None):
     """One record per repository, decided from the manifest, payload and issues."""
     doc = parse_manifest(manifest_text, "the manifest")
     rows = parse_payload(payload_text)
@@ -260,9 +280,9 @@ def build_report(manifest_text, payload_text, run_url, issues, expected_drift=()
         if row is not None and row["error"]:
             records.append(record(name, "none", None, None))
             continue
-        drifts = active_drifts(row, expected_drift)
+        drifts, expected = split_drifts(row, name, expected_drift)
         if drifts:
-            body = render_body(name, drifts, run_url)
+            body = render_body(name, drifts, run_url, [d["field"] for d in expected])
             open_issue = newest_open(repo_issues)
             if open_issue is not None:
                 records.append(record(name, "update", open_issue["number"], body))
