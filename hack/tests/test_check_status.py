@@ -196,6 +196,156 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
         self.assertEqual(report.problems, [])
 
+HEAD_CHANGED = """\
+version: 1
+github:
+  repos:
+    - name: konflux-ci/one
+      config:
+        roles: [fullsend, triage]
+"""
+
+BASE_CHANGED = """\
+version: 1
+github:
+  repos:
+    - name: konflux-ci/one
+      config:
+        roles: [fullsend]
+"""
+
+
+def drifted(*fields):
+    return json.dumps(
+        {
+            "repos": [
+                {
+                    "owner": "konflux-ci",
+                    "repo": "one",
+                    "installed": True,
+                    "drifts": [
+                        {"field": field, "expected": "x", "actual": "y"}
+                        for field in fields
+                    ],
+                }
+            ]
+        }
+    )
+
+
+class ExpectedDriftTests(unittest.TestCase):
+    """`expected_drift` names the fields a reviewed file declares structural."""
+
+    def test_a_declared_field_is_reported_not_a_problem(self):
+        report = cs.classify(
+            HEAD_CHANGED,
+            BASE_CHANGED,
+            drifted("event-poll"),
+            expected_drift={"konflux-ci/one": ["event-poll"]},
+        )
+        self.assertEqual(report.problems, [])
+        self.assertEqual(report.verdict, "pass")
+        self.assertIn(
+            "note: konflux-ci/one has drift on fields declared expected; "
+            "reported, not blocking: event-poll",
+            report.notes,
+        )
+        self.assertEqual(report.table, [("konflux-ci/one", "installed", "event-poll")])
+
+    def test_mixed_drift_fails_naming_only_the_undeclared_field(self):
+        report = cs.classify(
+            HEAD_CHANGED,
+            BASE_CHANGED,
+            drifted("event-poll", "slash-poll"),
+            expected_drift={"konflux-ci/one": ["event-poll"]},
+        )
+        self.assertEqual(
+            report.problems,
+            [
+                "problem: konflux-ci/one has drifted: slash-poll "
+                "(the entry's declaration changed)"
+            ],
+        )
+        self.assertIn(
+            "note: konflux-ci/one has drift on fields declared expected; "
+            "reported, not blocking: event-poll",
+            report.notes,
+        )
+
+    def test_a_declaration_for_another_repository_does_not_suppress(self):
+        report = cs.classify(
+            HEAD_CHANGED,
+            BASE_CHANGED,
+            drifted("event-poll"),
+            expected_drift={"konflux-ci/two": ["event-poll"]},
+        )
+        self.assertEqual(
+            report.problems,
+            [
+                "problem: konflux-ci/one has drifted: event-poll "
+                "(the entry's declaration changed)"
+            ],
+        )
+
+    def test_a_field_name_that_is_not_exact_still_fails(self):
+        report = cs.classify(
+            HEAD_CHANGED,
+            BASE_CHANGED,
+            drifted("event-poll"),
+            expected_drift={"konflux-ci/one": ["event_poll"]},
+        )
+        self.assertEqual(
+            report.problems,
+            [
+                "problem: konflux-ci/one has drifted: event-poll "
+                "(the entry's declaration changed)"
+            ],
+        )
+        self.assertEqual(report.notes, [])
+
+    def test_a_repository_key_is_matched_case_insensitively(self):
+        report = cs.classify(
+            HEAD_CHANGED,
+            BASE_CHANGED,
+            drifted("event-poll"),
+            expected_drift={"Konflux-CI/One": ["event-poll"]},
+        )
+        self.assertEqual(report.problems, [])
+
+    def test_declared_drift_on_an_unchanged_declaration_is_a_note(self):
+        report = cs.classify(
+            HEAD_CHANGED,
+            HEAD_CHANGED,
+            drifted("event-poll", "slash-poll"),
+            expected_drift={"konflux-ci/one": ["event-poll"]},
+        )
+        self.assertEqual(report.problems, [])
+        self.assertIn(
+            "note: konflux-ci/one has drift but its declaration did not change; "
+            "not blocking: slash-poll",
+            report.notes,
+        )
+        self.assertIn(
+            "note: konflux-ci/one has drift on fields declared expected; "
+            "reported, not blocking: event-poll",
+            report.notes,
+        )
+
+    def test_a_declared_field_of_a_new_entry_is_not_a_problem(self):
+        new = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        report = cs.classify(
+            new,
+            None,
+            drifted("event-poll"),
+            expected_drift={"konflux-ci/one": ["event-poll"]},
+        )
+        self.assertEqual(report.problems, [])
+        self.assertIn(
+            "note: konflux-ci/one has drift on fields declared expected; "
+            "reported, not blocking: event-poll",
+            report.notes,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

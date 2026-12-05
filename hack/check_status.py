@@ -34,6 +34,13 @@ reports before an install is drift an install will not repair. Comments,
 formatting and key order are not a change: both revisions are compared as
 parsed documents.
 
+`classify` also takes `expected_drift`: the fields a reviewed
+`expected-drift.yaml` declares structural for a repository, as
+`{repository name: [field, ...]}`. A declared field is reported in a note and
+never blocks. Mixed drift still fails, and its problem names only the fields
+that are not declared. Field names match exactly, as `repos status --json`
+reports them, so a near miss still reports.
+
 Assumed status payload (internal/repos/status.go, pinned release):
 
   {
@@ -414,10 +421,24 @@ def first_install_drift_only(fields, forge):
     return all(field in allowed for field in fields)
 
 
-def classify(head_text, base_text, payload_text):
+def declared_fields(name, expected_drift):
+    """The field names a reviewed declaration gives one concrete repository."""
+    if not expected_drift:
+        return set()
+    fields = expected_drift.get(name)
+    if fields is None:
+        for key, value in expected_drift.items():
+            if key.lower() == name.lower():
+                fields = value
+                break
+    return set(fields or ())
+
+
+def classify(head_text, base_text, payload_text, expected_drift=None):
     """Classify one change and return the report the CLI prints.
 
-    base_text is None for a manifest new in this change.
+    base_text is None for a manifest new in this change. expected_drift maps a
+    repository name to the drift fields its reviewed file declares structural.
     Raises CannotCheck when an input cannot be judged.
     """
     head = parse_manifest(head_text, "the head manifest")
@@ -474,12 +495,20 @@ def classify(head_text, base_text, payload_text):
             else:
                 problems.append(f"problem: {name} is not installed")
 
-        fields = ", ".join(row["fields"])
-        if row["fields"]:
+        expected = declared_fields(name, expected_drift)
+        undeclared = [field for field in row["fields"] if field not in expected]
+        declared_here = [field for field in row["fields"] if field in expected]
+        if declared_here:
+            notes.append(
+                f"note: {name} has drift on fields declared expected; reported, "
+                f"not blocking: {', '.join(declared_here)}"
+            )
+        fields = ", ".join(undeclared)
+        if undeclared:
             if (
                 is_new
                 and not row["installed"]
-                and first_install_drift_only(row["fields"], forge)
+                and first_install_drift_only(undeclared, forge)
             ):
                 notes.append(
                     f"note: {name} has drifted on fields its first install creates; "
