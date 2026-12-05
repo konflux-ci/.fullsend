@@ -58,10 +58,12 @@ Assumed status payload (internal/repos/status.go, pinned release):
     "warnings": ["..."]
   }
 
-Only repos[].owner, repo, installed, error and drifts[].field are read;
-every other field, including summary and the forge-specific blocks, is
-ignored. A payload that is not JSON, omits a declared repo, mentions an
-undeclared repo, or carries a drift without a field cannot be checked.
+This check reads only repos[].owner, repo, installed, error and
+drifts[].field; each drift's expected and actual are carried for the drift
+report. Every other field, including summary and the forge-specific
+blocks, is ignored. A payload that is not JSON, omits a declared repo,
+mentions an undeclared repo, or carries a drift without a field cannot be
+checked.
 
 Exit status: 0 pass, 1 fail, 2 could not check. On 2 no verdict is printed.
 """
@@ -206,16 +208,26 @@ def parse_payload(text):
             raise CannotCheck(
                 f"status payload entry {name} has a drifts value that is not a list"
             )
-        fields = []
+        reported = []
         for drift in drifts:
             field = drift.get("field") if isinstance(drift, dict) else None
             if not isinstance(field, str) or not field:
                 raise CannotCheck(
                     f"status payload entry {name} has drift without a field"
                 )
-            fields.append(field)
+            entry = {"field": field}
+            for key in ("expected", "actual"):
+                value = drift.get(key, "")
+                entry[key] = "" if value is None else value
+            reported.append(entry)
         rows.append(
-            {"name": name, "installed": installed, "error": error, "fields": fields}
+            {
+                "name": name,
+                "installed": installed,
+                "error": error,
+                "fields": [entry["field"] for entry in reported],
+                "drifts": reported,
+            }
         )
     return rows
 
