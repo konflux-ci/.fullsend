@@ -35,21 +35,25 @@ Output: one JSON object on stdout, records sorted by repository.
 
 `action` is one of:
 
-  open    drift and no issue                     -> create `title` and `body`
-  update  drift and an open issue                -> rewrite that issue's body
-  reopen  drift and only a closed issue          -> reopen the newest, set body
-  close   no drift and an open issue             -> close it
+  open    drift and no issue                   -> create `title` and `body`
+  update  drift and an open issue              -> rewrite that issue's body
+  reopen  drift and only a closed issue        -> reopen the newest, set body
+  close   observed no drift and an open issue  -> close it
   none    nothing to do; `issue` and `body` null
 
 A repository is drifted when the payload lists at least one drift field. An
 error is neither drift nor evidence of convergence: a repository that errored
 gets `none` whether or not it has an issue, so a failed run neither opens,
-rewrites nor closes anything. A repository the payload does not mention was
-not observed. The payload must cover the manifest, so such a repository is no
-longer declared; an open drift issue for it is stale and is closed rather than
-silently forgotten, while an already-closed issue gets `none`. A declared
-entry the payload omits, or a payload row the manifest does not declare,
-cannot be checked (exit 2), the same contract `check_status.py` enforces.
+rewrites nor closes anything. Only a repository the payload observes as
+converged (no drift, no error) closes its issue. A repository the payload does
+not mention is not observed by this run; because this report sees one
+manifest, its issue may belong to another manifest, so it gets `none` rather
+than a close that could hit a repository this run does not own.
+
+The payload must cover the manifest. A declared entry the payload omits, a
+payload row the manifest does not declare, a repository named twice, a drift
+whose expected or actual is not text, or a repository with more than one open
+drift issue cannot be checked (exit 2).
 
 The body is stable across runs with the same drift: fields are sorted by name,
 there is no timestamp, and the only line that changes is the run link. It looks
@@ -79,6 +83,7 @@ Exit status: 0 decided, 2 could not check. On 2 nothing is printed to stdout.
 
 import argparse
 import json
+import re
 import sys
 
 from check_status import (
@@ -132,7 +137,43 @@ def parse_issues(issues):
         grouped.setdefault(name, []).append(
             {"number": number, "title": item["title"], "state": state}
         )
+    for name, items in grouped.items():
+        if sum(1 for item in items if item["state"] == "open") > 1:
+            raise CannotCheck(f"{name} has more than one open drift issue")
     return grouped
+
+
+def index_rows(rows):
+    """Map repository name to its payload row, refusing a repeated name."""
+    by_name = {}
+    for row in rows:
+        if row["name"] in by_name:
+            raise CannotCheck(
+                f"the status payload mentions {row['name']} more than once"
+            )
+        by_name[row["name"]] = row
+    return by_name
+
+
+def require_text_drifts(rows):
+    """The body and its sort key need text, not arbitrary JSON values."""
+    for row in rows:
+        for drift in row["drifts"]:
+            for key in ("expected", "actual"):
+                if not isinstance(drift[key], str):
+                    raise CannotCheck(
+                        f"status payload entry {row['name']} has a drift {key} "
+                        "that is not text"
+                    )
+
+
+def code_span(value):
+    """A one-line Markdown code span that survives embedded backticks."""
+    text = " ".join(value.splitlines())
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text[:1] in ("`", " ") or text[-1:] in ("`", " ") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def newest(issues):
@@ -166,9 +207,9 @@ def render_body(name, drifts, run_url):
     for drift in sorted(
         drifts, key=lambda d: (d["field"], d["expected"], d["actual"])
     ):
-        lines.append(f"- `{drift['field']}`")
-        lines.append(f"  - expected: `{drift['expected']}`")
-        lines.append(f"  - actual: `{drift['actual']}`")
+        lines.append(f"- {code_span(drift['field'])}")
+        lines.append(f"  - expected: {code_span(drift['expected'])}")
+        lines.append(f"  - actual: {code_span(drift['actual'])}")
     lines.extend(["", f"Observed by: {run_url}"])
     return "\n".join(lines) + "\n"
 
@@ -191,7 +232,8 @@ def build_report(manifest_text, payload_text, run_url, issues, expected_drift=()
     attach_rows(rows, declared, "the manifest")
     grouped = parse_issues(issues)
 
-    rows_by_name = {row["name"]: row for row in rows}
+    rows_by_name = index_rows(rows)
+    require_text_drifts(rows)
     records = []
     for name in sorted(set(rows_by_name) | set(grouped)):
         row = rows_by_name.get(name)
@@ -212,7 +254,7 @@ def build_report(manifest_text, payload_text, run_url, issues, expected_drift=()
                 records.append(record(name, "open", None, body))
         else:
             open_issue = newest_open(repo_issues)
-            if open_issue is not None:
+            if row is not None and open_issue is not None:
                 records.append(record(name, "close", open_issue["number"], None))
             else:
                 records.append(record(name, "none", None, None))

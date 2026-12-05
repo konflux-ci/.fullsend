@@ -37,6 +37,19 @@ The drifted fields are listed below, sorted by name.
 Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
 """
 
+BODY_ESCAPED = """\
+<!-- fullsend drift: konflux-ci/one -->
+
+`konflux-ci/one` no longer matches its fullsend manifest declaration.
+The drifted fields are listed below, sorted by name.
+
+- `.github/workflows/fullsend.yml`
+  - expected: ``a`b c``
+  - actual: `y`
+
+Observed by: https://github.com/konflux-ci/.fullsend/actions/runs/123
+"""
+
 OTHER_RUN = "https://github.com/konflux-ci/.fullsend/actions/runs/456"
 
 BODY_SORTED = """\
@@ -262,7 +275,9 @@ class ErrorTests(unittest.TestCase):
 
 
 class UnmentionedTests(unittest.TestCase):
-    def test_an_open_issue_for_a_repo_the_payload_omits_is_closed(self):
+    def test_an_open_issue_for_a_repo_the_payload_omits_gets_none(self):
+        # This report sees one manifest. The issue may belong to another
+        # manifest, so absence here is not proof the repository is unmanaged.
         self.assertEqual(
             report(
                 manifest(),
@@ -272,8 +287,8 @@ class UnmentionedTests(unittest.TestCase):
             [
                 {
                     "repo": "konflux-ci/one",
-                    "action": "close",
-                    "issue": 4,
+                    "action": "none",
+                    "issue": None,
                     "title": "fullsend drift: konflux-ci/one",
                     "body": None,
                 }
@@ -475,6 +490,83 @@ class IssueInputTests(unittest.TestCase):
                 }
             ],
         )
+
+
+class BodyEscapingTests(unittest.TestCase):
+    def test_a_backtick_and_newline_stay_in_one_code_span(self):
+        records = report(
+            manifest("konflux-ci/one"),
+            payload(
+                row(
+                    "konflux-ci/one",
+                    drifts=[
+                        drift(".github/workflows/fullsend.yml", "a`b\nc", "y")
+                    ],
+                )
+            ),
+        )
+        self.assertEqual(records[0]["body"], BODY_ESCAPED)
+
+
+class CannotCheckTests(unittest.TestCase):
+    def test_duplicate_status_rows_cannot_be_checked(self):
+        # The second row must not silently replace the first.
+        with self.assertRaises(dr.CannotCheck) as raised:
+            report(
+                manifest("konflux-ci/one"),
+                payload(row("konflux-ci/one"), row("konflux-ci/one")),
+            )
+        self.assertIn("more than once", str(raised.exception))
+
+    def test_a_non_text_drift_value_cannot_be_checked(self):
+        with self.assertRaises(dr.CannotCheck) as raised:
+            report(
+                manifest("konflux-ci/one"),
+                payload(
+                    row(
+                        "konflux-ci/one",
+                        drifts=[{"field": "f", "expected": 1, "actual": "y"}],
+                    )
+                ),
+            )
+        self.assertIn("expected", str(raised.exception))
+
+    def test_more_than_one_open_issue_cannot_be_checked(self):
+        with self.assertRaises(dr.CannotCheck) as raised:
+            report(
+                manifest("konflux-ci/one"),
+                payload(row("konflux-ci/one")),
+                issues=[
+                    issue(1, "konflux-ci/one", "open"),
+                    issue(2, "konflux-ci/one", "open"),
+                ],
+            )
+        self.assertIn("more than one open", str(raised.exception))
+
+    def test_the_cli_exits_two_for_duplicate_status_rows(self):
+        out = run_cli(
+            manifest("konflux-ci/one"),
+            payload(row("konflux-ci/one"), row("konflux-ci/one")),
+            [],
+        )
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("more than once", out.stderr)
+
+    def test_the_cli_exits_two_for_a_non_text_drift_value(self):
+        out = run_cli(
+            manifest("konflux-ci/one"),
+            payload(
+                row(
+                    "konflux-ci/one",
+                    drifts=[{"field": "f", "expected": 1, "actual": "y"}],
+                )
+            ),
+            [],
+        )
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("not text", out.stderr)
 
 
 if __name__ == "__main__":
