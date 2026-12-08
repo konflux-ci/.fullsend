@@ -19,6 +19,13 @@ fake one. A file that does not parse is reported, never guessed at. A path
 `hack/fullsend_ownership.py` calls managed is refused without exception: the
 preview renders those files, this tool never edits them.
 
+The CLI asks `fullsend_ownership.managed_paths` which paths the release owns,
+and that reads the pinned fullsend source from `$FULLSEND_SRC`. The caller must
+point it at the checkout it built from `fullsend.pin`; without it this tool
+cannot tell a managed path from a user file and exits 2. A caller that already
+holds the managed set can pass it to `rewrite(..., managed=...)` and skip the
+lookup.
+
 usage:
   rewrite_pins.py CHECKOUT_DIR --tag TAG --commit SHA --sandbox-image REF
 
