@@ -33,6 +33,8 @@ WRAP
 mk_wrapper renderprobe render
 mk_wrapper shimprobe shim
 mk_wrapper scaffoldprobe scaffold
+mk_wrapper templateprobe template
+mk_wrapper pollprobe poll
 mk_wrapper validate-manifest validate
 
-echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe wrappers)"
+echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe/templateprobe/pollprobe wrappers)"

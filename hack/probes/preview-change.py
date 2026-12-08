@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Preview what `fullsend repos install` would change for one repo, locally.
 
-Renders the three installer-owned files from a manifest and diffs them against
-the repo's default branch. Nothing is written to the repo.
+Renders the files the pinned release owns from a manifest and diffs them
+against the repo's default branch. Nothing is written to the repo.
+
+The owned files come from `hack/fullsend_ownership.py`, not a list here, so a
+release that adds or drops a template changes the preview. The managed Jira
+poller is planned from the rendered config: it is rendered while
+`tracker.jira.poll.enabled` is true, removed when the file carries the
+`# fullsend-component: jira-poll` marker, and left alone otherwise.
 
     preview-change.py <manifest> <owner/repo> [--keep-runner] [--keep-events]
                       [--write DIR]
@@ -21,7 +27,8 @@ A repo using this is NOT converged: its bytes differ from the render, so
 learns to follow the config's triggers.
 
 **--write DIR** writes the resulting files into DIR so they can be committed and
-pushed as a PR instead of accepting the installer's PR.
+pushed as a PR instead of accepting the installer's PR. A managed Jira poller
+that must be removed is deleted from DIR.
 
 Exit status: 0 when the resulting files match the repo, 1 when they differ.
 """
@@ -33,12 +40,27 @@ import subprocess
 import sys
 import urllib.request
 
+import yaml
+
 PROBES = os.path.dirname(os.path.abspath(__file__))
-FILES = [
-    (".fullsend/config.yaml", "render"),
-    (".github/workflows/fullsend.yaml", "shim"),
-    (".github/workflows/prioritize.yml", "scaffold"),
-]
+sys.path.insert(0, os.path.dirname(PROBES))
+import fullsend_ownership  # noqa: E402
+
+CONFIG_PATH = fullsend_ownership.CONFIG_PATH
+SHIM_PATH = fullsend_ownership.TEMPLATE_DESTINATIONS["templates/shim-per-repo.yaml"]
+PRIORITIZE_PATH = ".github/workflows/prioritize.yml"
+FORK_TEMPLATE = "templates/fork-pr-per-repo.yaml"
+FORK_PATH = fullsend_ownership.TEMPLATE_DESTINATIONS[FORK_TEMPLATE]
+JIRA_CREDENTIAL_SECRETS = {
+    "FULLSEND_JIRA_TOKEN",
+    "FULLSEND_JIRA_EMAIL",
+    "FULLSEND_JIRA_CLIENT_ID",
+    "FULLSEND_JIRA_CLIENT_SECRET",
+}
+RENDER = "render"
+REMOVE = "remove"
+LEAVE_ALONE = "leave alone"
+POLLER_PATH = fullsend_ownership.POLLER_PATH
 RUNNER_PATTERNS = (re.compile(r"^(\s*runner_image:\s*)(\S+)\s*$"), re.compile(r"^(\s*runs-on:\s*)(\S+)\s*$"))
 TOP_LEVEL = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*:")
 
@@ -72,17 +94,116 @@ def probe_bin(name: str) -> str:
     return local if os.path.exists(local) else os.path.join("/tmp/bin", name)
 
 
+def run(cmd: list[str]) -> str:
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise SystemExit(f"{cmd[0]} failed: {out.stderr.strip()[:200]}")
+    return out.stdout
+
+
 def probe(kind: str, manifest: str, repo: str, ref: str, tag: str) -> str:
     if kind == "render":
         cmd = [probe_bin("renderprobe"), manifest, repo]
     elif kind == "shim":
         cmd = [probe_bin("shimprobe"), ref, tag]
+    elif kind == "scaffold":
+        cmd = [probe_bin("scaffoldprobe"), PRIORITIZE_PATH, ref, tag]
     else:
-        cmd = [probe_bin("scaffoldprobe"), ".github/workflows/prioritize.yml", ref, tag]
-    out = subprocess.run(cmd, capture_output=True, text=True)
-    if out.returncode != 0:
-        raise SystemExit(f"{cmd[0]} failed: {out.stderr.strip()[:200]}")
-    return out.stdout
+        raise SystemExit(f"unknown probe {kind}")
+    return run(cmd)
+
+
+def poller_inputs(current: str | None) -> tuple[bool, bool, list[str]]:
+    """The caller's variable inputs, as the current managed caller shows them.
+
+    The release chooses the poll caller's secret lines from repository secrets
+    the preview cannot read; the current managed caller is the best evidence.
+    An absent or unmanaged caller defaults to the token install MIGRATION.md
+    documents: no account email, no OAuth, no authorization variables.
+    """
+    if not current or not fullsend_ownership.is_owned(POLLER_PATH, current):
+        return False, False, []
+    try:
+        doc = yaml.safe_load(current) or {}
+    except yaml.YAMLError:
+        return False, False, []
+    job = (doc.get("jobs") or {}).get("poll") if isinstance(doc, dict) else None
+    secrets = job.get("secrets") if isinstance(job, dict) else None
+    names = set(secrets) if isinstance(secrets, dict) else set()
+    email = "FULLSEND_JIRA_EMAIL" in names
+    oauth = {"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} <= names
+    authorization = sorted(
+        name
+        for name in names
+        if name.startswith("FULLSEND_JIRA_") and name not in JIRA_CREDENTIAL_SECRETS
+    )
+    return email, oauth, authorization
+
+
+def render_file(
+    path: str,
+    rendered_config: str,
+    current: str | None,
+    manifest: str,
+    repo: str,
+    ref: str,
+    tag: str,
+) -> str:
+    """The release's bytes for one managed path."""
+    if path == CONFIG_PATH:
+        text = rendered_config
+        if current:
+            marker = "\n".join(current.splitlines()[:2]) + "\n"
+            text = marker + text
+    elif path == SHIM_PATH:
+        text = probe("shim", manifest, repo, ref, tag)
+    elif path == PRIORITIZE_PATH:
+        text = probe("scaffold", manifest, repo, ref, tag)
+    elif path == FORK_PATH:
+        text = run([probe_bin("templateprobe"), path, FORK_TEMPLATE, ref, tag])
+    elif path == POLLER_PATH:
+        email, oauth, authorization = poller_inputs(current)
+        text = run([
+            probe_bin("pollprobe"), ref, tag,
+            "1" if email else "0", "1" if oauth else "0", *authorization,
+        ])
+    else:
+        raise SystemExit(f"no renderer for managed path {path}")
+    return text
+
+
+def poll_enabled(rendered_config: str) -> bool:
+    """Whether the rendered config installs the managed Jira poller."""
+    doc = yaml.safe_load(rendered_config) or {}
+    tracker = doc.get("tracker") if isinstance(doc, dict) else None
+    if not isinstance(tracker, dict) or list(tracker) != ["jira"]:
+        return False
+    jira = tracker.get("jira")
+    poll = jira.get("poll") if isinstance(jira, dict) else None
+    return isinstance(poll, dict) and poll.get("enabled") is True
+
+
+def plan(managed, rendered_config: str, present: dict) -> list[tuple[str, str]]:
+    """What the preview must do for each managed path.
+
+    `managed` is the pinned release's path list, `rendered_config` its
+    rendered `.fullsend/config.yaml`, and `present` the current text at each
+    path (None when the file does not exist).
+    """
+    enabled = poll_enabled(rendered_config)
+    actions = []
+    for path in managed:
+        if path != POLLER_PATH:
+            actions.append((path, RENDER))
+            continue
+        current = present.get(path)
+        if current is not None and not fullsend_ownership.is_owned(path, current):
+            actions.append((path, LEAVE_ALONE))
+        elif enabled:
+            actions.append((path, RENDER))
+        elif current is not None:
+            actions.append((path, REMOVE))
+    return actions
 
 
 def runner_values(text: str | None, pattern: re.Pattern[str]) -> list[str]:
@@ -163,7 +284,6 @@ def main() -> int:
     tok = token()
     ref, tag = args.ref, args.tag
     if not ref or not tag:
-        import yaml
         doc = yaml.safe_load(open(args.manifest)) or {}
         tag = tag or (doc.get("github") or {}).get("fullsend_ref")
         ref = ref or subprocess.run(
@@ -171,27 +291,51 @@ def main() -> int:
             capture_output=True, text=True,
         ).stdout.split()[0]
 
+    try:
+        managed = fullsend_ownership.managed_paths(ref or tag)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    rendered_config = probe("render", args.manifest, args.repo, ref, tag)
+    present = {path: fetch(args.repo, path, "main") for path in managed}
+
     changed = False
-    for path, kind in FILES:
-        current = fetch(args.repo, path, "main")
-        rendered = probe(kind, args.manifest, args.repo, ref, tag)
-        if kind == "render" and current:
-            marker = "\n".join(current.splitlines()[:2]) + "\n"
-            rendered = marker + rendered
-        desired = keep_runner(rendered, current, args.keep_runner)
-        if kind == "shim":
-            desired = keep_events(desired, current, args.keep_events)
+    for path, action in plan(managed, rendered_config, present):
+        current = present.get(path)
+        if action == LEAVE_ALONE:
+            print(
+                f"{args.repo}: {path} exists but is not managed by fullsend; "
+                "left it alone"
+            )
+            continue
+        if action == REMOVE:
+            desired = ""
+        else:
+            desired = render_file(
+                path, rendered_config, current, args.manifest, args.repo, ref, tag
+            )
+            # The fork stub deliberately runs on a GitHub-hosted runner, so the
+            # repo's runner image must not be substituted into it.
+            if path != FORK_PATH:
+                desired = keep_runner(desired, current, args.keep_runner)
+            if path == SHIM_PATH:
+                desired = keep_events(desired, current, args.keep_events)
         if args.write:
-            os.makedirs(os.path.join(args.write, os.path.dirname(path)), exist_ok=True)
-            with open(os.path.join(args.write, path), "w") as fh:
-                fh.write(desired)
+            target = os.path.join(args.write, path)
+            if action == REMOVE:
+                if os.path.exists(target):
+                    os.remove(target)
+            else:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "w") as fh:
+                    fh.write(desired)
         if current == desired:
             continue
         changed = True
         print(f"== {path}")
+        label = "would-be-removed" if action == REMOVE else "would-be-installed"
         diff = difflib.unified_diff(
             (current or "").splitlines(), desired.splitlines(),
-            f"{args.repo}:main", "would-be-installed", lineterm="",
+            f"{args.repo}:main", label, lineterm="",
         )
         for line in diff:
             print(line)

@@ -10,6 +10,10 @@
 //	probes render   <manifest> <owner/repo>   .fullsend/config.yaml body, marker excluded
 //	probes shim     <ref> <tag>               .github/workflows/fullsend.yaml
 //	probes scaffold <path> <ref> <tag>        a thin stage caller, e.g. .github/workflows/prioritize.yml
+//	probes template <install> <template> <ref> <tag>
+//	                                          any template rendered to an install path, e.g. the fork PR stub
+//	probes poll     <ref> <tag> <email> <oauth> [authorization-secret...]
+//	                                          the managed Jira poll caller
 //	probes validate <manifest>                parse + validate the manifest, no output on success
 //
 // <ref> is the full 40-character commit SHA the manifest's fullsend_ref resolves
@@ -21,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 
 	"github.com/fullsend-ai/fullsend/internal/repos"
@@ -34,7 +39,7 @@ func fail(format string, args ...any) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fail("usage: probes render <manifest> <owner/repo> | shim <ref> <tag> | scaffold <path> <ref> <tag> | validate <manifest>")
+		fail("usage: probes render <manifest> <owner/repo> | shim <ref> <tag> | scaffold <path> <ref> <tag> | template <install-path> <template-path> <ref> <tag> | poll <ref> <tag> <email:0|1> <oauth:0|1> [authorization-secret...] | validate <manifest>")
 	}
 	switch os.Args[1] {
 	case "render":
@@ -52,6 +57,16 @@ func main() {
 			fail("usage: probes scaffold <path> <ref> <tag>")
 		}
 		emit(os.Args[2], os.Args[2], os.Args[3], os.Args[4])
+	case "template":
+		if len(os.Args) != 6 {
+			fail("usage: probes template <install-path> <template-path> <ref> <tag>")
+		}
+		emit(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	case "poll":
+		if len(os.Args) < 6 {
+			fail("usage: probes poll <ref> <tag> <email:0|1> <oauth:0|1> [authorization-secret...]")
+		}
+		poll(os.Args[2], os.Args[3], os.Args[4] == "1", os.Args[5] == "1", os.Args[6:])
 	case "validate":
 		if len(os.Args) != 3 {
 			fail("usage: probes validate <manifest>")
@@ -106,10 +121,35 @@ func render(path, name string) {
 // short SHA there, so the workflow is invalid and the run fails with no jobs.
 var shortSHA = regexp.MustCompile(`^[0-9a-fA-F]{7,39}$`)
 
-func emit(installPath, templatePath, ref, tag string) {
+func requireFullRef(ref string) {
 	if shortSHA.MatchString(ref) {
 		fail("%q looks like an abbreviated commit SHA; pass the full 40-character SHA (a short SHA in a uses: reference makes the workflow invalid and it never runs)", ref)
 	}
+}
+
+// poll renders the managed Jira poll caller. The release varies its secret
+// lines with repository secrets the preview cannot read, so the caller passes
+// the state it inferred from the current managed caller: whether the poll job
+// forwards the account email, the OAuth client credentials, and the
+// authorization variables. Releases before the authorization variables take
+// three arguments; reflection lets one probe source build against every pin.
+func poll(ref, tag string, email, oauth bool, secrets []string) {
+	requireFullRef(ref)
+	opts := scaffold.RenderOptionsForInstall(false, ref, tag)
+	fn := reflect.ValueOf(scaffold.RenderJiraPollCaller)
+	args := []reflect.Value{reflect.ValueOf(opts), reflect.ValueOf(email), reflect.ValueOf(oauth)}
+	if fn.Type().NumIn() == 4 {
+		args = append(args, reflect.ValueOf(secrets))
+	}
+	out := fn.Call(args)
+	if err := out[1]; !err.IsNil() {
+		fail("rendering Jira poll caller: %v", err.Interface())
+	}
+	os.Stdout.Write(out[0].Bytes())
+}
+
+func emit(installPath, templatePath, ref, tag string) {
+	requireFullRef(ref)
 	raw, err := scaffold.FullsendRepoFile(templatePath)
 	if err != nil {
 		fail("reading template %s: %v", templatePath, err)
