@@ -91,8 +91,9 @@ noise, prefer producing the change yourself:
 
 The first form only diffs (nothing is written to the repo); the second leaves
 commit-ready files in `/tmp/w`, with the repo's current `runner_image:` /
-`runs-on:` values substituted back in, each key keeping its own value. Commit
-and push those as a normal PR. Know what you are taking on: the result differs
+`runs-on:` values substituted back in, each key keeping its own value. `--write`
+stages files only: a planned removal is printed, not applied, so remove that
+path in the branch that takes the files. Commit and push those as a normal PR. Know what you are taking on: the result differs
 from the render, so `repos status` will report drift for those files and the
 next install will propose the runner change again — acceptable as a stopgap, not
 as a permanent state.

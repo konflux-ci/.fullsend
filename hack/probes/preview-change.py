@@ -27,8 +27,9 @@ A repo using this is NOT converged: its bytes differ from the render, so
 learns to follow the config's triggers.
 
 **--write DIR** writes the resulting files into DIR so they can be committed and
-pushed as a PR instead of accepting the installer's PR. A managed Jira poller
-that must be removed is deleted from DIR.
+pushed as a PR instead of accepting the installer's PR. It does not stage
+deletions: a managed Jira poller that must be removed is reported, and the
+operator removes it in the branch that applies DIR.
 
 Exit status: 0 when the resulting files match the repo, 1 when they differ.
 """
@@ -319,15 +320,16 @@ def main() -> int:
                 desired = keep_runner(desired, current, args.keep_runner)
             if path == SHIM_PATH:
                 desired = keep_events(desired, current, args.keep_events)
-        if args.write:
+        if args.write and action == REMOVE:
+            print(
+                f"{args.repo}: --write does not stage deletions; "
+                f"remove {path} in the branch that applies DIR"
+            )
+        elif args.write:
             target = os.path.join(args.write, path)
-            if action == REMOVE:
-                if os.path.exists(target):
-                    os.remove(target)
-            else:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                with open(target, "w") as fh:
-                    fh.write(desired)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w") as fh:
+                fh.write(desired)
         if current == desired:
             continue
         changed = True
