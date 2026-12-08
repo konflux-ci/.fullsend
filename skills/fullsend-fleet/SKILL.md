@@ -1,6 +1,6 @@
 ---
 name: fullsend-fleet
-description: Run the fullsend control-plane loop locally for one manifest — validate, status, plan, apply, drift, and (later) fixup — with your own token. Use when a person cloning konflux-ci/.fullsend wants the verdicts CI would give without opening a pull request, or wants to converge one manifest by hand.
+description: Run the fullsend control-plane loop locally for one manifest — validate, status, plan, apply, drift, pins, converge, and (later) fixup — with your own token. Use when a person cloning konflux-ci/.fullsend wants the verdicts CI would give without opening a pull request, or wants to converge one manifest by hand.
 ---
 
 # fullsend-fleet
@@ -14,8 +14,9 @@ on your own token.
 
 The commands are thin calls into `hack/fleet.py`, the shared driver: this
 skill's shim and the CI workflows call the same file, so changing behaviour
-there changes both paths deliberately. Every verdict comes from the tool in
-`hack/` that CI also runs; the driver owns no rule and copies no tool.
+there changes both paths deliberately. Every verdict about a manifest comes
+from the tool in `hack/` that CI also runs; the driver resolves the inputs
+those tools need, sequences them, and enforces the guardrails below.
 
 Run it from the repository root:
 
@@ -33,6 +34,7 @@ skills/fullsend-fleet/fleet <command> ...
 | `apply MANIFEST` | converge the fleet by hand | `fullsend repos install --dry-run`, then `install` |
 | `drift MANIFEST [--issues FILE] [--run-url URL]` | what the nightly report would open, update, reopen or close | `hack/drift_report.py` |
 | `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | **pending KFLUXDP-1482**; see below |
+| `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | **pending KFLUXDP-1482 and 1479**; see below |
 | `fixup MANIFEST` | the kept-drift verdict | **not yet available**; see below |
 
 `validate` with no arguments checks every `manifests/**/repos.yaml`. When you
@@ -108,10 +110,9 @@ These are not advice; the wrapper refuses without them:
 - **`apply` is a dry run first.** The real install runs only after
   `install --dry-run` succeeds.
 
-## Known limitations of the stock install
+## Known limitations
 
-`apply` runs the pinned installer as it is. Two consequences are the
-installer's, not the wrapper's:
+The first two are the pinned installer's, not the wrapper's:
 
 - The renderer compiles in the default GitHub runner (`ubuntu-24.04`). A
   repository that deliberately uses another image will see it replaced in the
@@ -122,10 +123,30 @@ installer's, not the wrapper's:
   requires one, set `signoff: true` for that entry in the manifest (the pinned
   installer supports it as a manifest field), or amend the generated pull
   request before merging.
-- A local `apply` leaves the files install does not manage at their old pins;
-  run `pins` on that branch before merging.
 
-Both need a manifest or installer change and are outside this skill's scope.
+A local `apply` leaves the files install does not manage at their old pins;
+run `pins` on that branch before merging. The first two need a manifest or
+installer change; the last is why `pins` exists.
+
+## converge waits for KFLUXDP-1482 and KFLUXDP-1479
+
+`converge MANIFEST OWNER/REPO CHECKOUT` is the CI entry point KFLUXDP-1462
+will call. It runs the same `apply`, `pins` and kept-drift functions in a fixed
+order — dry run, real install, pins, kept-drift — so the order is not logic in
+a workflow. It refuses before doing anything while either dependency is
+missing; `--dry-run` stops after the install preview. Landing KFLUXDP-1482 adds
+the rewriter and landing KFLUXDP-1479 adds `hack/probes/keep-drift.sh` and
+implements `kept_drift`; `converge` itself does not change.
+
+Its output is the contract with the workflow. One line per repository:
+
+```
+converge: repo=OWNER/REPO decision=close reason=nothing-to-deliver
+converge: repo=OWNER/REPO decision=leave-open reason=kept-differences
+```
+
+A dry run prints `decision=pending reason=dry-run`. It never commits, pushes
+or merges; the caller merges or closes.
 
 ## pins waits for KFLUXDP-1482
 
@@ -141,12 +162,14 @@ When live it resolves the tag and commit from `fullsend.pin` and the pinned
 build, the agents SHA from the same tag in `fullsend-ai/agents`, and the
 sandbox image from the pinned checkout. It runs `fullsend agent update` for
 each `.fullsend/harness/*.yaml` that carries a `base:`, then the rewriter,
-prints both diffs, and leaves the checkout modified — no commit and no pull
+prints both diffs, and leaves the checkout modified for the operator to
+review and commit — the driver itself makes no commit and opens no pull
 request. The operator points it at the install branch checkout they already
 have.
 
 One line: `fixup` protects a declared difference in a managed file; `pins`
-changes a pin in a file install never touches.
+changes a pin in a file install never touches. `pins` exits 1 when it changed
+a pin, 0 when nothing changed, and 2 when it cannot check.
 
 ## fixup waits for KFLUXDP-1479
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """The local operator loop for one fullsend manifest, on the operator's token.
 
-This wrapper owns no rule. Every verdict comes from the tool in `hack/` that
-CI also runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
+Every verdict about a manifest comes from the tool in `hack/` that CI also
+runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
 `check_expected_drift.py`, `validate-manifest`, `check_status.py`,
-`plan_apply.py` and `drift_report.py`. The `judge_*` functions below take
-already-read inputs and return a verdict and an exit status without doing I/O;
-the `cmd_*` functions do the reading, git and subprocess work and print.
+`plan_apply.py` and `drift_report.py`. The driver resolves the inputs those
+tools need (the pin's commit, the agents SHA, the sandbox image), sequences
+them, and enforces its own guardrails: the pin, the private build cache, the
+dirty manifest and the probe build. The `judge_*` functions take already-read
+inputs and return a verdict and an exit status without doing I/O; the `cmd_*`
+functions do the reading, git and subprocess work and print.
 
 It does not replace the pull-request gate or the nightly report. Nothing here
 blocks a merge and nothing here runs on a schedule.
@@ -18,9 +21,11 @@ usage:
   fleet.py apply MANIFEST
   fleet.py drift MANIFEST [--issues FILE] [--run-url URL]
   fleet.py pins MANIFEST OWNER/REPO CHECKOUT
+  fleet.py converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]
   fleet.py fixup MANIFEST
 
-Exit status: 0 pass, 1 fail or refused, 2 could not check.
+Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
+2 could not check.
 """
 
 from __future__ import annotations
@@ -69,6 +74,8 @@ def _default_build_root():
 BUILD_ROOT = _default_build_root()
 TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
+KEEP_DRIFT = os.path.join(HACK, "probes", "keep-drift.sh")
+KEEP_DRIFT_IMPLEMENTED = False
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
 SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
 SANDBOX_IMAGE_RE = re.compile(
@@ -85,6 +92,17 @@ class Verdict(NamedTuple):
 
 class CannotRun(Exception):
     """A local condition the wrapper cannot judge; always exit 2, never a pass."""
+
+
+class Decision(NamedTuple):
+    """The kept-drift outcome for one repository."""
+
+    decision: str
+    reason: str
+
+
+DECISION_CLOSE = "close"
+DECISION_OPEN = "leave-open"
 
 
 class Build(NamedTuple):
@@ -208,10 +226,19 @@ def judge_apply(dirty):
     return Verdict("manifest is clean", EXIT_PASS)
 
 
-def install_commands(fullsend, manifest):
+def install_commands(fullsend, manifest, repo=None):
     """The dry run and the install. Neither ever carries `--direct`."""
-    dry_run = [fullsend, "repos", "install", "--dry-run", "-f", manifest]
-    install = [fullsend, "repos", "install", "-f", manifest]
+    target = [repo] if repo else []
+    dry_run = [
+        fullsend,
+        "repos",
+        "install",
+        "--dry-run",
+        *target,
+        "-f",
+        manifest,
+    ]
+    install = [fullsend, "repos", "install", *target, "-f", manifest]
     return dry_run, install
 
 
@@ -783,7 +810,11 @@ def harnesses_with_base(checkout):
         )
     agents = local_agents(read_text(config_path))
     pairs = []
-    for filename in sorted(os.listdir(harness_dir)):
+    try:
+        names = sorted(os.listdir(harness_dir))
+    except OSError as exc:
+        raise CannotRun(f"cannot list {harness_dir}: {exc}") from exc
+    for filename in names:
         if not filename.endswith((".yaml", ".yml")):
             continue
         path = os.path.join(harness_dir, filename)
@@ -833,7 +864,8 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         doc = check_status.parse_manifest(read_text(manifest), "the manifest")
         entries = check_status.declared_entries(doc, "the manifest")
         if check_status.match_entry(repo, entries, "the manifest") is None:
-            raise CannotRun(f"{repo} is not declared in {manifest}")
+            out(f"problem: {repo} is not declared in {manifest}")
+            return EXIT_CANNOT_CHECK
     except check_status.CannotCheck as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
@@ -844,12 +876,13 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         tag = check_fleet_pin.read_pin(pin_text())
         build = ensure_build(tag, run, out)
         image = resolve_sandbox_image(build.source)
-        agents_sha = resolve_agents_sha(tag, run)
         pairs = harnesses_with_base(checkout)
+        agents_sha = resolve_agents_sha(tag, run) if pairs else None
     except (CannotRun, ValueError) as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
     before = {path: read_text(path) for _, path in pairs}
+    updated = 0
     for agent, _ in pairs:
         result = run(
             [
@@ -866,8 +899,13 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
             out(result.stdout.strip())
         if result.returncode != EXIT_PASS:
             message = (result.stderr or result.stdout).strip()
-            out(f"problem: fullsend agent update {agent} failed: {message}")
+            out(
+                f"problem: fullsend agent update {agent} failed after "
+                f"{updated} of {len(pairs)} harness(es); the checkout is "
+                f"partially updated: {message}"
+            )
             return EXIT_CANNOT_CHECK
+        updated += 1
     out("agent update diff:")
     changed = False
     for _, path in pairs:
@@ -896,12 +934,111 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
     if result.stderr.strip():
         out(result.stderr.strip())
     if result.returncode not in (EXIT_PASS, EXIT_FAIL):
+        out(
+            "problem: the rewriter could not check the checkout after agent "
+            "update; harness bases are moved, workflow pins are not"
+        )
         return EXIT_CANNOT_CHECK
-    out("checkout updated; review the diffs, then commit or discard them")
+    changed = changed or result.returncode == EXIT_FAIL
+    if changed:
+        out("checkout updated; review the diffs, then commit or discard them")
+        return EXIT_FAIL
+    out("nothing to change")
     return EXIT_PASS
 
 
-def cmd_apply(manifest, run=run_command, operator=operator, out=print):
+def kept_drift_ready():
+    """True once KFLUXDP-1479 lands the script and implements kept_drift."""
+    return KEEP_DRIFT_IMPLEMENTED and os.path.isfile(KEEP_DRIFT)
+
+
+def kept_drift(manifest, repo, checkout, run=run_command, out=print):
+    """The kept-drift decision for one repository; waits for KFLUXDP-1479."""
+    raise CannotRun(
+        "the kept-drift decision depends on KFLUXDP-1479; converge stays "
+        "pending until it lands"
+    )
+
+
+def cmd_converge(
+    manifest,
+    repo,
+    checkout,
+    dry_run=False,
+    run=run_command,
+    operator=operator,
+    out=print,
+):
+    pending = []
+    if not os.path.isfile(REWRITER):
+        pending.append("KFLUXDP-1482 (the pin rewriter)")
+    if not kept_drift_ready():
+        pending.append("KFLUXDP-1479 (the kept-drift decision)")
+    if pending:
+        out("converge is not available yet: it depends on " + ", ".join(pending))
+        return EXIT_CANNOT_CHECK
+    try:
+        code = cmd_apply(
+            manifest,
+            run=run,
+            operator=operator,
+            out=out,
+            dry_run_only=dry_run,
+            announce_pins=False,
+            repo=repo,
+        )
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=install-failed")
+        return EXIT_CANNOT_CHECK
+    if code:
+        out(f"converge: repo={repo} decision=leave-open reason=install-failed")
+        return EXIT_CANNOT_CHECK
+    if dry_run:
+        out(f"converge: repo={repo} decision=pending reason=dry-run")
+        return EXIT_PASS
+    try:
+        code = cmd_pins(manifest, repo, checkout, run=run, out=out)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=pins-failed")
+        return EXIT_CANNOT_CHECK
+    if code not in (EXIT_PASS, EXIT_FAIL):
+        out(f"converge: repo={repo} decision=leave-open reason=pins-failed")
+        return EXIT_CANNOT_CHECK
+    try:
+        decision = kept_drift(manifest, repo, checkout, run=run, out=out)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=decision-failed")
+        return EXIT_CANNOT_CHECK
+    if not isinstance(decision, Decision):
+        out("problem: the kept-drift decision is not a Decision")
+        out(f"converge: repo={repo} decision=leave-open reason=decision-failed")
+        return EXIT_CANNOT_CHECK
+    value = decision.decision
+    if value not in (DECISION_CLOSE, DECISION_OPEN):
+        value = DECISION_OPEN
+    reason = decision.reason
+    if not re.fullmatch(r"[a-z0-9-]+", reason or ""):
+        reason = "unreported"
+    out(f"converge: repo={repo} decision={value} reason={reason}")
+    if value == DECISION_CLOSE:
+        out("next: close the pull request")
+    else:
+        out("next: commit the branch, then merge the pull request")
+    return EXIT_PASS
+
+
+def cmd_apply(
+    manifest,
+    run=run_command,
+    operator=operator,
+    out=print,
+    dry_run_only=False,
+    announce_pins=True,
+    repo=None,
+):
     token = authenticate(run, operator, out)
     guard = judge_manifest_pin(pin_text(), read_text(manifest))
     if guard.exit_status:
@@ -927,7 +1064,7 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
         return verdict.exit_status
     fullsend = os.path.join(build.destination, "fullsend")
     env = dict(os.environ, GH_TOKEN=token)
-    dry_run, install = install_commands(fullsend, absolute)
+    dry_run, install = install_commands(fullsend, absolute, repo)
     result = run(dry_run, env=env)
     if result.stdout.strip():
         out(result.stdout.strip())
@@ -935,6 +1072,9 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
         if result.stderr.strip():
             out(result.stderr.strip())
         return result.returncode
+    if dry_run_only:
+        out("dry run only; the real install was not run")
+        return EXIT_PASS
     try:
         if manifest_dirty(manifest, run):
             out(
@@ -955,11 +1095,12 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
     out("manifest after install:")
     diff = git(run, "diff", "--", manifest).stdout.rstrip()
     out(diff or "no change to the manifest")
-    out(
-        "next: run `skills/fullsend-fleet/fleet pins "
-        f"{manifest} OWNER/REPO CHECKOUT` on each branch install opened; local "
-        "apply stops before the pins install does not manage"
-    )
+    if announce_pins:
+        out(
+            f"next: run `pins {manifest} OWNER/REPO CHECKOUT` on each branch "
+            "install opened; local apply stops before the pins install does "
+            "not write"
+        )
     return EXIT_PASS
 
 
@@ -998,6 +1139,15 @@ def main(argv):
     drift.add_argument(
         "--run-url", default="local", help="the run that observed the status"
     )
+    converge = commands.add_parser(
+        "converge", help="install, pins and kept-drift in order"
+    )
+    converge.add_argument("manifest")
+    converge.add_argument("repo")
+    converge.add_argument("checkout")
+    converge.add_argument(
+        "--dry-run", action="store_true", help="stop after the install dry run"
+    )
     pins = commands.add_parser(
         "pins", help="move the pins install does not manage (waits for 1482)"
     )
@@ -1023,6 +1173,13 @@ def main(argv):
             return cmd_drift(args.manifest, args.issues, args.run_url)
         if args.command == "pins":
             return cmd_pins(args.manifest, args.repo, args.checkout)
+        if args.command == "converge":
+            return cmd_converge(
+                args.manifest,
+                args.repo,
+                args.checkout,
+                dry_run=args.dry_run,
+            )
         return cmd_fixup(args.manifest)
     except CannotRun as exc:
         print(f"problem: {exc}")
