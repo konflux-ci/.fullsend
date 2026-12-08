@@ -4,32 +4,36 @@
 `repos install` renders its owned files from the release, so their pins move
 with the install. These do not:
 
-  uses      `uses: fullsend-ai/fullsend[/path]@<commit>  # <tag>` in a
-            repo-owned workflow: the commit and the tag comment move together.
-  version   the `version:` of a step that uses the
+  uses      `uses: fullsend-ai/fullsend[/path]@<commit>  # <tag>` on a job or
+            a step in a repo-owned workflow: the commit and the tag comment
+            move together.
+  version   the `with.version` of a step that uses the
             `fullsend-ai/fullsend@<commit>` action.
   base      the `base:` pin of a local harness under `.fullsend/harness/`.
   image     the sandbox `image:` of a harness that has no `base:`.
 
-Everything is discovered from the files, never from a maintained list. A path
-`hack/fullsend_ownership.py` calls managed is refused here, without exception:
-the preview renders those files, this tool never edits them.
+Everything is discovered from the files, never from a maintained list. The
+files are composed as YAML and only the scalar spans holding a pin are
+rewritten, so a quoted key, a flow mapping, or a `run: |` block cannot hide or
+fake one. A file that does not parse is reported, never guessed at. A path
+`hack/fullsend_ownership.py` calls managed is refused without exception: the
+preview renders those files, this tool never edits them.
 
 usage:
   rewrite_pins.py CHECKOUT_DIR --tag TAG --commit SHA --sandbox-image REF
 
-TAG and SHA are the fullsend release tag and the commit it resolves to;
-REF is the sandbox image reference of the same release, fetched by the caller.
-Nothing is fetched here, so the tool runs offline. It rewrites the pins in
-place, prints a unified diff of what changed, and makes no commit.
+TAG and SHA are the fullsend release tag and the commit it resolves to; a
+prerelease suffix is accepted, as `hack/build-fullsend.sh` accepts one. REF is
+the digest-pinned fleet sandbox image of the same release, fetched by the
+caller. Nothing is fetched here, so the tool runs offline. A symbolic link
+under either scanned tree is refused rather than followed. It rewrites the
+pins in place, prints a unified diff of what changed, and makes no commit.
 
 A pin is malformed when it cannot be moved without guessing: an abbreviated
 SHA, a mutable ref, a tag comment that disagrees with the ref, a missing tag
-comment, or a base URL without its `#sha256=` integrity digest. A workflow
-that mentions a fullsend `uses:` target in no shape this tool knows is
-refused and named rather than skipped. Any malformed pin reports every
-problem and rewrites nothing, so a failed check never leaves a half-moved
-checkout.
+comment, a `uses:` value that is not a pinned fullsend reference, or a base
+URL without its `#sha256=` integrity digest. Every problem is reported and
+nothing is rewritten, so a failed check never leaves a half-moved checkout.
 
 An agents base is re-pointed at the release tag: fullsend publishes each
 release tag to fullsend-ai/agents, and no agents commit is an input here. A
@@ -45,15 +49,20 @@ re-pinned. A no-base harness that pins another image, such as the code image
 for its toolchain, is left alone.
 
 Exit status: 0 nothing to do, 1 pins changed, 2 could not check (a malformed
-pin, an unreadable checkout, or no way to tell which paths are managed).
+pin, an unreadable or unparseable checkout, or no way to tell which paths are
+managed).
 """
 
 import argparse
 import difflib
 import os
 import re
+import stat
 import sys
+import tempfile
 from typing import NamedTuple
+
+import yaml
 
 import check_fleet_pin
 import fullsend_ownership
@@ -62,49 +71,29 @@ WORKFLOW_DIR = ".github/workflows/"
 HARNESS_DIR = ".fullsend/harness"
 YAML_SUFFIXES = (".yml", ".yaml")
 SANDBOX_IMAGE = "ghcr.io/fullsend-ai/fullsend-sandbox"
+SANDBOX_IMAGE_RE = re.compile(
+    r"\A" + re.escape(SANDBOX_IMAGE) + r"@sha256:[0-9a-f]{64}\Z"
+)
 
-TAG_RE = check_fleet_pin.PIN_RE
 FULL_SHA_RE = check_fleet_pin.FULL_SHA_RE
 SHORT_SHA_RE = check_fleet_pin.SHORT_SHA_RE
-COMMENT_RE = check_fleet_pin.COMMENT_RE
-RELEASE_TAG_RE = re.compile(r"\Av[0-9]+\.[0-9]+\.[0-9]+\Z")
+# The release grammar `hack/build-fullsend.sh` accepts: vX.Y.Z with an
+# optional prerelease suffix.
+TAG_RE = re.compile(r"\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?\Z")
 
-USES_RE = re.compile(
-    r"""^\s*(?:-\s*)?uses\s*:\s*
-        (?P<quote>['"]?)
-        (?P<target>fullsend-ai/fullsend(?:/[^@\s'"]+)?)@
-        (?P<ref>[^\s#'"]+)
-        (?P=quote)
-        (?P<rest>.*)$
-    """,
-    re.VERBOSE,
+USES_VALUE_RE = re.compile(
+    r"\A(?P<target>fullsend-ai/fullsend(?:/[^@\s]+)?)@(?P<ref>[^\s#]+)\Z"
 )
-FULLSEND_USES_RE = re.compile(
-    r"^\s*(?:-\s*)?uses\s*:\s*['\"]?fullsend-ai/fullsend(?:[/@\s'\"]|$)"
-)
-FOLDED_USES_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*[>|]")
-ACTION_TARGET = "fullsend-ai/fullsend"
-STEP_RE = re.compile(r"^(?P<indent>\s*)-\s")
-VERSION_RE = re.compile(
-    r"^(?P<prefix>\s*version:\s*)(?P<value>\S+)(?P<rest>\s*(?:#.*)?)$"
-)
-
-BASE_RE = re.compile(
-    r"^(?P<prefix>base:\s*)(?P<quote>['\"]?)(?P<url>[^'\"\s]+)(?P=quote)"
-    r"(?P<rest>\s*(?:#.*)?)$"
-)
+COMMENT_RE = re.compile(r"[ \t]+#[ \t]*(\S+)")
 BASE_URL_RE = re.compile(
     r"\Ahttps://raw\.githubusercontent\.com/fullsend-ai/"
     r"(?P<repo>agents|fullsend)/(?P<ref>[^/]+)(?P<path>/[^#]*)#sha256="
     r"(?P<digest>[0-9a-f]{64})\Z"
 )
-IMAGE_RE = re.compile(
-    r"^(?P<prefix>image:\s*)(?P<value>\S+)(?P<rest>\s*(?:#.*)?)$"
-)
 
 
 class Change(NamedTuple):
-    """One rewritten line: what it was and what it became."""
+    """One rewritten scalar: what it was and what it became."""
 
     path: str
     kind: str
@@ -129,14 +118,113 @@ class _File(NamedTuple):
     problems: list
 
 
+class _Editor:
+    """The scalar replacements for one file, applied from the end."""
+
+    def __init__(self, path, text):
+        self.path = path
+        self.text = text
+        self._starts = [0]
+        for index, char in enumerate(text):
+            if char == "\n":
+                self._starts.append(index + 1)
+        self._replacements = []
+        self.changes = []
+        self.problems = []
+
+    def offset(self, mark):
+        return self._starts[mark.line] + mark.column
+
+    def raw(self, node):
+        return self.text[self.offset(node.start_mark) : self.offset(node.end_mark)]
+
+    def replace(self, node, value, kind):
+        self.replace_span(
+            self.offset(node.start_mark),
+            self.offset(node.end_mark),
+            value,
+            kind,
+            node.start_mark.line + 1,
+        )
+
+    def replace_span(self, start, end, value, kind=None, line=None):
+        before = self.text[start:end]
+        if before == value:
+            return
+        self._replacements.append((start, end, value))
+        if kind is not None:
+            self.changes.append(Change(self.path, kind, line, before, value))
+
+    def problem(self, node, message):
+        line = node.start_mark.line + 1
+        self.problems.append(f"{self.path}:{line}: {message}")
+
+    def result(self):
+        text = self.text
+        for start, end, value in sorted(self._replacements, reverse=True):
+            text = text[:start] + value + text[end:]
+        return text
+
+
+def _scalar(editor, node, what):
+    """The quoted form and value of a scalar node we intend to edit."""
+    if not isinstance(node, yaml.ScalarNode):
+        editor.problem(node, f"{what} is not a scalar")
+        return None, None
+    raw = editor.raw(node)
+    quote, inner = _unquote(raw)
+    if inner != node.value:
+        editor.problem(node, f"{what} cannot be edited in place")
+        return None, None
+    return quote, inner
+
+
+def _unquote(raw):
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        return raw[0], raw[1:-1]
+    return "", raw
+
+
+def _key(mapping, name):
+    """The value node of a mapping key, whatever its YAML spelling."""
+    if not isinstance(mapping, yaml.MappingNode):
+        return None
+    found = None
+    for key, value in mapping.value:
+        if isinstance(key, yaml.ScalarNode) and key.value == name:
+            found = value
+    return found
+
+
+def _is_fullsend_target(value):
+    return (
+        value == "fullsend-ai/fullsend"
+        or value.startswith("fullsend-ai/fullsend/")
+        or value.startswith("fullsend-ai/fullsend@")
+    )
+
+
 def rewrite(files, *, tag, commit, sandbox_image, managed=()):
     """Rewrite the pins in `{path: text}` and report what moved.
 
     `files` is the checkout's text keyed by repository-relative path. Every
     path is returned in `contents`; paths in `managed` are returned untouched.
-    `changes` lists one Change per rewritten line, and `problems` names every
+    `changes` lists one Change per rewritten scalar, and `problems` names every
     pin that could not be moved. A file with a problem is returned unchanged.
     """
+    problems = []
+    if not TAG_RE.match(tag):
+        problems.append(f"release tag {tag!r} is not a vX.Y.Z[-suffix] tag")
+    if not FULL_SHA_RE.match(commit):
+        problems.append(f"commit {commit!r} is not a full 40-character commit")
+    if not SANDBOX_IMAGE_RE.match(sandbox_image):
+        problems.append(
+            "sandbox image "
+            f"{sandbox_image!r} is not a {SANDBOX_IMAGE}@sha256:<digest> "
+            "reference"
+        )
+    if problems:
+        return Result(dict(files), [], problems)
     managed = set(managed)
     contents, changes, problems = {}, [], []
     for path in sorted(files):
@@ -161,205 +249,203 @@ def rewrite(files, *, tag, commit, sandbox_image, managed=()):
     return Result(contents, changes, problems)
 
 
+def _compose(path, text):
+    try:
+        node = yaml.compose(text)
+    except yaml.YAMLError as exc:
+        return None, f"{path}: does not parse as YAML: {exc}"
+    if not isinstance(node, yaml.MappingNode):
+        return None, f"{path}: is not a YAML mapping"
+    return node, None
+
+
 def _rewrite_workflow(path, text, tag, commit):
-    lines = text.splitlines(keepends=True)
-    new_lines = list(lines)
-    changes, problems = [], []
-    for index, line in enumerate(lines):
-        body = line.rstrip("\n")
-        match = USES_RE.match(body)
-        if not match:
-            if FULLSEND_USES_RE.match(body):
-                problems.append(_unpinned_uses(path, index))
-            elif FOLDED_USES_RE.match(body) and _folded_mentions_fullsend(
-                lines, index
-            ):
-                problems.append(_unpinned_uses(path, index))
-            continue
-        where = f"{path}:{index + 1}: {match.group('target')}"
-        ref = match.group("ref")
-        comment = COMMENT_RE.search(match.group("rest"))
-        if not comment:
-            problems.append(f"{where} has no rendered '# {tag}' comment")
-            continue
-        rendered = comment.group(1)
-        if not FULL_SHA_RE.match(ref):
-            problems.append(_ref_problem(where, ref, rendered))
-            continue
-        if not RELEASE_TAG_RE.match(rendered):
-            problems.append(
-                f"{where} is rendered as {rendered}, not a release tag"
-            )
-            continue
-        new_body = _replace_uses(body, match, commit, tag)
-        if new_body != body:
-            new_lines[index] = new_body + _line_ending(line)
-            changes.append(Change(path, "uses", index + 1, body, new_body))
-        if match.group("target") == ACTION_TARGET:
-            version_change, version_problem = _version_in_step(
-                path, lines, index, tag
-            )
-            if version_problem:
-                problems.append(version_problem)
-            elif version_change:
-                version_index = version_change.line - 1
-                new_lines[version_index] = (
-                    version_change.after + _line_ending(lines[version_index])
-                )
-                changes.append(version_change)
-    return _File("".join(new_lines), changes, problems)
-
-
-def _unpinned_uses(path, index):
-    return (
-        f"{path}:{index + 1}: a fullsend `uses:` that is not a pinned "
-        "`fullsend-ai/fullsend[/path]@<commit> # <tag>` reference"
+    node, problem = _compose(path, text)
+    if problem:
+        return _File(text, [], [problem])
+    editor = _Editor(path, text)
+    handled = set()
+    jobs = _key(node, "jobs")
+    if isinstance(jobs, yaml.MappingNode):
+        for _, job in jobs.value:
+            if not isinstance(job, yaml.MappingNode):
+                continue
+            uses = _key(job, "uses")
+            if uses is not None:
+                _move_uses(editor, uses, tag, commit, handled)
+            steps = _key(job, "steps")
+            if not isinstance(steps, yaml.SequenceNode):
+                continue
+            for step in steps.value:
+                if not isinstance(step, yaml.MappingNode):
+                    continue
+                uses = _key(step, "uses")
+                if uses is None:
+                    continue
+                target = _move_uses(editor, uses, tag, commit, handled)
+                if target == "fullsend-ai/fullsend":
+                    _move_version(editor, step, tag)
+    _refuse_unhandled(editor, node, handled)
+    return _File(
+        editor.result() if not editor.problems else text,
+        editor.changes,
+        editor.problems,
     )
 
 
-def _folded_mentions_fullsend(lines, index):
-    """Whether a folded/literal `uses:` block names the fullsend repo."""
-    indent = _indent(lines[index])
-    for line in lines[index + 1 :]:
-        if not line.strip():
-            continue
-        if _indent(line) <= indent:
-            return False
-        if "fullsend-ai/fullsend" in line:
-            return True
-    return False
+def _move_uses(editor, node, tag, commit, handled):
+    """Rewrite a job or step `uses:` pin; return its target when moved."""
+    if not isinstance(node, yaml.ScalarNode):
+        editor.problem(node, "uses is not a scalar")
+        return None
+    if not _is_fullsend_target(node.value):
+        return None
+    handled.add(id(node))
+    match = USES_VALUE_RE.match(node.value)
+    if not match:
+        editor.problem(
+            node,
+            "a fullsend `uses:` that is not a pinned "
+            "`fullsend-ai/fullsend[/path]@<commit> # <tag>` reference",
+        )
+        return None
+    target, ref = match.group("target"), match.group("ref")
+    comment = _trailing_comment(editor, node)
+    if comment is None:
+        editor.problem(node, f"{target} has no rendered '# {tag}' comment")
+        return None
+    rendered, comment_span = comment
+    if not FULL_SHA_RE.match(ref):
+        editor.problem(node, _ref_problem(target, ref, rendered))
+        return None
+    if not TAG_RE.match(rendered):
+        editor.problem(
+            node, f"{target} is rendered as {rendered}, not a release tag"
+        )
+        return None
+    quote, inner = _scalar(editor, node, target)
+    if inner is None:
+        return None
+    editor.replace(node, quote + _replace_span(inner, match, commit) + quote, "uses")
+    editor.replace_span(comment_span[0], comment_span[1], tag)
+    return target
 
 
-def _ref_problem(where, ref, rendered):
+def _move_version(editor, step, tag):
+    with_node = _key(step, "with")
+    version = _key(with_node, "version")
+    if version is None:
+        return
+    where = "version"
+    quote, inner = _scalar(editor, version, where)
+    if inner is None:
+        return
+    if not TAG_RE.match(inner):
+        editor.problem(version, f"{where} {inner} is not a release tag")
+        return
+    if inner != tag:
+        editor.replace(version, quote + tag + quote, "version")
+
+
+def _ref_problem(target, ref, rendered):
     if SHORT_SHA_RE.match(ref):
-        return (
-            f"{where} uses an abbreviated SHA {ref}; a pin needs the full commit"
-        )
-    if RELEASE_TAG_RE.match(ref) and ref != rendered:
-        return f"{where} tag comment {rendered} disagrees with the ref {ref}"
-    return f"{where} is pinned to the mutable ref {ref}, not a commit"
+        return f"{target} uses an abbreviated SHA {ref}; a pin needs the full commit"
+    if TAG_RE.match(ref) and ref != rendered:
+        return f"{target} tag comment {rendered} disagrees with the ref {ref}"
+    return f"{target} is pinned to the mutable ref {ref}, not a commit"
 
 
-def _replace_uses(body, match, commit, tag):
-    comment = COMMENT_RE.search(match.group("rest"))
-    start = match.start("rest") + comment.start(1)
-    end = match.start("rest") + comment.end(1)
-    return (
-        body[: match.start("ref")]
-        + commit
-        + body[match.end("ref") : start]
-        + tag
-        + body[end:]
-    )
+def _replace_span(value, match, commit):
+    return value[: match.start("ref")] + commit + value[match.end("ref") :]
 
 
-def _version_in_step(path, lines, uses_index, tag):
-    """The `version:` line of the step holding `uses_index`, rewritten."""
-    start, end = _step_bounds(lines, uses_index)
-    for index in range(start, end):
-        if index == uses_index:
-            continue
-        body = lines[index].rstrip("\n")
-        match = VERSION_RE.match(body)
-        if not match:
-            continue
-        quote, value = _unquote(match.group("value"))
-        where = f"{path}:{index + 1}: version"
-        if not RELEASE_TAG_RE.match(value):
-            return None, f"{where} {value} is not a release tag"
-        if value == tag:
-            return None, None
-        new_body = (
-            match.group("prefix")
-            + (quote or "")
-            + tag
-            + (quote or "")
-            + match.group("rest")
-        )
-        return Change(path, "version", index + 1, body, new_body), None
-    return None, None
+def _trailing_comment(editor, node):
+    """The tag comment after a scalar, with its character span."""
+    end = editor.offset(node.end_mark)
+    line_end = editor.text.find("\n", end)
+    if line_end == -1:
+        line_end = len(editor.text)
+    match = COMMENT_RE.match(editor.text[end:line_end])
+    if not match:
+        return None
+    return match.group(1), (end + match.start(1), end + match.end(1))
 
 
-def _step_bounds(lines, uses_index):
-    """The first and last line of the list item holding `uses_index`."""
-    uses_indent = _indent(lines[uses_index])
-    start = uses_index
-    for index in range(uses_index - 1, -1, -1):
-        match = STEP_RE.match(lines[index].rstrip("\n"))
-        if match and len(match.group("indent")) < uses_indent:
-            start = index
-            break
-    step = STEP_RE.match(lines[start].rstrip("\n"))
-    if not step:
-        return start, len(lines)
-    step_indent = len(step.group("indent"))
-    for index in range(uses_index + 1, len(lines)):
-        match = STEP_RE.match(lines[index].rstrip("\n"))
-        if match and len(match.group("indent")) <= step_indent:
-            return start, index
-    return start, len(lines)
+def _refuse_unhandled(editor, node, handled, seen=None):
+    """Refuse a fullsend `uses:` in a place this tool does not rewrite."""
+    if seen is None:
+        seen = set()
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        for key, value in node.value:
+            if (
+                isinstance(key, yaml.ScalarNode)
+                and key.value == "uses"
+                and isinstance(value, yaml.ScalarNode)
+                and _is_fullsend_target(value.value)
+                and id(value) not in handled
+            ):
+                editor.problem(
+                    value,
+                    "a fullsend `uses:` outside a job or step, which this "
+                    "tool does not rewrite",
+                )
+            _refuse_unhandled(editor, value, handled, seen)
+    elif isinstance(node, yaml.SequenceNode):
+        for value in node.value:
+            _refuse_unhandled(editor, value, handled, seen)
 
 
 def _rewrite_harness(path, text, tag, commit, sandbox_image):
-    lines = text.splitlines(keepends=True)
-    base_index = next(
-        (i for i, line in enumerate(lines) if BASE_RE.match(line.rstrip("\n"))),
-        None,
+    node, problem = _compose(path, text)
+    if problem:
+        return _File(text, [], [problem])
+    editor = _Editor(path, text)
+    base = _key(node, "base")
+    if base is not None:
+        _move_base(editor, base, tag, commit)
+    else:
+        image = _key(node, "image")
+        if image is not None:
+            _move_image(editor, image, sandbox_image)
+    return _File(
+        editor.result() if not editor.problems else text,
+        editor.changes,
+        editor.problems,
     )
-    if base_index is None:
-        return _rewrite_image(path, lines, sandbox_image)
-    return _rewrite_base(path, lines, base_index, tag, commit)
 
 
-def _rewrite_base(path, lines, base_index, tag, commit):
-    body = lines[base_index].rstrip("\n")
-    match = BASE_RE.match(body)
-    url = match.group("url")
+def _move_base(editor, node, tag, commit):
+    quote, url = _scalar(editor, node, "base")
+    if url is None:
+        return
     if not url.startswith("https://raw.githubusercontent.com/fullsend-ai/"):
-        return _File("".join(lines), [], [])
-    where = f"{path}:{base_index + 1}: base"
+        return
     parsed = BASE_URL_RE.match(url)
     if not parsed:
-        return _File(
-            "".join(lines),
-            [],
-            [
-                f"{where} is not an integrity-pinned "
-                "`https://raw.githubusercontent.com/fullsend-ai/<repo>/<commit>/"
-                "<path>#sha256=<digest>` URL"
-            ],
+        editor.problem(
+            node,
+            "base is not an integrity-pinned "
+            "`https://raw.githubusercontent.com/fullsend-ai/<repo>/<commit>/"
+            "<path>#sha256=<digest>` URL",
         )
+        return
     repo, ref = parsed.group("repo"), parsed.group("ref")
-    comment = COMMENT_RE.search(match.group("rest"))
-    rendered = comment.group(1) if comment else None
-    target_ref, problem = _base_target(where, repo, ref, rendered, tag, commit)
+    comment = _trailing_comment(editor, node)
+    rendered = comment[0] if comment else None
+    target, problem = _base_target(repo, ref, rendered, tag, commit)
     if problem:
-        return _File("".join(lines), [], [problem])
-    new_url = url[: parsed.start("ref")] + target_ref + url[parsed.end("ref") :]
-    new_rest = match.group("rest")
-    if comment and RELEASE_TAG_RE.match(rendered):
-        new_rest = (
-            new_rest[: comment.start()] + "# " + tag + new_rest[comment.end() :]
-        )
-    new_body = (
-        match.group("prefix")
-        + match.group("quote")
-        + new_url
-        + match.group("quote")
-        + new_rest
-    )
-    if new_body == body:
-        return _File("".join(lines), [], [])
-    new_lines = list(lines)
-    new_lines[base_index] = new_body + _line_ending(lines[base_index])
-    return _File(
-        "".join(new_lines),
-        [Change(path, "base", base_index + 1, body, new_body)],
-        [],
-    )
+        editor.problem(node, problem)
+        return
+    new_url = url[: parsed.start("ref")] + target + url[parsed.end("ref") :]
+    editor.replace(node, quote + new_url + quote, "base")
+    if comment and TAG_RE.match(rendered):
+        editor.replace_span(comment[1][0], comment[1][1], tag)
 
 
-def _base_target(where, repo, ref, rendered, tag, commit):
+def _base_target(repo, ref, rendered, tag, commit):
     """The ref a base URL moves to, or why it cannot move.
 
     An agents base follows the release tag, which the release publishes to
@@ -367,82 +453,74 @@ def _base_target(where, repo, ref, rendered, tag, commit):
     already be at a tag and still move on the next release.
     """
     if repo == "agents":
-        if not (FULL_SHA_RE.match(ref) or RELEASE_TAG_RE.match(ref)):
-            return None, _ref_problem(where, ref, rendered or ref)
+        if not (FULL_SHA_RE.match(ref) or TAG_RE.match(ref)):
+            return None, _ref_problem("base", ref, rendered or ref)
         if (
-            RELEASE_TAG_RE.match(ref)
+            TAG_RE.match(ref)
             and rendered
-            and RELEASE_TAG_RE.match(rendered)
+            and TAG_RE.match(rendered)
             and rendered != ref
         ):
-            return None, f"{where} tag comment {rendered} disagrees with the ref {ref}"
+            return None, f"base tag comment {rendered} disagrees with the ref {ref}"
         return tag, None
     if FULL_SHA_RE.match(ref):
         return commit, None
-    return None, _ref_problem(where, ref, rendered or ref)
+    return None, _ref_problem("base", ref, rendered or ref)
 
 
-def _rewrite_image(path, lines, sandbox_image):
-    for index, line in enumerate(lines):
-        body = line.rstrip("\n")
-        match = IMAGE_RE.match(body)
-        if not match:
-            continue
-        quote, value = _unquote(match.group("value"))
-        if not value.startswith(SANDBOX_IMAGE + "@") and not value.startswith(
-            SANDBOX_IMAGE + ":"
-        ):
-            continue
-        if value == sandbox_image:
-            return _File("".join(lines), [], [])
-        new_body = (
-            match.group("prefix")
-            + (quote or "")
-            + sandbox_image
-            + (quote or "")
-            + match.group("rest")
-        )
-        new_lines = list(lines)
-        new_lines[index] = new_body + _line_ending(line)
-        return _File(
-            "".join(new_lines),
-            [Change(path, "image", index + 1, body, new_body)],
-            [],
-        )
-    return _File("".join(lines), [], [])
-
-
-def _unquote(value):
-    """Split a YAML scalar's matching quotes (or None) from its value."""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[0], value[1:-1]
-    return None, value
-
-
-def _indent(line):
-    return len(line) - len(line.lstrip())
-
-
-def _line_ending(line):
-    return "\n" if line.endswith("\n") else ""
+def _move_image(editor, node, sandbox_image):
+    quote, value = _scalar(editor, node, "image")
+    if value is None:
+        return
+    if not value.startswith(SANDBOX_IMAGE + "@") and not value.startswith(
+        SANDBOX_IMAGE + ":"
+    ):
+        return
+    if value != sandbox_image:
+        editor.replace(node, quote + sandbox_image + quote, "image")
 
 
 def _checkout_files(root):
-    """The repo-relative workflows and harnesses to inspect, sorted."""
-    paths = []
-    workflows = os.path.join(root, WORKFLOW_DIR)
-    for directory, dirnames, filenames in os.walk(workflows):
+    """The repo-relative workflows and harnesses to inspect, and symlinks."""
+    paths, problems = [], []
+
+    def reject_link(path):
+        problems.append(f"{path}: is a symbolic link; refusing to follow it")
+
+    if os.path.islink(os.path.join(root, WORKFLOW_DIR.rstrip("/"))):
+        reject_link(WORKFLOW_DIR.rstrip("/"))
+    for directory, dirnames, filenames in os.walk(
+        os.path.join(root, WORKFLOW_DIR), onerror=_raise
+    ):
+        for name in sorted(dirnames):
+            if os.path.islink(os.path.join(directory, name)):
+                reject_link(os.path.relpath(os.path.join(directory, name), root))
         dirnames[:] = sorted(name for name in dirnames if name != ".git")
         for name in sorted(filenames):
-            if name.endswith(YAML_SUFFIXES):
-                paths.append(os.path.relpath(os.path.join(directory, name), root))
+            if not name.endswith(YAML_SUFFIXES):
+                continue
+            full = os.path.join(directory, name)
+            if os.path.islink(full):
+                reject_link(os.path.relpath(full, root))
+                continue
+            paths.append(os.path.relpath(full, root))
     harnesses = os.path.join(root, HARNESS_DIR)
-    if os.path.isdir(harnesses):
+    if os.path.islink(harnesses):
+        reject_link(HARNESS_DIR)
+    elif os.path.isdir(harnesses):
         for name in sorted(os.listdir(harnesses)):
-            target = os.path.join(harnesses, name)
-            if name.endswith(YAML_SUFFIXES) and os.path.isfile(target):
-                paths.append(HARNESS_DIR + "/" + name)
-    return paths
+            full = os.path.join(harnesses, name)
+            if not name.endswith(YAML_SUFFIXES) or not os.path.isfile(full):
+                continue
+            if os.path.islink(full):
+                reject_link(HARNESS_DIR + "/" + name)
+                continue
+            paths.append(HARNESS_DIR + "/" + name)
+    return paths, problems
+
+
+def _raise(error):
+    raise error
 
 
 def _diff(path, before, after):
@@ -455,6 +533,33 @@ def _diff(path, before, after):
     )
 
 
+def _write_all(contents):
+    """Stage every file, then replace the originals; write nothing on error."""
+    staged = []
+    try:
+        for path, text in contents:
+            target = path
+            directory = os.path.dirname(target) or "."
+            descriptor, temporary = tempfile.mkstemp(
+                dir=directory, prefix=".rewrite-pins-"
+            )
+            staged.append((temporary, target))
+            with os.fdopen(
+                descriptor, "w", encoding="utf-8", newline=""
+            ) as handle:
+                handle.write(text)
+            os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+    except OSError:
+        for temporary, _ in staged:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        raise
+    for temporary, target in staged:
+        os.replace(temporary, target)
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Move the fullsend pins that repos install does not write"
@@ -465,7 +570,7 @@ def main(argv):
     parser.add_argument(
         "--sandbox-image",
         required=True,
-        help="sandbox image reference of the same release",
+        help="digest-pinned sandbox image of the same release",
     )
     args = parser.parse_args(argv)
 
@@ -481,24 +586,40 @@ def main(argv):
             file=sys.stderr,
         )
         return 2
-    if not args.sandbox_image or any(
-        char.isspace() for char in args.sandbox_image
-    ):
-        print("error: --sandbox-image must be a non-empty reference", file=sys.stderr)
+    if not SANDBOX_IMAGE_RE.match(args.sandbox_image):
+        print(
+            "error: --sandbox-image must be a "
+            f"{SANDBOX_IMAGE}@sha256:<digest> reference",
+            file=sys.stderr,
+        )
         return 2
 
     try:
-        managed = fullsend_ownership.managed_paths(args.tag)
+        managed = fullsend_ownership.managed_paths(args.commit)
     except (OSError, ValueError) as exc:
         print(f"error: cannot list the release's managed paths: {exc}", file=sys.stderr)
         return 2
 
+    try:
+        paths, problems = _checkout_files(args.checkout)
+    except OSError as exc:
+        print(f"error: cannot inspect the checkout: {exc}", file=sys.stderr)
+        return 2
+    if problems:
+        for problem in problems:
+            print(f"  FAIL {problem}", file=sys.stderr)
+        return 2
+
     files = {}
-    for path in _checkout_files(args.checkout):
+    for path in paths:
         try:
-            with open(os.path.join(args.checkout, path), encoding="utf-8") as fh:
-                files[path] = fh.read()
-        except OSError as exc:
+            with open(
+                os.path.join(args.checkout, path),
+                encoding="utf-8",
+                newline="",
+            ) as handle:
+                files[path] = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
             print(f"error: {path}: {exc}", file=sys.stderr)
             return 2
 
@@ -514,6 +635,26 @@ def main(argv):
             print(f"  FAIL {problem}", file=sys.stderr)
         return 2
 
+    changed = sorted(
+        path
+        for path in {change.path for change in result.changes}
+        if files[path] != result.contents[path]
+    )
+    if not changed:
+        return 0
+    try:
+        _write_all(
+            [
+                (os.path.join(args.checkout, path), result.contents[path])
+                for path in changed
+            ]
+        )
+    except OSError as exc:
+        print(f"error: writing the checkout: {exc}", file=sys.stderr)
+        return 2
+    for path in changed:
+        for line in _diff(path, files[path], result.contents[path]):
+            print(line)
     for change in result.changes:
         if change.kind == "base":
             print(
@@ -521,22 +662,7 @@ def main(argv):
                 "it if the base file changed",
                 file=sys.stderr,
             )
-
-    changed = False
-    for path in sorted({change.path for change in result.changes}):
-        before, after = files[path], result.contents[path]
-        try:
-            with open(
-                os.path.join(args.checkout, path), "w", encoding="utf-8"
-            ) as fh:
-                fh.write(after)
-        except OSError as exc:
-            print(f"error: {path}: {exc}", file=sys.stderr)
-            return 2
-        changed = True
-        for line in _diff(path, before, after):
-            print(line)
-    return 1 if changed else 0
+    return 1
 
 
 if __name__ == "__main__":

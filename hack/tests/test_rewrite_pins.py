@@ -32,6 +32,7 @@ OLD_IMAGE = (
     "0cf64e79147c6c75f56ae7593f96d416e8c8f1b8bbe2aaa58a056ffb78dcf41b"
 )
 OLD_AGENTS = "ea29de9bb8b1729b04c0597b48a5c7aae62deb71"
+SANDBOX = "ghcr.io/fullsend-ai/fullsend-sandbox"
 OLD_DIGEST = "c31ab2ff59b288ad1b8e3755751549c00c1606649cdb239bbbe5df58ba6f3112"
 WORKFLOW = ".github/workflows/bump.yml"
 HARNESS = ".fullsend/harness/review.yaml"
@@ -320,14 +321,15 @@ class CliTests(unittest.TestCase):
         with open(os.path.join(self.root, path), encoding="utf-8") as fh:
             return fh.read()
 
-    def invoke(self, managed=()):
+    def invoke(self, managed=(), tag=TAG, commit=COMMIT, image=IMAGE):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(
             rp.fullsend_ownership, "managed_paths", return_value=list(managed)
-        ), redirect_stdout(out), redirect_stderr(err):
+        ) as managed_paths, redirect_stdout(out), redirect_stderr(err):
             code = rp.main(
-                [self.root, "--tag", TAG, "--commit", COMMIT, "--sandbox-image", IMAGE]
+                [self.root, "--tag", tag, "--commit", commit, "--sandbox-image", image]
             )
+        self.managed_paths = managed_paths
         return code, out.getvalue(), err.getvalue()
 
     def test_changed_checkout_writes_the_pins_and_prints_one_diff(self):
@@ -371,6 +373,197 @@ class CliTests(unittest.TestCase):
         code, out, err = self.invoke()
         self.assertEqual((code, out, err), (0, "", ""))
 
+    def test_managed_paths_are_read_from_the_commit(self):
+        self.write(WORKFLOW, workflow_text())
+        self.invoke()
+        self.managed_paths.assert_called_once_with(COMMIT)
+
+    def test_a_branch_name_is_not_a_release_tag(self):
+        self.write(WORKFLOW, workflow_text())
+        code, out, err = self.invoke(tag="main")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("invalid release tag", err)
+
+    def test_a_tag_only_sandbox_image_is_refused(self):
+        self.write(HARNESS, image_text())
+        code, out, err = self.invoke(image=SANDBOX + ":latest")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("sha256", err)
+        self.assertEqual(self.read(HARNESS), image_text())
+
+    def test_a_symlink_is_refused_and_its_target_untouched(self):
+        outside = os.path.join(self.root, "outside.yml")
+        with open(outside, "w", encoding="utf-8") as handle:
+            handle.write(workflow_text())
+        os.makedirs(os.path.join(self.root, ".github", "workflows"))
+        os.symlink(outside, os.path.join(self.root, WORKFLOW))
+        code, out, err = self.invoke()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("symbolic link", err)
+        self.assertEqual(self.read("outside.yml"), workflow_text())
+
+    def test_an_unreadable_workflow_directory_exits_two(self):
+        self.write(WORKFLOW, workflow_text())
+        directory = os.path.join(self.root, ".github", "workflows")
+        os.chmod(directory, 0o000)
+        self.addCleanup(os.chmod, directory, 0o755)
+        code, out, err = self.invoke()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cannot inspect the checkout", err)
+
+    def test_invalid_utf8_exits_two(self):
+        path = os.path.join(self.root, WORKFLOW)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(b"jobs:\n\xff\n")
+        code, out, err = self.invoke()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("utf-8", err)
+
+    def test_crlf_is_preserved_outside_the_pin(self):
+        self.write(WORKFLOW, workflow_text().replace("\n", "\r\n"))
+        code, _, _ = self.invoke()
+        self.assertEqual(code, 1)
+        with open(os.path.join(self.root, WORKFLOW), "rb") as handle:
+            data = handle.read()
+        self.assertEqual(data.count(b"\r\n"), workflow_text().count("\n"))
+        self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
+
+    def test_a_failed_write_leaves_every_file_unchanged(self):
+        self.write(WORKFLOW, workflow_text())
+        directory = os.path.join(self.root, ".github", "workflows")
+        os.chmod(directory, 0o555)
+        self.addCleanup(os.chmod, directory, 0o755)
+        code, out, err = self.invoke()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("writing the checkout", err)
+        self.assertEqual(self.read(WORKFLOW), workflow_text())
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QodoRegressionTests(unittest.TestCase):
+    """Shapes the line-based first cut got wrong (PR #61 review)."""
+
+    def test_quoted_uses_key_is_rewritten(self):
+        text = (
+            "jobs:\n  j:\n    \"uses\": "
+            f"fullsend-ai/fullsend/.github/workflows/x.yml@{OLD_COMMIT}  # {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn(COMMIT, result.contents[WORKFLOW])
+
+    def test_inline_with_version_is_rewritten(self):
+        text = (
+            "jobs:\n  j:\n    steps:\n"
+            f"      - uses: fullsend-ai/fullsend@{OLD_COMMIT}  # {OLD_TAG}\n"
+            f"        with: {{version: {OLD_TAG}}}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn(f"{{version: {TAG}}}", result.contents[WORKFLOW])
+
+    def test_env_version_is_not_the_action_input(self):
+        text = (
+            "jobs:\n  j:\n    steps:\n"
+            f"      - uses: fullsend-ai/fullsend@{OLD_COMMIT}  # {OLD_TAG}\n"
+            "        env:\n"
+            f"          version: {OLD_TAG}\n"
+            "        with:\n"
+            f"          version: {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn(
+            f"env:\n          version: {OLD_TAG}\n", result.contents[WORKFLOW]
+        )
+        self.assertIn(
+            f"with:\n          version: {TAG}\n", result.contents[WORKFLOW]
+        )
+
+    def test_a_standalone_dash_sibling_step_is_not_touched(self):
+        text = (
+            "jobs:\n  j:\n    steps:\n"
+            f"      - uses: fullsend-ai/fullsend@{OLD_COMMIT}  # {OLD_TAG}\n"
+            "        name: fullsend\n"
+            "      -\n"
+            "        uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          version: v9.9.9\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn("version: v9.9.9", result.contents[WORKFLOW])
+
+    def test_a_uses_line_inside_a_run_block_is_not_a_pin(self):
+        text = (
+            "jobs:\n  j:\n    steps:\n"
+            "      - name: doc\n"
+            "        run: |\n"
+            "          # example\n"
+            f"          uses: fullsend-ai/fullsend/.github/workflows/x.yml@{OLD_COMMIT}"
+            f"  # {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+
+    def test_a_quoted_base_key_keeps_its_image(self):
+        text = (
+            'base: "https://raw.githubusercontent.com/fullsend-ai/agents/'
+            f'{OLD_AGENTS}/harness/h.yaml#sha256={OLD_DIGEST}"\n'
+            f"image: {OLD_IMAGE}\n"
+        )
+        result = run({HARNESS: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn(f"/agents/{TAG}/", result.contents[HARNESS])
+        self.assertIn(OLD_IMAGE, result.contents[HARNESS])
+
+    def test_an_attached_hash_is_not_a_tag_comment(self):
+        text = (
+            "jobs:\n  j:\n    uses: fullsend-ai/fullsend/.github/workflows/"
+            f"x.yml@{OLD_COMMIT}# {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.contents[WORKFLOW], text)
+        self.assertEqual(len(result.problems), 1)
+
+    def test_a_prerelease_moves_then_converges(self):
+        text = workflow_text()
+        first = rp.rewrite(
+            {WORKFLOW: text},
+            tag="v0.59.0-rc.1",
+            commit="c" * 40,
+            sandbox_image=IMAGE,
+        )
+        self.assertEqual(first.problems, [])
+        self.assertIn("# v0.59.0-rc.1", first.contents[WORKFLOW])
+        second = rp.rewrite(
+            first.contents,
+            tag="v0.59.0-rc.1",
+            commit="c" * 40,
+            sandbox_image=IMAGE,
+        )
+        self.assertEqual(second.changes, [])
+        self.assertEqual(second.problems, [])
+
+    def test_a_mutable_sandbox_image_is_refused(self):
+        result = rp.rewrite(
+            {HARNESS: image_text()},
+            tag=TAG,
+            commit=COMMIT,
+            sandbox_image=SANDBOX + ":latest",
+        )
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.problems), 1)
+        self.assertEqual(result.contents[HARNESS], image_text())
+
+    def test_a_yaml_syntax_error_is_refused(self):
+        result = run({WORKFLOW: "jobs: [\n"})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn("does not parse as YAML", result.problems[0])
