@@ -152,6 +152,25 @@ github:
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/
+        - name: konflux-ci/refresh-rpm-lockfiles
+          config:
+            version: "1"
+            tracker:
+                github:
+                    allowed_targets:
+                        repos:
+                            - konflux-ci/refresh-rpm-lockfiles
+                            - fullsend-ai/fullsend
+            roles:
+                - fullsend
+                - triage
+                - coder
+                - fix
+                - review
+                - prioritize
+            allowed_remote_resources:
+                - https://raw.githubusercontent.com/fullsend-ai/fullsend/
+                - https://raw.githubusercontent.com/fullsend-ai/agents/
         - name: konflux-ci/renovate-config-validator-action
           config:
             version: "1"
