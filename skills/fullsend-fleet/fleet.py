@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,12 +45,16 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_CANNOT_CHECK = 2
 
-BUILD_ROOT = os.path.join(tempfile.gettempdir(), "fullsend-fleet")
-PROBE_RECORD_PATHS = (
-    "/tmp/bin/fullsend-source-revision",
-    os.path.join(tempfile.gettempdir(), "bin", "fullsend-source-revision"),
-    os.path.join(HACK, "probes", "fullsend-source-revision"),
-)
+
+def _default_build_root():
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return os.path.join(cache, "fullsend-fleet")
+
+
+BUILD_ROOT = _default_build_root()
+TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
 
 
 class Verdict(NamedTuple):
@@ -118,14 +124,16 @@ def judge_manifest_pin(pin_text, manifest_text):
     return Verdict(text, EXIT_CANNOT_CHECK if problems else EXIT_PASS)
 
 
-def judge_status(head_text, base_text, payload_text):
+def judge_status(head_text, base_text, payload_text, expected_drift=None):
     """One manifest change judged against `repos status --json`, as drift.
 
     The layout is this function's own; the verdict and every table row come
-    from `check_status.classify`.
+    from `check_status.classify`, including the declarations passed through.
     """
     try:
-        report = check_status.classify(head_text, base_text, payload_text)
+        report = check_status.classify(
+            head_text, base_text, payload_text, expected_drift
+        )
     except check_status.CannotCheck as exc:
         return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
     lines = [f"{'repo':<44} {'state':<14} drift"]
@@ -215,16 +223,70 @@ def git(run, *args):
     return run(["git", "-C", ROOT, *args])
 
 
+def build_inputs_digest(root=HACK):
+    """A digest of the local sources the pinned build compiles."""
+    digest = hashlib.sha256()
+    inputs = [
+        os.path.join(root, "build-fullsend.sh"),
+        os.path.join(root, "manifest-validator"),
+    ]
+    try:
+        for path in inputs:
+            if os.path.isfile(path):
+                files = [path]
+            else:
+                files = []
+                for dirpath, dirnames, filenames in os.walk(path):
+                    dirnames.sort()
+                    for name in sorted(filenames):
+                        files.append(os.path.join(dirpath, name))
+            for file in files:
+                digest.update(os.path.relpath(file, root).encode() + b"\0")
+                with open(file, "rb") as handle:
+                    digest.update(handle.read())
+                digest.update(b"\0")
+    except OSError as exc:
+        raise CannotRun(f"cannot read the build inputs: {exc}") from exc
+    return digest.hexdigest()[:16]
+
+
+def build_key(pin):
+    return f"{pin}-{build_inputs_digest()}"
+
+
+def _require_private(path, directory):
+    if os.path.islink(path):
+        raise CannotRun(f"refusing {path}: it is a symlink")
+    info = os.stat(path)
+    if info.st_uid != os.getuid():
+        raise CannotRun(f"refusing {path}: it is not owned by this user")
+    if directory and info.st_mode & 0o077:
+        raise CannotRun(f"refusing {path}: it is not private to this user")
+    if not directory and not stat.S_ISREG(info.st_mode):
+        raise CannotRun(f"refusing {path}: it is not a regular file")
+    if not directory and info.st_mode & 0o022:
+        raise CannotRun(f"refusing {path}: it is writable by other users")
+
+
+def private_directory(path):
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        _require_private(path, directory=True)
+    except OSError as exc:
+        raise CannotRun(f"cannot prepare {path}: {exc}") from exc
+
+
 def ensure_build(pin, run=run_command, out=print):
-    """Build the pinned CLI once, into a directory keyed by the pin."""
-    destination = os.path.join(BUILD_ROOT, pin)
-    revision_file = os.path.join(destination, "fullsend-source-revision")
-    current = (
-        os.path.exists(os.path.join(destination, "fullsend"))
-        and os.path.exists(os.path.join(destination, "validate-manifest"))
-        and os.path.exists(revision_file)
-    )
-    if not current:
+    """Build the pinned CLI once, into a private directory keyed by its sources."""
+    private_directory(BUILD_ROOT)
+    destination = os.path.join(BUILD_ROOT, build_key(pin))
+    private_directory(destination)
+    artifacts = [
+        os.path.join(destination, "fullsend"),
+        os.path.join(destination, "validate-manifest"),
+        os.path.join(destination, "fullsend-source-revision"),
+    ]
+    if not all(os.path.exists(path) for path in artifacts):
         out(f"building the CLI once from the pin: {pin}")
         build = os.path.join(HACK, "build-fullsend.sh")
         result = run([build, "--pin", destination, PIN_FILE])
@@ -233,18 +295,33 @@ def ensure_build(pin, run=run_command, out=print):
                 "hack/build-fullsend.sh --pin failed: "
                 + (result.stderr or "").strip()[-400:]
             )
-    revision = read_text(revision_file).strip()
+    for path in artifacts:
+        _require_private(path, directory=False)
+    revision = read_text(artifacts[-1]).strip()
     if not revision:
         raise CannotRun(f"the build at {destination} records no revision")
     out(f"CLI built from {revision}")
     return destination, revision
 
 
+def probe_record():
+    """The record beside the probe binary the preview would actually run."""
+    local = os.path.join(HACK, "probes", "renderprobe")
+    if os.path.exists(local):
+        return os.path.join(HACK, "probes", "fullsend-source-revision")
+    return TMP_PROBE_RECORD
+
+
 def probe_revision():
-    for path in PROBE_RECORD_PATHS:
-        if os.path.exists(path):
-            return read_text(path).strip() or None
-    return None
+    record = probe_record()
+    if not os.path.exists(record):
+        return None
+    revision = read_text(record).strip()
+    if not revision:
+        raise CannotRun(
+            f"{record} records no revision; rerun hack/probes/build.sh <pin>"
+        )
+    return revision
 
 
 def probe_guard(revision, out=print):
@@ -309,10 +386,10 @@ def sidecar(manifest):
 
 
 def expected_drift_map(manifest):
-    """The declarations a reviewed expected-drift.yaml makes, for drift_report.
+    """The declarations a reviewed expected-drift.yaml makes, for the tools.
 
     The file is checked by `check_expected_drift` first, so a declaration the
-    validator would reject cannot quietly change a drift verdict.
+    validator would reject cannot quietly change a verdict.
     """
     path = sidecar(manifest)
     if path is None:
@@ -343,39 +420,75 @@ def default_base(run):
     return result.stdout.strip()
 
 
-def committed_manifest(revision, manifest, run):
-    relative = os.path.relpath(os.path.abspath(manifest), ROOT)
-    if relative.startswith(".."):
+def repo_relative(manifest):
+    """The canonical path of a manifest and its path inside the checkout."""
+    absolute = os.path.realpath(os.path.abspath(manifest))
+    root = os.path.realpath(ROOT)
+    if os.path.commonpath([absolute, root]) != root:
         raise CannotRun(
-            f"{manifest} is outside {ROOT}; status needs a manifest in the "
-            "repository"
+            f"{manifest} is outside {ROOT}; this command needs a manifest in "
+            "the repository"
         )
-    result = git(run, "show", f"{revision}:{relative}")
-    return result.stdout if result.returncode == EXIT_PASS else None
+    return absolute, os.path.relpath(absolute, root)
+
+
+def manifest_dirty(manifest, run):
+    """True when the manifest is modified; cannot-check when Git cannot say."""
+    _, relative = repo_relative(manifest)
+    tracked = git(run, "ls-files", "--error-unmatch", "--", relative)
+    if tracked.returncode != EXIT_PASS:
+        raise CannotRun(f"{manifest} is not a tracked file in {ROOT}")
+    status = git(run, "status", "--porcelain", "--", relative)
+    if status.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot inspect {manifest}: {status.stderr.strip()}")
+    return bool(status.stdout.strip())
+
+
+def committed_manifest(revision, manifest, run):
+    _, relative = repo_relative(manifest)
+    listed = git(run, "ls-tree", "-z", "-r", "--name-only", revision, "--", relative)
+    if listed.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot list {relative} at {revision}: {listed.stderr.strip()}"
+        )
+    if relative not in listed.stdout.split("\0"):
+        return None
+    shown = git(run, "show", f"{revision}:{relative}")
+    if shown.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot read {relative} at {revision}: {shown.stderr.strip()}"
+        )
+    return shown.stdout
 
 
 def read_git_revision(revision, run):
-    names = git(run, "ls-tree", "-r", "--name-only", revision, "--", "manifests")
+    """One revision's manifests, parsed by the planner's own strict reader."""
+    names = git(run, "ls-tree", "-z", "-r", "--name-only", revision, "--", "manifests")
     if names.returncode != EXIT_PASS:
         raise CannotRun(
             f"cannot list manifests at {revision}: {names.stderr.strip()}"
         )
-    docs = {}
-    for relative in names.stdout.split():
-        if os.path.basename(relative) != "repos.yaml":
-            continue
-        shown = git(run, "show", f"{revision}:{relative}")
-        if shown.returncode != EXIT_PASS:
-            raise CannotRun(
-                f"cannot read {relative} at {revision}: {shown.stderr.strip()}"
-            )
+    with tempfile.TemporaryDirectory() as root:
+        for relative in names.stdout.split("\0"):
+            if not relative or os.path.basename(relative) != "repos.yaml":
+                continue
+            shown = git(run, "show", f"{revision}:{relative}")
+            if shown.returncode != EXIT_PASS:
+                raise CannotRun(
+                    f"cannot read {relative} at {revision}: "
+                    f"{shown.stderr.strip()}"
+                )
+            destination = os.path.join(root, relative)
+            try:
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                with open(destination, "w", encoding="utf-8") as handle:
+                    handle.write(shown.stdout)
+            except OSError as exc:
+                raise CannotRun(f"cannot stage {relative}: {exc}") from exc
         try:
-            docs[relative] = yaml.safe_load(shown.stdout)
-        except yaml.YAMLError as exc:
-            raise CannotRun(
-                f"{relative} at {revision} does not parse as YAML: {exc}"
-            ) from exc
-    return docs
+            return plan_apply.read_revision(root, revision)
+        except plan_apply.CannotPlan as exc:
+            raise CannotRun(str(exc)) from exc
 
 
 def status_payload(manifest, run, out=print, env=None):
@@ -444,7 +557,9 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         result = run([os.path.join(destination, "validate-manifest"), path])
         output = result.stdout + result.stderr
         checks.append((f"validate-manifest {path}", result.returncode, output))
-    overlap_paths = all_manifests() or manifest_paths
+    overlap_paths = sorted(
+        {os.path.realpath(path) for path in all_manifests() + list(manifest_paths)}
+    )
     overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *overlap_paths])
     checks.append(("overlap", overlap.returncode, overlap.stdout + overlap.stderr))
     verdict = judge_validate(pin_text(), texts, expected, checks)
@@ -458,12 +573,13 @@ def cmd_status(manifest, run=run_command, operator=operator, out=print):
         return code
     try:
         base = committed_manifest(default_base(run), manifest, run)
+        expected = expected_drift_map(manifest)
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
     if base is None:
         out("note: the manifest is new against origin/main; judged as an addition")
-    verdict = judge_status(read_text(manifest), base, payload)
+    verdict = judge_status(read_text(manifest), base, payload, expected)
     out(verdict.text)
     return verdict.exit_status
 
@@ -514,6 +630,7 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
         out(guard.text)
         return guard.exit_status
     try:
+        absolute, _ = repo_relative(manifest)
         pin = check_fleet_pin.read_pin(pin_text())
         destination, revision = ensure_build(pin, run, out)
     except (CannotRun, ValueError) as exc:
@@ -521,20 +638,41 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
         return EXIT_CANNOT_CHECK
     if probe_guard(revision, out):
         return EXIT_FAIL
-    dirty = bool(git(run, "status", "--porcelain", "--", manifest).stdout.strip())
+    try:
+        dirty = manifest_dirty(manifest, run)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
     verdict = judge_apply(dirty)
     out(verdict.text)
     if verdict.exit_status:
         return verdict.exit_status
     fullsend = os.path.join(destination, "fullsend")
-    for command in install_commands(fullsend, manifest):
-        result = run(command, env=env)
-        if result.stdout.strip():
-            out(result.stdout.strip())
-        if result.returncode != EXIT_PASS:
-            if result.stderr.strip():
-                out(result.stderr.strip())
-            return result.returncode
+    dry_run, install = install_commands(fullsend, absolute)
+    result = run(dry_run, env=env)
+    if result.stdout.strip():
+        out(result.stdout.strip())
+    if result.returncode != EXIT_PASS:
+        if result.stderr.strip():
+            out(result.stderr.strip())
+        return result.returncode
+    try:
+        if manifest_dirty(manifest, run):
+            out(
+                "refusing: the manifest changed during the dry run; run apply "
+                "again so the install sees what the dry run saw"
+            )
+            return EXIT_FAIL
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    result = run(install, env=env)
+    if result.stdout.strip():
+        out(result.stdout.strip())
+    if result.returncode != EXIT_PASS:
+        if result.stderr.strip():
+            out(result.stderr.strip())
+        return result.returncode
     out("manifest after install:")
     diff = git(run, "diff", "--", manifest).stdout.rstrip()
     out(diff or "no change to the manifest")

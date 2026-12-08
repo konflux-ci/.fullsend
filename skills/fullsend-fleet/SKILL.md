@@ -36,15 +36,17 @@ python3 skills/fullsend-fleet/fleet.py <command> ...
 
 `validate` with no arguments checks every `manifests/**/repos.yaml`. When you
 name one manifest, its pin, declarations and validator are checked, and the
-overlap check still runs over everything in the repository — the same set the
-pull-request gate passes it — so one manifest cannot hide a duplicate declared
-in another.
+overlap check runs over everything in the repository plus the manifests you
+named — so a draft outside `manifests/` cannot hide a duplicate either.
 
 `status` judges the manifest as a change: the base is the manifest at
 `git merge-base HEAD origin/main`, so the verdict is the one the pull-request
 gate would give your branch. A manifest that is new against `origin/main` is
-judged as an addition. `origin/main` must be fetched; without it the wrapper
-stops rather than compare the manifest with itself.
+judged as an addition — but only when Git proves it absent; a base blob that
+cannot be read stops the run. The reviewed `expected-drift.yaml` beside the
+manifest is loaded and passed to the classifier, exactly as `drift` does.
+`origin/main` must be fetched; without it the wrapper stops rather than
+compare the manifest with itself.
 
 `plan` takes any two git revisions, for example `origin/main HEAD` or
 `origin/main my-branch`.
@@ -56,41 +58,64 @@ drifted repository reads as `open`.
 ## Authentication
 
 `status`, `drift` and `apply` use the operator's own token: `GH_TOKEN` or
-`GITHUB_TOKEN` from your environment, else the entry in your git credential
-store. The wrapper never reads a shared secret from this repository or its
-workflows. Before it contacts a forge it prints who is authenticated, and it
-stops if it cannot confirm a login.
+`GITHUB_TOKEN` from your environment, else `gh auth token`, else the entry in
+your git credential store. The wrapper never reads a shared secret from this
+repository or its workflows. Before it contacts a forge it prints who is
+authenticated, and it stops if it cannot confirm a login. That same token is
+passed to the pinned CLI, which does not read the git credential store itself.
 
 `plan` is offline and uses no token. `validate` uses no token either, but its
 first run fetches the pin's release from GitHub to build `validate-manifest`;
-after that the build is cached by pin.
+after that the build is cached by pin and by the local sources it compiles.
 
 ## Guardrails the wrapper enforces
 
 These are not advice; the wrapper refuses without them:
 
-- **The pinned CLI is built once.** The first command that needs the binary
-  runs `hack/build-fullsend.sh --pin`, which proves the pin is a release tag
-  and builds `fullsend` and `validate-manifest` from that commit. The result
-  is cached under `$TMPDIR/fullsend-fleet/<pin>/` and reused for every later
-  command at that pin.
-- **A stale probe build is refused.** When a probe build record is visible —
-  `/tmp/bin/fullsend-source-revision`, where `hack/probes/build.sh` writes it
-  by default, or one beside `hack/probes/` — it must name the pin's commit, or
-  the wrapper stops and tells you to rebuild. A checkout with no record has
-  nothing stale to compare; the preview that renders bytes still refuses to
-  run without one.
+- **The pinned CLI is built once, in a private cache.** The first command
+  that needs the binary runs `hack/build-fullsend.sh --pin`, which proves the
+  pin is a release tag and builds `fullsend` and `validate-manifest` from that
+  commit. The result is cached under `~/.cache/fullsend-fleet/` (or
+  `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the pin and a digest of the
+  local validator sources and build script. The cache directory must be owned
+  by you and private; a symlinked, foreign-owned, group- or world-writable
+  path is refused. Nothing is reused from the old shared `/tmp` location.
+- **A stale probe build is refused.** The guard reads the record beside the
+  probe binary the preview would actually run: `hack/probes/` when a local
+  probe build exists there, otherwise `/tmp/bin/`. That record must name the
+  pin's commit, or the wrapper stops and tells you to rebuild; an empty record
+  stops too. A checkout with no record has nothing stale to compare; the
+  preview that renders bytes still refuses to run without one.
 - **A manifest off the pin stops the run.** Every command that reads a
   manifest checks its `github.fullsend_ref` against `fullsend.pin` first.
-- **`apply` refuses a dirty manifest.** `fullsend repos install` rewrites the
-  file it is given while recording install defaults, so a manifest with
-  uncommitted changes is refused rather than overwritten. After a successful
-  install the wrapper prints `git diff` for the manifest.
+- **`apply` refuses a dirty or untracked manifest.** The path must be a
+  tracked file inside this checkout, and `git status` must succeed and be
+  empty. `fullsend repos install` rewrites the file it is given while
+  recording install defaults, so the wrapper rechecks the same manifest
+  immediately before the real install and stops if it changed during the dry
+  run. After a successful install it prints `git diff` for the manifest.
 - **`apply` never passes `--direct`.** There is no flag to pass it: the
   command is built by the wrapper. Changes arrive as pull requests in the
   managed repositories.
 - **`apply` is a dry run first.** The real install runs only after
   `install --dry-run` succeeds.
+
+## Known limitations of the stock install
+
+`apply` runs the pinned installer as it is. Two consequences are the
+installer's, not the wrapper's:
+
+- The renderer compiles in the default GitHub runner (`ubuntu-24.04`). A
+  repository that deliberately uses another image will see it replaced in the
+  pull request install opens; release-service's `/fs-fix-stop` job uses
+  `ubuntu-26.04`. To review bytes before publishing, use
+  `hack/probes/preview-change.py ... --keep-runner` and commit them yourself.
+- Install commits carry no `Signed-off-by`. Where a managed repository
+  requires one, set `signoff: true` for that entry in the manifest (the pinned
+  installer supports it as a manifest field), or amend the generated pull
+  request before merging.
+
+Both need a manifest or installer change and are outside this skill's scope.
 
 ## fixup waits for KFLUXDP-1479
 
