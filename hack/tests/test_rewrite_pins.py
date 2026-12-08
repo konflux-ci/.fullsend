@@ -1,0 +1,376 @@
+"""Tests for the non-managed fullsend pin rewriter.
+
+Two seams: the pure `rewrite` function (file contents and the three release
+inputs in, new contents, changes and problems out) and the CLI (writes the
+files, prints a unified diff, exits 0 / 1 / 2). No network, no token.
+"""
+
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HACK)
+
+import rewrite_pins as rp  # noqa: E402
+
+TAG = "v0.58.0"
+COMMIT = "c34159a7bda2872758778b456b6fb9b9e211bd62"
+OLD_TAG = "v0.57.1"
+OLD_COMMIT = "d11de3ea0dde5aa652110b6716c19e000c426df7"
+IMAGE = (
+    "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:"
+    "bbad1fb38a2345a232bf49b6edb24ac63c4210780ea63ea89f820ba328e0dea4"
+)
+OLD_IMAGE = (
+    "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:"
+    "0cf64e79147c6c75f56ae7593f96d416e8c8f1b8bbe2aaa58a056ffb78dcf41b"
+)
+OLD_AGENTS = "ea29de9bb8b1729b04c0597b48a5c7aae62deb71"
+OLD_DIGEST = "c31ab2ff59b288ad1b8e3755751549c00c1606649cdb239bbbe5df58ba6f3112"
+WORKFLOW = ".github/workflows/bump.yml"
+HARNESS = ".fullsend/harness/review.yaml"
+
+
+def run(files, managed=()):
+    return rp.rewrite(
+        files, tag=TAG, commit=COMMIT, sandbox_image=IMAGE, managed=managed
+    )
+
+
+def workflow_text(ref=OLD_COMMIT, comment=f"# {OLD_TAG}"):
+    return (
+        "jobs:\n"
+        "  dispatch:\n"
+        "    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@"
+        f"{ref}  {comment}\n"
+    )
+
+
+def action_text(ref=OLD_COMMIT, comment=f"# {OLD_TAG}", version=OLD_TAG):
+    return (
+        "jobs:\n"
+        "  bump:\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        f"      - uses: fullsend-ai/fullsend@{ref}  {comment}\n"
+        "        with:\n"
+        f"          version: {version}\n"
+        "          dry_run: true\n"
+        "      - uses: actions/upload-artifact@v4\n"
+    )
+
+
+def base_text(ref=OLD_AGENTS, digest=OLD_DIGEST, comment=None):
+    line = (
+        "base: https://raw.githubusercontent.com/fullsend-ai/agents/"
+        f"{ref}/harness/review.yaml#sha256={digest}"
+    )
+    if comment:
+        line += f"  # {comment}"
+    return "# Review overlay.\n" + line + "\nenv:\n  runner:\n    X: y\n"
+
+
+def image_text(image=OLD_IMAGE):
+    return "# No base.\nimage: " + image + "\nagent: agents/x.md\n"
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_uses_ref_and_tag_comment_move_together(self):
+        result = run({WORKFLOW: workflow_text()})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(
+            result.contents[WORKFLOW],
+            workflow_text(COMMIT, f"# {TAG}"),
+        )
+        self.assertEqual([c.kind for c in result.changes], ["uses"])
+
+    def test_second_run_over_its_own_output_changes_nothing(self):
+        first = run({WORKFLOW: workflow_text()})
+        second = run(first.contents)
+        self.assertEqual(second.changes, [])
+        self.assertEqual(second.problems, [])
+        self.assertEqual(second.contents[WORKFLOW], first.contents[WORKFLOW])
+
+    def test_action_step_version_moves_with_its_ref(self):
+        result = run({WORKFLOW: action_text()})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(
+            result.contents[WORKFLOW], action_text(COMMIT, f"# {TAG}", TAG)
+        )
+        self.assertEqual(
+            [(c.kind, c.line) for c in result.changes],
+            [("uses", 5), ("version", 7)],
+        )
+        self.assertEqual(run(result.contents).changes, [])
+
+    def test_repository_with_no_pins_is_a_no_change(self):
+        text = "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n"
+        result = run({WORKFLOW: text, HARNESS: "agent: agents/x.md\n"})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[WORKFLOW], text)
+
+    def test_short_sha_is_reported_not_rewritten(self):
+        result = run({WORKFLOW: workflow_text(ref="d11de3e")})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.contents[WORKFLOW], workflow_text(ref="d11de3e"))
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn("abbreviated SHA", result.problems[0])
+        self.assertIn(WORKFLOW, result.problems[0])
+
+    def test_tag_comment_disagreeing_with_the_ref_is_reported(self):
+        text = workflow_text(ref=OLD_TAG, comment="# v0.56.1")
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.contents[WORKFLOW], text)
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn("disagrees", result.problems[0])
+
+    def test_missing_tag_comment_is_reported(self):
+        text = (
+            "jobs:\n"
+            "  dispatch:\n"
+            "    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@"
+            f"{OLD_COMMIT}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn("no rendered '# v0.58.0' comment", result.problems[0])
+
+    def test_space_before_the_colon_still_moves_the_pin(self):
+        text = (
+            "jobs:\n"
+            "  dispatch:\n"
+            "    uses : fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@"
+            f"{OLD_COMMIT}  # {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn(COMMIT, result.contents[WORKFLOW])
+
+    def test_a_different_action_starting_with_fullsend_ai_fullsend_is_left_alone(self):
+        text = "jobs:\n  x:\n    steps:\n      - uses: fullsend-ai/fullsend-action@v1\n"
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[WORKFLOW], text)
+
+    def test_a_folded_non_fullsend_uses_is_left_alone(self):
+        text = (
+            "jobs:\n  x:\n    steps:\n"
+            "      - uses: >-\n          actions/checkout@v4\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+
+    def test_folded_uses_is_refused_and_named(self):
+        text = (
+            "jobs:\n"
+            "  x:\n"
+            "    uses: >-\n"
+            "      fullsend-ai/fullsend/.github/workflows/x.yml@"
+            f"{OLD_COMMIT}  # {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn(WORKFLOW, result.problems[0])
+
+    def test_version_before_uses_in_the_same_step_moves_too(self):
+        text = (
+            "jobs:\n"
+            "  bump:\n"
+            "    steps:\n"
+            "      - with:\n"
+            f"          version: {OLD_TAG}\n"
+            f"        uses: fullsend-ai/fullsend@{OLD_COMMIT}  # {OLD_TAG}\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(
+            [(c.kind, c.line) for c in result.changes],
+            [("uses", 6), ("version", 5)],
+        )
+        self.assertIn(f"version: {TAG}", result.contents[WORKFLOW])
+
+    def test_quoted_version_is_rewritten(self):
+        result = run({WORKFLOW: action_text(version='"' + OLD_TAG + '"')})
+        self.assertEqual(result.problems, [])
+        self.assertIn(f'version: "{TAG}"', result.contents[WORKFLOW])
+
+    def test_workflow_not_provable_as_a_caller_is_refused_and_named(self):
+        text = (
+            "jobs:\n  x:\n    uses: "
+            "fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn(WORKFLOW, result.problems[0])
+        self.assertIn("not a pinned", result.problems[0])
+
+    def test_mutable_ref_is_refused(self):
+        text = workflow_text(ref="main", comment="# main")
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertIn("mutable ref", result.problems[0])
+
+
+class HarnessTests(unittest.TestCase):
+    def test_base_with_an_agents_ref_moves_to_the_release_tag(self):
+        result = run({HARNESS: base_text()})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[HARNESS], base_text(ref=TAG))
+        self.assertEqual([c.kind for c in result.changes], ["base"])
+
+    def test_base_with_a_fullsend_ref_moves_to_the_commit(self):
+        text = (
+            "base: https://raw.githubusercontent.com/fullsend-ai/fullsend/"
+            f"{OLD_COMMIT}/internal/scaffold/fullsend-repo/policies/base.yaml"
+            f"#sha256={OLD_DIGEST}\n"
+        )
+        result = run({HARNESS: text})
+        self.assertEqual(result.problems, [])
+        self.assertIn(f"/fullsend/{COMMIT}/", result.contents[HARNESS])
+
+    def test_an_agents_base_at_the_previous_tag_moves_to_the_new_one(self):
+        text = base_text(ref=TAG)
+        result = rp.rewrite(
+            {HARNESS: text},
+            tag="v0.59.0",
+            commit="0" * 40,
+            sandbox_image=IMAGE,
+        )
+        self.assertEqual(result.problems, [])
+        self.assertIn("/agents/v0.59.0/", result.contents[HARNESS])
+
+    def test_base_is_idempotent(self):
+        first = run({HARNESS: base_text(comment=OLD_TAG)})
+        second = run(first.contents)
+        self.assertEqual(second.changes, [])
+        self.assertEqual(second.problems, [])
+
+    def test_image_of_a_harness_with_no_base_takes_the_sandbox_image(self):
+        result = run({HARNESS: image_text()})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[HARNESS], image_text(IMAGE))
+        self.assertEqual([c.kind for c in result.changes], ["image"])
+        self.assertEqual(run(result.contents).changes, [])
+
+    def test_image_is_left_alone_when_the_harness_has_a_base(self):
+        text = base_text() + f"image: {OLD_IMAGE}\n"
+        result = run({HARNESS: text})
+        self.assertNotIn(IMAGE, result.contents[HARNESS])
+
+    def test_non_fullsend_base_is_left_alone(self):
+        text = "base: harness/shared.yaml\n"
+        result = run({HARNESS: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+
+    def test_base_without_an_integrity_digest_is_reported(self):
+        text = (
+            "base: https://raw.githubusercontent.com/fullsend-ai/agents/"
+            f"{OLD_AGENTS}/harness/review.yaml\n"
+        )
+        result = run({HARNESS: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn("integrity", result.problems[0])
+
+
+class ManagedTests(unittest.TestCase):
+    def test_a_managed_path_is_never_rewritten(self):
+        managed = {".github/workflows/fullsend.yaml"}
+        text = workflow_text()
+        result = run({".github/workflows/fullsend.yaml": text}, managed=managed)
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[".github/workflows/fullsend.yaml"], text)
+
+    def test_a_managed_poller_path_is_never_rewritten_even_when_unmarked(self):
+        poller = ".github/workflows/fullsend-poll-jira.yml"
+        text = "# a user copy, no marker\n" + workflow_text()
+        result = run({poller: text}, managed={poller})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[poller], text)
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def write(self, path, text):
+        target = os.path.join(self.root, path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def read(self, path):
+        with open(os.path.join(self.root, path), encoding="utf-8") as fh:
+            return fh.read()
+
+    def invoke(self, managed=()):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            rp.fullsend_ownership, "managed_paths", return_value=list(managed)
+        ), redirect_stdout(out), redirect_stderr(err):
+            code = rp.main(
+                [self.root, "--tag", TAG, "--commit", COMMIT, "--sandbox-image", IMAGE]
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_changed_checkout_writes_the_pins_and_prints_one_diff(self):
+        self.write(WORKFLOW, workflow_text())
+        self.write(HARNESS, base_text())
+        code, out, err = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertIn("--- a/" + WORKFLOW, out)
+        self.assertIn("+++ b/" + WORKFLOW, out)
+        self.assertIn(COMMIT, self.read(WORKFLOW))
+        self.assertIn(f"/agents/{TAG}/", self.read(HARNESS))
+        self.assertIn("recompute", err)
+
+    def test_running_twice_prints_one_diff_then_none(self):
+        self.write(WORKFLOW, workflow_text())
+        first, first_out, _ = self.invoke()
+        second, second_out, _ = self.invoke()
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0)
+        self.assertNotEqual(first_out, "")
+        self.assertEqual(second_out, "")
+
+    def test_malformed_pin_exits_two_and_writes_nothing(self):
+        self.write(WORKFLOW, workflow_text(ref="d11de3e"))
+        code, out, err = self.invoke()
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("abbreviated SHA", err)
+        self.assertEqual(self.read(WORKFLOW), workflow_text(ref="d11de3e"))
+
+    def test_managed_file_never_appears_in_the_diff(self):
+        self.write(".github/workflows/fullsend.yaml", workflow_text())
+        self.write(WORKFLOW, workflow_text())
+        code, out, _ = self.invoke(managed={".github/workflows/fullsend.yaml"})
+        self.assertEqual(code, 1)
+        self.assertNotIn(".github/workflows/fullsend.yaml", out)
+        self.assertIn("--- a/" + WORKFLOW, out)
+
+    def test_nothing_to_do_exits_zero(self):
+        self.write(WORKFLOW, "jobs: {}\n")
+        code, out, err = self.invoke()
+        self.assertEqual((code, out, err), (0, "", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()
