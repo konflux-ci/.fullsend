@@ -44,3 +44,12 @@ Determine:
 
 Use these criteria as checkpoints. If a checkpoint fails, fix the root
 cause — do not weaken the check.
+
+## 5. The local operator loop
+
+The loop ships in this repository as a skill:
+[`skills/fullsend-fleet/SKILL.md`](skills/fullsend-fleet/SKILL.md). It wraps
+the `hack/` tools for `validate`, `status`, `plan`, `apply` and `drift` on the
+operator's own token, and `fixup` once KFLUXDP-1479 lands. It does not replace
+the pull-request gate or the nightly report. Read it before converging a
+manifest by hand; do not reimplement its guardrails in an ad-hoc command.

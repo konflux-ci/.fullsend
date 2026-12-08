@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""The local operator loop for one fullsend manifest, on the operator's token.
+
+This wrapper owns no rule. Every verdict comes from the tool in `hack/` that
+CI also runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
+`check_expected_drift.py`, `validate-manifest`, `check_status.py`,
+`plan_apply.py` and `drift_report.py`. The `judge_*` functions below take text
+and return a verdict and an exit status without doing I/O; the `cmd_*`
+functions do the reading, git and subprocess work and print.
+
+It does not replace the pull-request gate or the nightly report. Nothing here
+blocks a merge and nothing here runs on a schedule.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from typing import NamedTuple
+
+import yaml
+
+SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(SKILL_DIR))
+HACK = os.path.join(ROOT, "hack")
+PIN_FILE = os.path.join(ROOT, "fullsend.pin")
+sys.path.insert(0, HACK)
+
+import check_expected_drift  # noqa: E402
+import check_fleet_pin  # noqa: E402
+import check_status  # noqa: E402
+import drift_report  # noqa: E402
+import plan_apply  # noqa: E402
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_CANNOT_CHECK = 2
+
+BUILD_ROOT = os.path.join(tempfile.gettempdir(), "fullsend-fleet")
+PROBE_RECORD_PATHS = (
+    "/tmp/bin/fullsend-source-revision",
+    os.path.join(tempfile.gettempdir(), "bin", "fullsend-source-revision"),
+    os.path.join(HACK, "probes", "fullsend-source-revision"),
+)
+
+
+class Verdict(NamedTuple):
+    """A verdict to print and the exit status that goes with it."""
+
+    text: str
+    exit_status: int
+
+
+class CannotRun(Exception):
+    """A local condition the wrapper cannot judge; always exit 2, never a pass."""
+
+
+def _clean(problems):
+    lines = [f"problem: {problem}" for problem in problems]
+    lines.append("verdict: " + ("fail" if problems else "pass"))
+    return Verdict("\n".join(lines), EXIT_FAIL if problems else EXIT_PASS)
+
+
+def judge_validate(pin_text, manifests, expected_drifts=None, cli_checks=()):
+    """Combine the pin, expected-drift, overlap and validator checks.
+
+    `manifests` maps a label to its text. `expected_drifts` maps the same
+    labels to the text of the `expected-drift.yaml` beside them, absent when
+    there is no such file. `cli_checks` is `(label, exit_status, output)` for
+    the checks that are only a command line (overlap, validate-manifest).
+    """
+    try:
+        pin = check_fleet_pin.read_pin(pin_text)
+    except ValueError as exc:
+        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
+    problems = []
+    try:
+        for label, text in manifests.items():
+            problems += [
+                f"pin: {label}: {problem}"
+                for problem in check_fleet_pin.check_manifest_text(text, pin)
+            ]
+        for label, text in manifests.items():
+            expected = (expected_drifts or {}).get(label)
+            if expected is not None:
+                problems += [
+                    f"expected-drift: {label}: {problem}"
+                    for problem in check_expected_drift.check(expected, text)
+                ]
+    except check_status.CannotCheck as exc:
+        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
+    for label, status, output in cli_checks:
+        if status != EXIT_PASS:
+            problems.append(f"{label}: exit {status}: {output.strip()}")
+    return _clean(problems)
+
+
+def judge_manifest_pin(pin_text, manifest_text):
+    """Stop when one manifest's pin is not the fleet pin.
+
+    The other commands cannot proceed on a manifest off the pin, so this is
+    `cannot check` (2). `validate` reports the same mismatch as a failed
+    check (1) instead, because that is what CI does.
+    """
+    try:
+        pin = check_fleet_pin.read_pin(pin_text)
+    except ValueError as exc:
+        return Verdict(f"problem: {exc}", EXIT_CANNOT_CHECK)
+    problems = check_fleet_pin.check_manifest_text(manifest_text, pin)
+    text = "\n".join(f"problem: {problem}" for problem in problems)
+    return Verdict(text, EXIT_CANNOT_CHECK if problems else EXIT_PASS)
+
+
+def judge_status(head_text, base_text, payload_text):
+    """One manifest change judged against `repos status --json`, as drift.
+
+    The layout is this function's own; the verdict and every table row come
+    from `check_status.classify`.
+    """
+    try:
+        report = check_status.classify(head_text, base_text, payload_text)
+    except check_status.CannotCheck as exc:
+        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
+    lines = [f"{'repo':<44} {'state':<14} drift"]
+    lines += [
+        f"{name:<44} {state:<14} {drift}" for name, state, drift in report.table
+    ]
+    lines += report.notes
+    lines += report.problems
+    lines.append(f"verdict: {report.verdict}")
+    return Verdict("\n".join(lines), report.exit_status)
+
+
+def judge_plan(base_docs, head_docs):
+    """Which repositories a branch would touch, from the two parsed revisions."""
+    try:
+        plan = plan_apply.build_plan(base_docs, head_docs)
+    except plan_apply.CannotPlan as exc:
+        text = f"problem: {exc}\nverdict: cannot plan"
+        return Verdict(text, plan_apply.EXIT_CANNOT_PLAN)
+    return Verdict(json.dumps(plan, indent=2), plan_apply.EXIT_PLANNED)
+
+
+def judge_drift(manifest_text, payload_text, run_url, issues, expected_drift=None):
+    """What the nightly report would open, update, reopen or close."""
+    try:
+        records = drift_report.build_report(
+            manifest_text, payload_text, run_url, issues, expected_drift
+        )
+    except drift_report.CannotCheck as exc:
+        text = f"problem: {exc}\nverdict: cannot check"
+        return Verdict(text, drift_report.EXIT_CANNOT_CHECK)
+    return Verdict(
+        json.dumps({"records": records}, indent=2), drift_report.EXIT_DECIDED
+    )
+
+
+def judge_apply(dirty):
+    """Refuse install while the manifest has uncommitted changes."""
+    if dirty:
+        return Verdict(
+            "refusing: the manifest is dirty; commit or stash it first, because "
+            "install rewrites the file it is given",
+            EXIT_FAIL,
+        )
+    return Verdict("manifest is clean", EXIT_PASS)
+
+
+def install_commands(fullsend, manifest):
+    """The dry run and the install. Neither ever carries `--direct`."""
+    dry_run = [fullsend, "repos", "install", "--dry-run", "-f", manifest]
+    install = [fullsend, "repos", "install", "-f", manifest]
+    return dry_run, install
+
+
+def judge_probe(pin_revision, recorded_revision):
+    """Refuse a checkout whose visible probe build is from another release."""
+    if recorded_revision is not None and recorded_revision != pin_revision:
+        return Verdict(
+            f"refusing: probes were built from {recorded_revision}, not the pin's "
+            f"{pin_revision}; rerun hack/probes/build.sh <pin>",
+            EXIT_FAIL,
+        )
+    return Verdict("", EXIT_PASS)
+
+
+def all_manifests():
+    """Every manifest the pull-request gate checks in this repository."""
+    return sorted(
+        glob.glob(os.path.join(ROOT, "manifests", "*", "repos.yaml"))
+        + glob.glob(os.path.join(ROOT, "manifests", "*", "*", "repos.yaml"))
+    )
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise CannotRun(f"cannot read {path}: {exc}") from exc
+
+
+def run_command(command, **kwargs):
+    return subprocess.run(command, capture_output=True, text=True, **kwargs)
+
+
+def git(run, *args):
+    return run(["git", "-C", ROOT, *args])
+
+
+def ensure_build(pin, run=run_command, out=print):
+    """Build the pinned CLI once, into a directory keyed by the pin."""
+    destination = os.path.join(BUILD_ROOT, pin)
+    revision_file = os.path.join(destination, "fullsend-source-revision")
+    current = (
+        os.path.exists(os.path.join(destination, "fullsend"))
+        and os.path.exists(os.path.join(destination, "validate-manifest"))
+        and os.path.exists(revision_file)
+    )
+    if not current:
+        out(f"building the CLI once from the pin: {pin}")
+        build = os.path.join(HACK, "build-fullsend.sh")
+        result = run([build, "--pin", destination, PIN_FILE])
+        if result.returncode != EXIT_PASS:
+            raise CannotRun(
+                "hack/build-fullsend.sh --pin failed: "
+                + (result.stderr or "").strip()[-400:]
+            )
+    revision = read_text(revision_file).strip()
+    if not revision:
+        raise CannotRun(f"the build at {destination} records no revision")
+    out(f"CLI built from {revision}")
+    return destination, revision
+
+
+def probe_revision():
+    for path in PROBE_RECORD_PATHS:
+        if os.path.exists(path):
+            return read_text(path).strip() or None
+    return None
+
+
+def probe_guard(revision, out=print):
+    verdict = judge_probe(revision, probe_revision())
+    if verdict.text:
+        out(verdict.text)
+    return verdict.exit_status
+
+
+def operator_token(run=run_command):
+    """The operator's token: their environment, `gh`, then their credentials."""
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    try:
+        result = run(["gh", "auth", "token"])
+        if result.returncode == EXIT_PASS and result.stdout.strip():
+            return result.stdout.strip()
+    except OSError:
+        pass
+    result = run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+    )
+    for line in result.stdout.splitlines():
+        if line.startswith("password="):
+            return line.split("=", 1)[1]
+    raise CannotRun(
+        "no GitHub token: set GH_TOKEN or GITHUB_TOKEN, run 'gh auth login', or "
+        "put one in the git credential store"
+    )
+
+
+def github_login(token):
+    request = urllib.request.Request(
+        "https://api.github.com/user",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            login = json.loads(response.read().decode()).get("login")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"could not confirm who is authenticated: {exc}") from exc
+    if not login:
+        raise CannotRun("the GitHub API returned no login for this token")
+    return login
+
+
+def operator(run=run_command):
+    """Who is authenticated and the token to hand the pinned CLI."""
+    token = operator_token(run)
+    return github_login(token), token
+
+
+def sidecar(manifest):
+    path = os.path.join(os.path.dirname(manifest), "expected-drift.yaml")
+    return path if os.path.exists(path) else None
+
+
+def expected_drift_map(manifest):
+    """The declarations a reviewed expected-drift.yaml makes, for drift_report.
+
+    The file is checked by `check_expected_drift` first, so a declaration the
+    validator would reject cannot quietly change a drift verdict.
+    """
+    path = sidecar(manifest)
+    if path is None:
+        return None
+    text = read_text(path)
+    problems = check_expected_drift.check(text, read_text(manifest))
+    if problems:
+        raise CannotRun(f"{path} is not a valid declaration: {'; '.join(problems)}")
+    doc = yaml.safe_load(text) or {}
+    return {
+        entry["name"]: [item.get("field") for item in entry.get("fields") or []]
+        for entry in doc.get("repos") or []
+    }
+
+
+def pin_text():
+    return read_text(PIN_FILE)
+
+
+def default_base(run):
+    result = git(run, "merge-base", "HEAD", "origin/main")
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(
+            "cannot find the merge base with origin/main; run "
+            "`git fetch origin main` first, so status judges the same range "
+            "as the pull-request gate"
+        )
+    return result.stdout.strip()
+
+
+def committed_manifest(revision, manifest, run):
+    relative = os.path.relpath(os.path.abspath(manifest), ROOT)
+    if relative.startswith(".."):
+        raise CannotRun(
+            f"{manifest} is outside {ROOT}; status needs a manifest in the "
+            "repository"
+        )
+    result = git(run, "show", f"{revision}:{relative}")
+    return result.stdout if result.returncode == EXIT_PASS else None
+
+
+def read_git_revision(revision, run):
+    names = git(run, "ls-tree", "-r", "--name-only", revision, "--", "manifests")
+    if names.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot list manifests at {revision}: {names.stderr.strip()}"
+        )
+    docs = {}
+    for relative in names.stdout.split():
+        if os.path.basename(relative) != "repos.yaml":
+            continue
+        shown = git(run, "show", f"{revision}:{relative}")
+        if shown.returncode != EXIT_PASS:
+            raise CannotRun(
+                f"cannot read {relative} at {revision}: {shown.stderr.strip()}"
+            )
+        try:
+            docs[relative] = yaml.safe_load(shown.stdout)
+        except yaml.YAMLError as exc:
+            raise CannotRun(
+                f"{relative} at {revision} does not parse as YAML: {exc}"
+            ) from exc
+    return docs
+
+
+def status_payload(manifest, run, out=print, env=None):
+    """The pinned CLI's `repos status --json`; None when the probe guard stops."""
+    destination, revision = ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
+    if probe_guard(revision, out):
+        return None
+    result = run(
+        [
+            os.path.join(destination, "fullsend"),
+            "repos",
+            "status",
+            "--json",
+            "-f",
+            manifest,
+        ],
+        env=env,
+    )
+    if not result.stdout.strip():
+        raise CannotRun(
+            "fullsend repos status produced no JSON: "
+            + (result.stderr or "").strip()
+        )
+    return result.stdout
+
+
+def live_status(manifest, run, operator, out):
+    """Authenticate, check the pin, and return `(exit_status, payload)`."""
+    login, token = operator(run)
+    out(f"authenticated as {login}")
+    guard = judge_manifest_pin(pin_text(), read_text(manifest))
+    if guard.exit_status:
+        out(guard.text)
+        return guard.exit_status, None
+    env = dict(os.environ, GH_TOKEN=token)
+    try:
+        payload = status_payload(manifest, run, out, env)
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK, None
+    if payload is None:
+        return EXIT_FAIL, None
+    return EXIT_PASS, payload
+
+
+def cmd_validate(manifest_paths, run=run_command, out=print):
+    if not manifest_paths:
+        manifest_paths = all_manifests()
+    if not manifest_paths:
+        raise CannotRun("no manifest given and none found under manifests/")
+    try:
+        pin = check_fleet_pin.read_pin(pin_text())
+    except ValueError as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    destination, revision = ensure_build(pin, run, out)
+    if probe_guard(revision, out):
+        return EXIT_FAIL
+    texts = {path: read_text(path) for path in manifest_paths}
+    expected = {}
+    for path in manifest_paths:
+        if sidecar(path) is not None:
+            expected[path] = read_text(sidecar(path))
+    checks = []
+    for path in manifest_paths:
+        result = run([os.path.join(destination, "validate-manifest"), path])
+        output = result.stdout + result.stderr
+        checks.append((f"validate-manifest {path}", result.returncode, output))
+    overlap_paths = all_manifests() or manifest_paths
+    overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *overlap_paths])
+    checks.append(("overlap", overlap.returncode, overlap.stdout + overlap.stderr))
+    verdict = judge_validate(pin_text(), texts, expected, checks)
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_status(manifest, run=run_command, operator=operator, out=print):
+    code, payload = live_status(manifest, run, operator, out)
+    if code:
+        return code
+    try:
+        base = committed_manifest(default_base(run), manifest, run)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if base is None:
+        out("note: the manifest is new against origin/main; judged as an addition")
+    verdict = judge_status(read_text(manifest), base, payload)
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_plan(base, head, run=run_command, out=print):
+    try:
+        verdict = judge_plan(
+            read_git_revision(base, run), read_git_revision(head, run)
+        )
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_drift(
+    manifest,
+    issues_path=None,
+    run_url="local",
+    run=run_command,
+    operator=operator,
+    out=print,
+):
+    code, payload = live_status(manifest, run, operator, out)
+    if code:
+        return code
+    try:
+        issues = [] if issues_path is None else json.loads(read_text(issues_path))
+        expected = expected_drift_map(manifest)
+    except json.JSONDecodeError as exc:
+        out(f"problem: {issues_path} does not parse as JSON: {exc}")
+        return EXIT_CANNOT_CHECK
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    verdict = judge_drift(read_text(manifest), payload, run_url, issues, expected)
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_apply(manifest, run=run_command, operator=operator, out=print):
+    login, token = operator(run)
+    out(f"authenticated as {login}")
+    env = dict(os.environ, GH_TOKEN=token)
+    guard = judge_manifest_pin(pin_text(), read_text(manifest))
+    if guard.exit_status:
+        out(guard.text)
+        return guard.exit_status
+    try:
+        pin = check_fleet_pin.read_pin(pin_text())
+        destination, revision = ensure_build(pin, run, out)
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if probe_guard(revision, out):
+        return EXIT_FAIL
+    dirty = bool(git(run, "status", "--porcelain", "--", manifest).stdout.strip())
+    verdict = judge_apply(dirty)
+    out(verdict.text)
+    if verdict.exit_status:
+        return verdict.exit_status
+    fullsend = os.path.join(destination, "fullsend")
+    for command in install_commands(fullsend, manifest):
+        result = run(command, env=env)
+        if result.stdout.strip():
+            out(result.stdout.strip())
+        if result.returncode != EXIT_PASS:
+            if result.stderr.strip():
+                out(result.stderr.strip())
+            return result.returncode
+    out("manifest after install:")
+    diff = git(run, "diff", "--", manifest).stdout.rstrip()
+    out(diff or "no change to the manifest")
+    return EXIT_PASS
+
+
+def cmd_fixup(manifest, out=print):
+    out(
+        "fixup is not available yet: it depends on KFLUXDP-1479. When it lands, "
+        "it compares the kept render with the default branch; equal means "
+        '"nothing to deliver, close the pull request", with no write.'
+    )
+    return EXIT_CANNOT_CHECK
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Run the local fullsend operator loop."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    validate = commands.add_parser(
+        "validate", help="pin, overlap, expected drift, validator"
+    )
+    validate.add_argument(
+        "manifests", nargs="*", help="defaults to every manifests/**/repos.yaml"
+    )
+    status = commands.add_parser(
+        "status", help="repos status --json, rendered as drift"
+    )
+    status.add_argument("manifest")
+    plan = commands.add_parser("plan", help="what a branch would touch")
+    plan.add_argument("base")
+    plan.add_argument("head")
+    apply = commands.add_parser("apply", help="install --dry-run, then install")
+    apply.add_argument("manifest")
+    drift = commands.add_parser("drift", help="what the nightly report would do")
+    drift.add_argument("manifest")
+    drift.add_argument("--issues", help="JSON list of the existing drift issues")
+    drift.add_argument(
+        "--run-url", default="local", help="the run that observed the status"
+    )
+    fixup = commands.add_parser(
+        "fixup", help="kept-drift verdict (waits for KFLUXDP-1479)"
+    )
+    fixup.add_argument("manifest")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "validate":
+            return cmd_validate(args.manifests)
+        if args.command == "status":
+            return cmd_status(args.manifest)
+        if args.command == "plan":
+            return cmd_plan(args.base, args.head)
+        if args.command == "apply":
+            return cmd_apply(args.manifest)
+        if args.command == "drift":
+            return cmd_drift(args.manifest, args.issues, args.run_url)
+        return cmd_fixup(args.manifest)
+    except CannotRun as exc:
+        print(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
