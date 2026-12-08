@@ -64,8 +64,9 @@ Until apply lands (KFLUXDP-1462), convergence is manual:
 
 1. Merge the manifest pull request. Only shape and uniqueness are checked, so a
    merge does not mean the fleet matches the manifest.
-2. Run `fullsend repos install -f manifests/konflux-ci/repos.yaml` locally, with
-   a token that can write the targets, then `repos status` to confirm.
+2. Run `fullsend repos install -f <the manifest that declares the repositories
+   you changed>` locally, with a token that can write the targets, then
+   `repos status -f <the same manifest>` to confirm.
 3. Scaffold changes arrive as pull requests in each managed repository and take
    effect when those merge.
 
