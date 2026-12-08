@@ -288,6 +288,22 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("integrity", result.problems[0])
 
 
+class CustomizedOverlayTests(unittest.TestCase):
+    CUSTOM = ".fullsend/customized/harness/review.yaml"
+
+    def test_a_customized_base_pin_moves(self):
+        result = run({self.CUSTOM: base_text()})
+        self.assertEqual(result.problems, [])
+        self.assertIn(f"/agents/{TAG}/", result.contents[self.CUSTOM])
+        self.assertEqual([c.kind for c in result.changes], ["base"])
+
+    def test_a_customized_harness_with_no_base_takes_the_sandbox_image(self):
+        result = run({self.CUSTOM: image_text()})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[self.CUSTOM], image_text(IMAGE))
+        self.assertEqual([c.kind for c in result.changes], ["image"])
+
+
 class ManagedTests(unittest.TestCase):
     def test_a_managed_path_is_never_rewritten(self):
         managed = {".github/workflows/fullsend.yaml"}
@@ -372,6 +388,14 @@ class CliTests(unittest.TestCase):
         self.write(WORKFLOW, "jobs: {}\n")
         code, out, err = self.invoke()
         self.assertEqual((code, out, err), (0, "", ""))
+
+    def test_harnesses_under_the_customized_overlay_are_discovered(self):
+        self.write(".fullsend/customized/harness/review.yaml", base_text())
+        code, _, _ = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"/agents/{TAG}/", self.read(".fullsend/customized/harness/review.yaml")
+        )
 
     def test_managed_paths_are_read_from_the_commit(self):
         self.write(WORKFLOW, workflow_text())

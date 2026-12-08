@@ -9,7 +9,8 @@ with the install. These do not:
             move together.
   version   the `with.version` of a step that uses the
             `fullsend-ai/fullsend@<commit>` action.
-  base      the `base:` pin of a local harness under `.fullsend/harness/`.
+  base      the `base:` pin of a local harness under `.fullsend/harness/` or
+            the deprecated `.fullsend/customized/harness/` overlay.
   image     the sandbox `image:` of a harness that has no `base:`.
 
 Everything is discovered from the files, never from a maintained list. The
@@ -75,7 +76,7 @@ import check_fleet_pin
 import fullsend_ownership
 
 WORKFLOW_DIR = ".github/workflows/"
-HARNESS_DIR = ".fullsend/harness"
+HARNESS_DIRS = (".fullsend/harness", ".fullsend/customized/harness")
 YAML_SUFFIXES = (".yml", ".yaml")
 SANDBOX_IMAGE = "ghcr.io/fullsend-ai/fullsend-sandbox"
 SANDBOX_IMAGE_RE = re.compile(
@@ -241,7 +242,7 @@ def rewrite(files, *, tag, commit, sandbox_image, managed=()):
             continue
         if path.startswith(WORKFLOW_DIR) and path.endswith(YAML_SUFFIXES):
             result = _rewrite_workflow(path, text, tag, commit)
-        elif os.path.dirname(path) == HARNESS_DIR and path.endswith(
+        elif os.path.dirname(path) in HARNESS_DIRS and path.endswith(
             YAML_SUFFIXES
         ):
             result = _rewrite_harness(path, text, tag, commit, sandbox_image)
@@ -494,35 +495,36 @@ def _checkout_files(root):
     def reject_link(path):
         problems.append(f"{path}: is a symbolic link; refusing to follow it")
 
-    if os.path.islink(os.path.join(root, WORKFLOW_DIR.rstrip("/"))):
+    workflows = os.path.join(root, WORKFLOW_DIR)
+    if os.path.islink(workflows.rstrip("/")):
         reject_link(WORKFLOW_DIR.rstrip("/"))
-    for directory, dirnames, filenames in os.walk(
-        os.path.join(root, WORKFLOW_DIR), onerror=_raise
-    ):
-        for name in sorted(dirnames):
-            if os.path.islink(os.path.join(directory, name)):
-                reject_link(os.path.relpath(os.path.join(directory, name), root))
-        dirnames[:] = sorted(name for name in dirnames if name != ".git")
-        for name in sorted(filenames):
-            if not name.endswith(YAML_SUFFIXES):
-                continue
-            full = os.path.join(directory, name)
-            if os.path.islink(full):
-                reject_link(os.path.relpath(full, root))
-                continue
-            paths.append(os.path.relpath(full, root))
-    harnesses = os.path.join(root, HARNESS_DIR)
-    if os.path.islink(harnesses):
-        reject_link(HARNESS_DIR)
-    elif os.path.isdir(harnesses):
-        for name in sorted(os.listdir(harnesses)):
-            full = os.path.join(harnesses, name)
-            if not name.endswith(YAML_SUFFIXES) or not os.path.isfile(full):
-                continue
-            if os.path.islink(full):
-                reject_link(HARNESS_DIR + "/" + name)
-                continue
-            paths.append(HARNESS_DIR + "/" + name)
+    elif os.path.isdir(workflows):
+        for directory, dirnames, filenames in os.walk(workflows, onerror=_raise):
+            for name in sorted(dirnames):
+                if os.path.islink(os.path.join(directory, name)):
+                    reject_link(os.path.relpath(os.path.join(directory, name), root))
+            dirnames[:] = sorted(name for name in dirnames if name != ".git")
+            for name in sorted(filenames):
+                if not name.endswith(YAML_SUFFIXES):
+                    continue
+                full = os.path.join(directory, name)
+                if os.path.islink(full):
+                    reject_link(os.path.relpath(full, root))
+                    continue
+                paths.append(os.path.relpath(full, root))
+    for harness_dir in HARNESS_DIRS:
+        harnesses = os.path.join(root, harness_dir)
+        if os.path.islink(harnesses):
+            reject_link(harness_dir)
+        elif os.path.isdir(harnesses):
+            for name in sorted(os.listdir(harnesses)):
+                full = os.path.join(harnesses, name)
+                if not name.endswith(YAML_SUFFIXES) or not os.path.isfile(full):
+                    continue
+                if os.path.islink(full):
+                    reject_link(harness_dir + "/" + name)
+                    continue
+                paths.append(harness_dir + "/" + name)
     return paths, problems
 
 
