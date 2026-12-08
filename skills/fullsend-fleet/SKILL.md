@@ -81,10 +81,11 @@ These are not advice; the wrapper refuses without them:
   by you and private; a symlinked, foreign-owned, group- or world-writable
   path is refused. Nothing is reused from the old shared `/tmp` location. The
   fetched release checkout is kept at `<cache>/source` and exported as
-  `FULLSEND_SRC` for in-process callers, so anything asking which paths the
-  pinned release manages reads the same release the CLI was built from. The
-  command also prints `pinned checkout: <path>` for a separate process that
-  needs to export it.
+  `FULLSEND_SRC`, so anything asking which paths the pinned release manages
+  reads the same release the CLI was built from. When the driver is called as
+  a script inside a workflow, it also writes the path to `$GITHUB_ENV`, so a
+  later step (an apply driver, the rewriter) inherits it without parsing
+  output; locally it prints `pinned checkout: <path>`.
 - **A stale probe build is refused.** The guard reads the record beside the
   probe binary the preview would actually run: `hack/probes/` when a local
   probe build exists there, otherwise `/tmp/bin/`. That record must name the

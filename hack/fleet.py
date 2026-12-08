@@ -296,13 +296,27 @@ def private_directory(path):
         raise CannotRun(f"cannot prepare {path}: {exc}") from exc
 
 
+def export_fullsend_src(source):
+    """Point this process and later workflow steps at the pinned checkout."""
+    os.environ["FULLSEND_SRC"] = source
+    github_env = os.environ.get("GITHUB_ENV")
+    if not github_env:
+        return
+    try:
+        with open(github_env, "a", encoding="utf-8") as handle:
+            handle.write(f"FULLSEND_SRC={source}\n")
+    except OSError as exc:
+        raise CannotRun(f"cannot export FULLSEND_SRC to {github_env}: {exc}") from exc
+
+
 def ensure_build(pin, run=run_command, out=print):
     """Build the pinned CLI once, in a private cache keyed by its sources.
 
     The fetched release checkout is kept beside the binaries and exported as
     `FULLSEND_SRC`, so a managed-path lookup reads the release the CLI was
-    built from. A caller that already holds the managed set should pass it in
-    and skip that lookup.
+    built from. When the driver runs as a script in a workflow, the path is
+    also written to `$GITHUB_ENV` for the steps that follow. A caller that
+    already holds the managed set should pass it in and skip that lookup.
     """
     private_directory(BUILD_ROOT)
     destination = os.path.join(BUILD_ROOT, build_key(pin))
@@ -343,7 +357,7 @@ def ensure_build(pin, run=run_command, out=print):
     revision = read_text(artifacts[-1]).strip()
     if not revision:
         raise CannotRun(f"the build at {destination} records no revision")
-    os.environ["FULLSEND_SRC"] = source
+    export_fullsend_src(source)
     out(f"CLI built from {revision}")
     out(f"pinned checkout: {source}")
     return Build(destination, revision, source)

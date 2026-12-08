@@ -243,6 +243,7 @@ class LocalFixture(unittest.TestCase):
             fleet.ROOT,
             fleet.HACK,
             os.environ.get("FULLSEND_SRC"),
+            os.environ.get("GITHUB_ENV"),
         )
         self.addCleanup(self.restore)
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
@@ -283,11 +284,16 @@ class LocalFixture(unittest.TestCase):
             fleet.ROOT,
             fleet.HACK,
             fullsend_src,
+            github_env,
         ) = self.saved
         if fullsend_src is None:
             os.environ.pop("FULLSEND_SRC", None)
         else:
             os.environ["FULLSEND_SRC"] = fullsend_src
+        if github_env is None:
+            os.environ.pop("GITHUB_ENV", None)
+        else:
+            os.environ["GITHUB_ENV"] = github_env
 
     def run_fake(self, responses, calls=None, identity_seen=None):
         calls = [] if calls is None else calls
@@ -368,6 +374,24 @@ class BuildCacheTests(LocalFixture):
         fleet.ensure_build("v0.57.1", run=run, out=lambda *a: None)
         self.assertIn("--source-checkout", calls[0])
         self.assertIn(os.path.join(destination, "source"), calls[0])
+
+    def test_ensure_build_publishes_the_checkout_to_the_workflow(self):
+        github_env = os.path.join(self.tmp.name, "github-env")
+        with open(github_env, "w", encoding="utf-8"):
+            pass
+        os.environ["GITHUB_ENV"] = github_env
+        build = fleet.ensure_build(
+            "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+        )
+        with open(github_env, encoding="utf-8") as handle:
+            self.assertIn(f"FULLSEND_SRC={build.source}\n", handle.read())
+
+    def test_ensure_build_refuses_an_unwritable_workflow_environment(self):
+        os.environ["GITHUB_ENV"] = self.tmp.name
+        with self.assertRaises(fleet.CannotRun):
+            fleet.ensure_build(
+                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+            )
 
     def test_ensure_build_exports_the_pinned_checkout_for_managed_paths(self):
         lines = []
