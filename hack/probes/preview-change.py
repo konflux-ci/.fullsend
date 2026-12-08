@@ -10,6 +10,11 @@ poller is planned from the rendered config: it is rendered while
 `tracker.jira.poll.enabled` is true, removed when the file carries the
 `# fullsend-component: jira-poll` marker, and left alone otherwise.
 
+The probes must be built by `hack/probes/build.sh` for the release being
+previewed. The build records its commit beside the wrappers, and the preview
+refuses to run when the requested ref names a different commit or the record
+is absent.
+
     preview-change.py <manifest> <owner/repo> [--keep-runner] [--keep-events]
                       [--write DIR]
 
