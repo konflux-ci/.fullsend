@@ -99,6 +99,51 @@ def probe_bin(name: str) -> str:
     return local if os.path.exists(local) else os.path.join("/tmp/bin", name)
 
 
+def built_revision() -> str | None:
+    """The release commit recorded beside the probe wrappers, if any."""
+    path = os.path.join(
+        os.path.dirname(probe_bin("renderprobe")), "fullsend-source-revision"
+    )
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def resolve_ref(ref: str) -> str:
+    """The full commit SHA a ref names in the source checkout."""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        return ref.lower()
+    src = os.path.expanduser(
+        os.environ.get("FULLSEND_SRC", fullsend_ownership.DEFAULT_FULLSEND_SRC)
+    )
+    out = subprocess.run(
+        ["git", "-C", src, "rev-parse", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        raise SystemExit(f"cannot resolve {ref!r} in {src}: {out.stderr.strip()}")
+    return out.stdout.strip().lower()
+
+
+def require_probe_revision(ref: str) -> None:
+    """Refuse to preview with probes built from a different release."""
+    built = built_revision()
+    if built is None:
+        raise SystemExit(
+            "cannot tell which release the probes were built from; "
+            f"rerun hack/probes/build.sh {ref}"
+        )
+    wanted = resolve_ref(ref)
+    if built.lower() != wanted:
+        raise SystemExit(
+            f"probes were built from {built}, not {wanted}; "
+            f"rerun hack/probes/build.sh {ref}"
+        )
+
+
 def run(cmd: list[str]) -> str:
     out = subprocess.run(cmd, capture_output=True, text=True)
     if out.returncode != 0:
@@ -305,6 +350,7 @@ def main() -> int:
             capture_output=True, text=True,
         ).stdout.split()[0]
 
+    require_probe_revision(ref or tag)
     try:
         managed = fullsend_ownership.managed_paths(ref or tag)
     except ValueError as exc:

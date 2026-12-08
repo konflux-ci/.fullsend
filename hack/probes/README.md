@@ -41,7 +41,9 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 
 The embedded workflow templates are baked in at build time, so **one binary
 per release** — rebuild when the pin changes. `/tmp` is volatile; rebuild after
-a wipe.
+a wipe. `build.sh` records the built commit beside the wrappers, and
+`preview-change.py` refuses to run when the requested ref names a different
+commit.
 
 ### The `<ref>` passed to `shim`/`scaffold` must be the full commit SHA
 
