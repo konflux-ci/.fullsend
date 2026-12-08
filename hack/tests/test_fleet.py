@@ -1,4 +1,4 @@
-"""Tests for the local operator loop wrapper, skills/fullsend-fleet.
+"""Tests for the shared local/CI driver, hack/fleet.py.
 
 Two seams per command: the entry point (does the file and process I/O) and the
 delegation function it calls (text in, verdict and exit status out, no I/O).
@@ -10,7 +10,7 @@ import importlib.util
 import io
 import json
 import os
-import sys
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,7 +19,7 @@ from unittest import mock
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(HACK)
 _spec = importlib.util.spec_from_file_location(
-    "fullsend_fleet", os.path.join(ROOT, "skills", "fullsend-fleet", "fleet.py")
+    "fleet", os.path.join(HACK, "fleet.py")
 )
 fleet = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fleet)
@@ -242,6 +242,7 @@ class LocalFixture(unittest.TestCase):
             fleet.TMP_PROBE_RECORD,
             fleet.ROOT,
             fleet.HACK,
+            os.environ.get("FULLSEND_SRC"),
         )
         self.addCleanup(self.restore)
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
@@ -251,6 +252,7 @@ class LocalFixture(unittest.TestCase):
         for name in ("fullsend", "validate-manifest"):
             with open(os.path.join(destination, name), "w", encoding="utf-8"):
                 pass
+        os.makedirs(os.path.join(destination, "source"), mode=0o700)
         with open(
             os.path.join(destination, "fullsend-source-revision"),
             "w",
@@ -280,7 +282,12 @@ class LocalFixture(unittest.TestCase):
             fleet.TMP_PROBE_RECORD,
             fleet.ROOT,
             fleet.HACK,
+            fullsend_src,
         ) = self.saved
+        if fullsend_src is None:
+            os.environ.pop("FULLSEND_SRC", None)
+        else:
+            os.environ["FULLSEND_SRC"] = fullsend_src
 
     def run_fake(self, responses, calls=None, identity_seen=None):
         calls = [] if calls is None else calls
@@ -338,6 +345,38 @@ class BuildCacheTests(LocalFixture):
             fleet.ensure_build(
                 "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
             )
+
+    def test_a_missing_source_checkout_triggers_a_rebuild_with_it(self):
+        destination = os.path.join(
+            fleet.BUILD_ROOT, fleet.build_key("v0.57.1")
+        )
+        shutil.rmtree(os.path.join(destination, "source"))
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(list(command))
+            os.makedirs(os.path.join(destination, "source"), mode=0o700)
+            for name in ("fullsend", "validate-manifest"):
+                with open(os.path.join(destination, name), "w"):
+                    pass
+            with open(
+                os.path.join(destination, "fullsend-source-revision"), "w"
+            ) as handle:
+                handle.write("abc\n")
+            return Result()
+
+        fleet.ensure_build("v0.57.1", run=run, out=lambda *a: None)
+        self.assertIn("--source-checkout", calls[0])
+        self.assertIn(os.path.join(destination, "source"), calls[0])
+
+    def test_ensure_build_exports_the_pinned_checkout_for_managed_paths(self):
+        lines = []
+        build = fleet.ensure_build(
+            "v0.57.1", run=lambda *a, **k: Result(), out=lines.append
+        )
+        self.assertEqual(os.environ.get("FULLSEND_SRC"), build.source)
+        self.assertEqual(build.source, os.path.join(build.destination, "source"))
+        self.assertIn(f"pinned checkout: {build.source}", lines)
 
     def test_the_build_key_tracks_the_local_validator_source(self):
         root = os.path.join(self.tmp.name, "hack")

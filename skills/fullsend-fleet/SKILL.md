@@ -12,15 +12,15 @@ on your own token.
 
 ## What it is
 
-`skills/fullsend-fleet/fleet.py` is a thin wrapper. Every verdict comes from
-the tool in `hack/` that CI also runs; the wrapper owns no rule and copies no
-tool. Reading a verdict here and reading the same verdict in CI is reading the
-same code.
+The commands are thin calls into `hack/fleet.py`, the shared driver: this
+skill's shim and the CI workflows call the same file, so changing behaviour
+there changes both paths deliberately. Every verdict comes from the tool in
+`hack/` that CI also runs; the driver owns no rule and copies no tool.
 
 Run it from the repository root:
 
 ```
-python3 skills/fullsend-fleet/fleet.py <command> ...
+skills/fullsend-fleet/fleet <command> ...
 ```
 
 ## Commands
@@ -79,7 +79,12 @@ These are not advice; the wrapper refuses without them:
   `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the pin and a digest of the
   local validator sources and build script. The cache directory must be owned
   by you and private; a symlinked, foreign-owned, group- or world-writable
-  path is refused. Nothing is reused from the old shared `/tmp` location.
+  path is refused. Nothing is reused from the old shared `/tmp` location. The
+  fetched release checkout is kept at `<cache>/source` and exported as
+  `FULLSEND_SRC` for in-process callers, so anything asking which paths the
+  pinned release manages reads the same release the CLI was built from. The
+  command also prints `pinned checkout: <path>` for a separate process that
+  needs to export it.
 - **A stale probe build is refused.** The guard reads the record beside the
   probe binary the preview would actually run: `hack/probes/` when a local
   probe build exists there, otherwise `/tmp/bin/`. That record must name the
@@ -127,9 +132,9 @@ nothing.
 
 ## Tests
 
-The delegation is tested, not assumed: `hack/tests/test_fullsend_fleet.py`
-changes a rule inside a `hack/` tool and expects the wrapper's verdict to move
-with it. Run the house suite with
+The delegation is tested, not assumed: `hack/tests/test_fleet.py` changes a
+rule inside a `hack/` tool and expects the driver's verdict to move with it.
+Run the house suite with
 
 ```
 python3 -B -m unittest discover -s hack/tests

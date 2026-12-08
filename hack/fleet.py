@@ -4,12 +4,22 @@
 This wrapper owns no rule. Every verdict comes from the tool in `hack/` that
 CI also runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
 `check_expected_drift.py`, `validate-manifest`, `check_status.py`,
-`plan_apply.py` and `drift_report.py`. The `judge_*` functions below take text
-and return a verdict and an exit status without doing I/O; the `cmd_*`
-functions do the reading, git and subprocess work and print.
+`plan_apply.py` and `drift_report.py`. The `judge_*` functions below take
+already-read inputs and return a verdict and an exit status without doing I/O;
+the `cmd_*` functions do the reading, git and subprocess work and print.
 
 It does not replace the pull-request gate or the nightly report. Nothing here
 blocks a merge and nothing here runs on a schedule.
+
+usage:
+  fleet.py validate [MANIFEST ...]
+  fleet.py status MANIFEST
+  fleet.py plan BASE HEAD
+  fleet.py apply MANIFEST
+  fleet.py drift MANIFEST [--issues FILE] [--run-url URL]
+  fleet.py fixup MANIFEST
+
+Exit status: 0 pass, 1 fail or refused, 2 could not check.
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ import glob
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,9 +40,8 @@ from typing import NamedTuple
 
 import yaml
 
-SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(SKILL_DIR))
-HACK = os.path.join(ROOT, "hack")
+HACK = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HACK)
 PIN_FILE = os.path.join(ROOT, "fullsend.pin")
 sys.path.insert(0, HACK)
 
@@ -66,6 +76,14 @@ class Verdict(NamedTuple):
 
 class CannotRun(Exception):
     """A local condition the wrapper cannot judge; always exit 2, never a pass."""
+
+
+class Build(NamedTuple):
+    """The pinned build: its binaries, the release commit, and its checkout."""
+
+    destination: str
+    revision: str
+    source: str
 
 
 def _clean(problems):
@@ -260,6 +278,8 @@ def _require_private(path, directory):
     info = os.stat(path)
     if info.st_uid != os.getuid():
         raise CannotRun(f"refusing {path}: it is not owned by this user")
+    if directory and not stat.S_ISDIR(info.st_mode):
+        raise CannotRun(f"refusing {path}: it is not a directory")
     if directory and info.st_mode & 0o077:
         raise CannotRun(f"refusing {path}: it is not private to this user")
     if not directory and not stat.S_ISREG(info.st_mode):
@@ -277,19 +297,38 @@ def private_directory(path):
 
 
 def ensure_build(pin, run=run_command, out=print):
-    """Build the pinned CLI once, into a private directory keyed by its sources."""
+    """Build the pinned CLI once, in a private cache keyed by its sources.
+
+    The fetched release checkout is kept beside the binaries and exported as
+    `FULLSEND_SRC`, so a managed-path lookup reads the release the CLI was
+    built from. A caller that already holds the managed set should pass it in
+    and skip that lookup.
+    """
     private_directory(BUILD_ROOT)
     destination = os.path.join(BUILD_ROOT, build_key(pin))
     private_directory(destination)
+    source = os.path.join(destination, "source")
     artifacts = [
         os.path.join(destination, "fullsend"),
         os.path.join(destination, "validate-manifest"),
         os.path.join(destination, "fullsend-source-revision"),
     ]
-    if not all(os.path.exists(path) for path in artifacts):
+    current = all(os.path.exists(path) for path in artifacts)
+    if not current or not os.path.isdir(source):
+        shutil.rmtree(destination)
+        private_directory(destination)
         out(f"building the CLI once from the pin: {pin}")
         build = os.path.join(HACK, "build-fullsend.sh")
-        result = run([build, "--pin", destination, PIN_FILE])
+        result = run(
+            [
+                build,
+                "--pin",
+                "--source-checkout",
+                source,
+                destination,
+                PIN_FILE,
+            ]
+        )
         if result.returncode != EXIT_PASS:
             raise CannotRun(
                 "hack/build-fullsend.sh --pin failed: "
@@ -297,11 +336,17 @@ def ensure_build(pin, run=run_command, out=print):
             )
     for path in artifacts:
         _require_private(path, directory=False)
+    try:
+        _require_private(source, directory=True)
+    except OSError as exc:
+        raise CannotRun(f"cannot inspect {source}: {exc}") from exc
     revision = read_text(artifacts[-1]).strip()
     if not revision:
         raise CannotRun(f"the build at {destination} records no revision")
+    os.environ["FULLSEND_SRC"] = source
     out(f"CLI built from {revision}")
-    return destination, revision
+    out(f"pinned checkout: {source}")
+    return Build(destination, revision, source)
 
 
 def probe_record():
@@ -378,6 +423,13 @@ def operator(run=run_command):
     """Who is authenticated and the token to hand the pinned CLI."""
     token = operator_token(run)
     return github_login(token), token
+
+
+def authenticate(run, operator, out):
+    """Print who is authenticated and return the token for the child process."""
+    login, token = operator(run)
+    out(f"authenticated as {login}")
+    return token
 
 
 def sidecar(manifest):
@@ -491,14 +543,15 @@ def read_git_revision(revision, run):
             raise CannotRun(str(exc)) from exc
 
 
-def status_payload(manifest, run, out=print, env=None):
+def status_payload(manifest, run, out=print, token=None):
     """The pinned CLI's `repos status --json`; None when the probe guard stops."""
-    destination, revision = ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
-    if probe_guard(revision, out):
+    build = ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
+    if probe_guard(build.revision, out):
         return None
+    env = dict(os.environ, GH_TOKEN=token) if token else None
     result = run(
         [
-            os.path.join(destination, "fullsend"),
+            os.path.join(build.destination, "fullsend"),
             "repos",
             "status",
             "--json",
@@ -517,15 +570,13 @@ def status_payload(manifest, run, out=print, env=None):
 
 def live_status(manifest, run, operator, out):
     """Authenticate, check the pin, and return `(exit_status, payload)`."""
-    login, token = operator(run)
-    out(f"authenticated as {login}")
+    token = authenticate(run, operator, out)
     guard = judge_manifest_pin(pin_text(), read_text(manifest))
     if guard.exit_status:
         out(guard.text)
         return guard.exit_status, None
-    env = dict(os.environ, GH_TOKEN=token)
     try:
-        payload = status_payload(manifest, run, out, env)
+        payload = status_payload(manifest, run, out, token)
     except (CannotRun, ValueError) as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK, None
@@ -544,8 +595,8 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
     except ValueError as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
-    destination, revision = ensure_build(pin, run, out)
-    if probe_guard(revision, out):
+    build = ensure_build(pin, run, out)
+    if probe_guard(build.revision, out):
         return EXIT_FAIL
     texts = {path: read_text(path) for path in manifest_paths}
     expected = {}
@@ -554,7 +605,7 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
             expected[path] = read_text(sidecar(path))
     checks = []
     for path in manifest_paths:
-        result = run([os.path.join(destination, "validate-manifest"), path])
+        result = run([os.path.join(build.destination, "validate-manifest"), path])
         output = result.stdout + result.stderr
         checks.append((f"validate-manifest {path}", result.returncode, output))
     overlap_paths = sorted(
@@ -622,9 +673,7 @@ def cmd_drift(
 
 
 def cmd_apply(manifest, run=run_command, operator=operator, out=print):
-    login, token = operator(run)
-    out(f"authenticated as {login}")
-    env = dict(os.environ, GH_TOKEN=token)
+    token = authenticate(run, operator, out)
     guard = judge_manifest_pin(pin_text(), read_text(manifest))
     if guard.exit_status:
         out(guard.text)
@@ -632,11 +681,11 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
     try:
         absolute, _ = repo_relative(manifest)
         pin = check_fleet_pin.read_pin(pin_text())
-        destination, revision = ensure_build(pin, run, out)
+        build = ensure_build(pin, run, out)
     except (CannotRun, ValueError) as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
-    if probe_guard(revision, out):
+    if probe_guard(build.revision, out):
         return EXIT_FAIL
     try:
         dirty = manifest_dirty(manifest, run)
@@ -647,7 +696,8 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
     out(verdict.text)
     if verdict.exit_status:
         return verdict.exit_status
-    fullsend = os.path.join(destination, "fullsend")
+    fullsend = os.path.join(build.destination, "fullsend")
+    env = dict(os.environ, GH_TOKEN=token)
     dry_run, install = install_commands(fullsend, absolute)
     result = run(dry_run, env=env)
     if result.stdout.strip():
