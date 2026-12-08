@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 import yaml
@@ -49,7 +50,6 @@ import fullsend_ownership  # noqa: E402
 
 CONFIG_PATH = fullsend_ownership.CONFIG_PATH
 SHIM_PATH = fullsend_ownership.TEMPLATE_DESTINATIONS["templates/shim-per-repo.yaml"]
-PRIORITIZE_PATH = ".github/workflows/prioritize.yml"
 FORK_TEMPLATE = "templates/fork-pr-per-repo.yaml"
 FORK_PATH = fullsend_ownership.TEMPLATE_DESTINATIONS[FORK_TEMPLATE]
 JIRA_CREDENTIAL_SECRETS = {
@@ -85,8 +85,12 @@ def fetch(repo: str, path: str, ref: str) -> str | None:
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.read().decode()
-    except Exception:
-        return None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise SystemExit(f"reading {repo}/{path}: HTTP {exc.code}") from None
+    except Exception as exc:
+        raise SystemExit(f"reading {repo}/{path}: {exc}") from None
 
 
 def probe_bin(name: str) -> str:
@@ -102,13 +106,17 @@ def run(cmd: list[str]) -> str:
     return out.stdout
 
 
-def probe(kind: str, manifest: str, repo: str, ref: str, tag: str) -> str:
+def probe(
+    kind: str, manifest: str, repo: str, ref: str, tag: str, path: str | None = None
+) -> str:
     if kind == "render":
         cmd = [probe_bin("renderprobe"), manifest, repo]
     elif kind == "shim":
         cmd = [probe_bin("shimprobe"), ref, tag]
     elif kind == "scaffold":
-        cmd = [probe_bin("scaffoldprobe"), PRIORITIZE_PATH, ref, tag]
+        if path is None:
+            raise SystemExit("scaffold probe needs a path")
+        cmd = [probe_bin("scaffoldprobe"), path, ref, tag]
     else:
         raise SystemExit(f"unknown probe {kind}")
     return run(cmd)
@@ -128,9 +136,14 @@ def poller_inputs(current: str | None) -> tuple[bool, bool, list[str]]:
         doc = yaml.safe_load(current) or {}
     except yaml.YAMLError:
         return False, False, []
-    job = (doc.get("jobs") or {}).get("poll") if isinstance(doc, dict) else None
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    job = jobs.get("poll") if isinstance(jobs, dict) else None
     secrets = job.get("secrets") if isinstance(job, dict) else None
-    names = set(secrets) if isinstance(secrets, dict) else set()
+    names = (
+        {name for name in secrets if isinstance(name, str)}
+        if isinstance(secrets, dict)
+        else set()
+    )
     email = "FULLSEND_JIRA_EMAIL" in names
     oauth = {"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} <= names
     authorization = sorted(
@@ -158,8 +171,6 @@ def render_file(
             text = marker + text
     elif path == SHIM_PATH:
         text = probe("shim", manifest, repo, ref, tag)
-    elif path == PRIORITIZE_PATH:
-        text = probe("scaffold", manifest, repo, ref, tag)
     elif path == FORK_PATH:
         text = run([probe_bin("templateprobe"), path, FORK_TEMPLATE, ref, tag])
     elif path == POLLER_PATH:
@@ -168,6 +179,8 @@ def render_file(
             probe_bin("pollprobe"), ref, tag,
             "1" if email else "0", "1" if oauth else "0", *authorization,
         ])
+    elif path.startswith(fullsend_ownership.WORKFLOW_DIR):
+        text = probe("scaffold", manifest, repo, ref, tag, path)
     else:
         raise SystemExit(f"no renderer for managed path {path}")
     return text

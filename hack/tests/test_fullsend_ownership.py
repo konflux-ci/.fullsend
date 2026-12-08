@@ -47,6 +47,18 @@ class CheckoutCase(unittest.TestCase):
                 )
         return root
 
+    def commit(self, root):
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@example.com",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@example.com",
+        )
+        subprocess.run(["git", "-C", root, "init", "-q"], check=True, env=env)
+        subprocess.run(["git", "-C", root, "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", root, "commit", "-qm", "pin"], check=True, env=env)
+
 
 class ManagedPathsTests(CheckoutCase):
     def test_a_pre_fork_pin_owns_the_shim_poller_prioritize_and_config(self):
@@ -90,6 +102,16 @@ class ManagedPathsTests(CheckoutCase):
         )
         self.assertNotIn(".github/workflows/lint.yml", ownership.managed_paths(root))
 
+    def test_every_marked_stage_caller_is_managed(self):
+        root = self.checkout(
+            templates=("shim-per-repo.yaml",),
+            workflows=(
+                ".github/workflows/prioritize.yml",
+                ".github/workflows/extra.yml",
+            ),
+        )
+        self.assertIn(".github/workflows/extra.yml", ownership.managed_paths(root))
+
 
 class ManagedPathsFromRefTests(CheckoutCase):
     def test_a_git_ref_reads_the_same_tree_from_the_source_checkout(self):
@@ -97,21 +119,32 @@ class ManagedPathsFromRefTests(CheckoutCase):
             templates=("shim-per-repo.yaml", "jira-poll-per-repo.yaml"),
             workflows=(".github/workflows/prioritize.yml",),
         )
-        env = dict(
-            os.environ,
-            GIT_AUTHOR_NAME="t",
-            GIT_AUTHOR_EMAIL="t@example.com",
-            GIT_COMMITTER_NAME="t",
-            GIT_COMMITTER_EMAIL="t@example.com",
-        )
-        subprocess.run(["git", "-C", root, "init", "-q"], check=True, env=env)
-        subprocess.run(["git", "-C", root, "add", "."], check=True, env=env)
-        subprocess.run(["git", "-C", root, "commit", "-qm", "pin"], check=True, env=env)
+        self.commit(root)
         with unittest.mock.patch.dict(os.environ, {"FULLSEND_SRC": root}):
             self.assertEqual(
                 ownership.managed_paths("HEAD"),
                 ownership.managed_paths(root),
             )
+
+    def test_a_ref_without_the_scaffold_tree_is_an_error(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, "elsewhere"))
+        with open(os.path.join(root, "elsewhere", "x"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        self.commit(root)
+        with unittest.mock.patch.dict(os.environ, {"FULLSEND_SRC": root}):
+            with self.assertRaisesRegex(ValueError, "has no .*fullsend-repo tree"):
+                ownership.managed_paths("HEAD")
+
+    def test_a_non_ascii_template_is_rejected_by_ref_and_checkout(self):
+        root = self.checkout(templates=("café-per-repo.yaml",))
+        self.commit(root)
+        with unittest.mock.patch.dict(os.environ, {"FULLSEND_SRC": root}):
+            with self.assertRaisesRegex(ValueError, "café-per-repo.yaml"):
+                ownership.managed_paths("HEAD")
+        with self.assertRaisesRegex(ValueError, "café-per-repo.yaml"):
+            ownership.managed_paths(root)
 
 
 class IsOwnedTests(unittest.TestCase):

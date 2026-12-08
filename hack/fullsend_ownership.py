@@ -112,7 +112,10 @@ def _scaffold_names(source):
 
     repo = _git_repo()
     result = subprocess.run(
-        ["git", "-C", repo, "ls-tree", "-r", "--name-only", source, "--", SCAFFOLD],
+        [
+            "git", "-C", repo, "ls-tree", "-r", "-z", "--name-only",
+            source, "--", SCAFFOLD,
+        ],
         capture_output=True,
         text=True,
     )
@@ -122,11 +125,14 @@ def _scaffold_names(source):
             f"{result.stderr.strip()}"
         )
     prefix = SCAFFOLD + os.sep
-    return [
+    names = [
         line[len(prefix):]
-        for line in result.stdout.splitlines()
+        for line in result.stdout.split("\0")
         if line.startswith(prefix)
     ]
+    if not names:
+        raise ValueError(f"{source!r} has no {SCAFFOLD} tree in {repo}")
+    return names
 
 
 def _scaffold_text(source, name):
