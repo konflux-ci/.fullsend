@@ -30,6 +30,8 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 | `renderprobe` | `render <manifest> <owner/repo>` | `.fullsend/config.yaml` body (marker excluded) |
 | `shimprobe` | `shim <full-sha> <tag>` | `.github/workflows/fullsend.yaml` |
 | `scaffoldprobe` | `scaffold <path> <full-sha> <tag>` | a thin caller, e.g. `prioritize.yml` |
+| `templateprobe` | `template <install-path> <template-path> <full-sha> <tag>` | any template at an install path, e.g. `fullsend-fork-pr.yaml` |
+| `pollprobe` | `poll <full-sha> <tag> <email:0\|1> <oauth:0\|1> [authorization-secret...]` | the managed Jira poll caller, e.g. `fullsend-poll-jira.yml` |
 | `validate-manifest` | `validate <manifest>` | parses and validates the manifest |
 
 ```
@@ -39,7 +41,11 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 
 The embedded workflow templates are baked in at build time, so **one binary
 per release** — rebuild when the pin changes. `/tmp` is volatile; rebuild after
-a wipe.
+a wipe. `build.sh` records the built commit beside the wrappers, and
+`preview-change.py` refuses to run when the requested ref names a different
+commit. Those revision files are generated, not committed: after changing the
+probe source, rebuild once; until then the preview fails closed with the
+rebuild instruction.
 
 ### The `<ref>` passed to `shim`/`scaffold` must be the full commit SHA
 
@@ -89,8 +95,9 @@ noise, prefer producing the change yourself:
 
 The first form only diffs (nothing is written to the repo); the second leaves
 commit-ready files in `/tmp/w`, with the repo's current `runner_image:` /
-`runs-on:` values substituted back in, each key keeping its own value. Commit
-and push those as a normal PR. Know what you are taking on: the result differs
+`runs-on:` values substituted back in, each key keeping its own value. `--write`
+stages files only: a planned removal is printed, not applied, so remove that
+path in the branch that takes the files. Commit and push those as a normal PR. Know what you are taking on: the result differs
 from the render, so `repos status` will report drift for those files and the
 next install will propose the runner change again — acceptable as a stopgap, not
 as a permanent state.

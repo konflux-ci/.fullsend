@@ -14,13 +14,27 @@ SRC="${FULLSEND_SRC:-$HOME/Projects/cve-rollout/sources/fullsend}"
 WT="${WORKTREE:-/tmp/fs-$TAG}"
 OUT="${OUT:-/tmp/bin/probes}"
 
-if [ ! -d "$WT" ]; then
+want=$(git -C "$SRC" rev-parse "$REF^{commit}")
+if [ -d "$WT" ]; then
+  have=$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null) || {
+    echo "$WT exists but is not a fullsend worktree; remove it or set WORKTREE" >&2
+    exit 1
+  }
+  if [ "$have" != "$want" ]; then
+    git -C "$WT" checkout --detach "$REF" >/dev/null
+  fi
+else
   git -C "$SRC" worktree add --detach "$WT" "$REF" >/dev/null
 fi
 
 mkdir -p "$WT/cmd/probes" "$(dirname "$OUT")"
 cp "$(dirname "$0")/main.go" "$WT/cmd/probes/main.go"
 (cd "$WT" && go build -o "$OUT" ./cmd/probes)
+# Record the built release beside the wrappers so the preview can refuse a
+# binary built for a different pin.
+revision=$(git -C "$WT" rev-parse HEAD)
+printf '%s\n' "$revision" > "$(dirname "$OUT")/fullsend-source-revision"
+printf '%s\n' "$TAG" > "$(dirname "$OUT")/fullsend-source-ref"
 # Compatibility wrappers: older handoff docs call these names directly.
 mk_wrapper() {
   name="$1"; sub="$2"
@@ -33,6 +47,8 @@ WRAP
 mk_wrapper renderprobe render
 mk_wrapper shimprobe shim
 mk_wrapper scaffoldprobe scaffold
+mk_wrapper templateprobe template
+mk_wrapper pollprobe poll
 mk_wrapper validate-manifest validate
 
-echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe wrappers)"
+echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe/templateprobe/pollprobe wrappers)"
