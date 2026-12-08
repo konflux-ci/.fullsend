@@ -9,9 +9,18 @@ with the install. These do not:
             move together.
   version   the `with.version` of a step that uses the
             `fullsend-ai/fullsend@<commit>` action.
-  base      the `base:` pin of a local harness under `.fullsend/harness/` or
-            the deprecated `.fullsend/customized/harness/` overlay.
-  image     the sandbox `image:` of a harness that has no `base:`.
+  image     the sandbox `image:` of a harness under `.fullsend/harness/` or
+            the deprecated `.fullsend/customized/harness/` overlay that has
+            no `base:`.
+
+A harness `base:` pin is deliberately not rewritten. That line carries the
+agents ref *and* a `#sha256=` digest of the base file's contents; moving the
+ref while keeping the digest produces a harness that fails its integrity
+check. `fullsend agent update <name> [sha]` owns that move: it re-points the
+ref and recomputes the digest in one call, and it pins the agents commit
+rather than a mutable tag. Every base line found is reported (path and line)
+so the caller knows to hand it to that command. A harness with a base is
+returned byte-identical.
 
 Everything is discovered from the files, never from a maintained list. The
 files are composed as YAML and only the scalar spans holding a pin are
@@ -39,26 +48,18 @@ pins in place, prints a unified diff of what changed, and makes no commit.
 
 A pin is malformed when it cannot be moved without guessing: an abbreviated
 SHA, a mutable ref, a tag comment that disagrees with the ref, a missing tag
-comment, a `uses:` value that is not a pinned fullsend reference, or a base
-URL without its `#sha256=` integrity digest. Every problem is reported and
-nothing is rewritten, so a failed check never leaves a half-moved checkout.
-
-An agents base is re-pointed at the release tag: fullsend publishes each
-release tag to fullsend-ai/agents, and no agents commit is an input here. A
-base already at the tag is converged, and the next release moves it again.
-
-The `#sha256=` fragment of a harness base is a hash of the base file's
-contents. This tool holds no contents, so it is preserved as written and the
-CLI notes every such file; the caller that fetched the release must recompute
-the digest (or run `fullsend agent update`) when the base changed.
+comment, or a `uses:` value that is not a pinned fullsend reference. Every
+problem is reported and nothing is rewritten, so a failed check never leaves a
+half-moved checkout.
 
 Only the fleet sandbox image (`ghcr.io/fullsend-ai/fullsend-sandbox`) is
 re-pinned. A no-base harness that pins another image, such as the code image
 for its toolchain, is left alone.
 
-Exit status: 0 nothing to do, 1 pins changed, 2 could not check (a malformed
-pin, an unreadable or unparseable checkout, or no way to tell which paths are
-managed).
+A run that finds only base lines reports them on stdout and exits 0: nothing
+was changed by this tool. Exit status: 0 nothing to do (including a report-only
+run), 1 pins changed, 2 could not check (a malformed pin, an unreadable or
+unparseable checkout, or no way to tell which paths are managed).
 """
 
 import argparse
@@ -89,15 +90,14 @@ SHORT_SHA_RE = check_fleet_pin.SHORT_SHA_RE
 # optional prerelease suffix.
 TAG_RE = re.compile(r"\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?\Z")
 
+# The scalar value of a `uses:` has no line or comment, so
+# check_fleet_pin.REF_RE (line-oriented, restricted to workflow/action paths)
+# does not fit it. The tag comment must follow whitespace: `@sha# v1` is one
+# scalar, not a reference and a comment.
 USES_VALUE_RE = re.compile(
     r"\A(?P<target>fullsend-ai/fullsend(?:/[^@\s]+)?)@(?P<ref>[^\s#]+)\Z"
 )
 COMMENT_RE = re.compile(r"[ \t]+#[ \t]*(\S+)")
-BASE_URL_RE = re.compile(
-    r"\Ahttps://raw\.githubusercontent\.com/fullsend-ai/"
-    r"(?P<repo>agents|fullsend)/(?P<ref>[^/]+)(?P<path>/[^#]*)#sha256="
-    r"(?P<digest>[0-9a-f]{64})\Z"
-)
 
 
 class Change(NamedTuple):
@@ -111,18 +111,20 @@ class Change(NamedTuple):
 
 
 class Result(NamedTuple):
-    """New contents for every file, the changes made, and the problems."""
+    """New contents, changes, base reports, and problems."""
 
     contents: dict
     changes: list
+    reports: list
     problems: list
 
 
 class _File(NamedTuple):
-    """One file's new text, changes and problems."""
+    """One file's new text, changes, base reports and problems."""
 
     text: str
     changes: list
+    reports: list
     problems: list
 
 
@@ -138,6 +140,7 @@ class _Editor:
                 self._starts.append(index + 1)
         self._replacements = []
         self.changes = []
+        self.reports = []
         self.problems = []
 
     def offset(self, mark):
@@ -162,6 +165,17 @@ class _Editor:
         self._replacements.append((start, end, value))
         if kind is not None:
             self.changes.append(Change(self.path, kind, line, before, value))
+
+    def trailing_comment(self, node):
+        """The tag comment after a scalar, with its character span."""
+        end = self.offset(node.end_mark)
+        line_end = self.text.find("\n", end)
+        if line_end == -1:
+            line_end = len(self.text)
+        match = COMMENT_RE.match(self.text[end:line_end])
+        if not match:
+            return None
+        return match.group(1), (end + match.start(1), end + match.end(1))
 
     def problem(self, node, message):
         line = node.start_mark.line + 1
@@ -204,6 +218,17 @@ def _key(mapping, name):
     return found
 
 
+def _values(mapping, name):
+    """Every value node for a key, including duplicate keys."""
+    if not isinstance(mapping, yaml.MappingNode):
+        return []
+    return [
+        value
+        for key, value in mapping.value
+        if isinstance(key, yaml.ScalarNode) and key.value == name
+    ]
+
+
 def _is_fullsend_target(value):
     return (
         value == "fullsend-ai/fullsend"
@@ -220,6 +245,35 @@ def rewrite(files, *, tag, commit, sandbox_image, managed=()):
     `changes` lists one Change per rewritten scalar, and `problems` names every
     pin that could not be moved. A file with a problem is returned unchanged.
     """
+    problems = _input_problems(tag, commit, sandbox_image)
+    if problems:
+        return Result(dict(files), [], [], problems)
+    managed = set(managed)
+    contents, changes, reports, problems = {}, [], [], []
+    for path in sorted(files):
+        text = files[path]
+        if path in managed:
+            contents[path] = text
+            continue
+        if path.startswith(WORKFLOW_DIR) and path.endswith(YAML_SUFFIXES):
+            result = _rewrite_workflow(path, text, tag, commit)
+        elif os.path.dirname(path) in HARNESS_DIRS and path.endswith(
+            YAML_SUFFIXES
+        ):
+            result = _rewrite_harness(path, text, sandbox_image)
+        else:
+            result = _File(text, [], [], [])
+        if result.problems:
+            problems.extend(result.problems)
+            contents[path] = text
+        else:
+            contents[path] = result.text
+            changes.extend(result.changes)
+            reports.extend(result.reports)
+    return Result(contents, changes, reports, problems)
+
+
+def _input_problems(tag, commit, sandbox_image):
     problems = []
     if not TAG_RE.match(tag):
         problems.append(f"release tag {tag!r} is not a vX.Y.Z[-suffix] tag")
@@ -231,30 +285,7 @@ def rewrite(files, *, tag, commit, sandbox_image, managed=()):
             f"{sandbox_image!r} is not a {SANDBOX_IMAGE}@sha256:<digest> "
             "reference"
         )
-    if problems:
-        return Result(dict(files), [], problems)
-    managed = set(managed)
-    contents, changes, problems = {}, [], []
-    for path in sorted(files):
-        text = files[path]
-        if path in managed:
-            contents[path] = text
-            continue
-        if path.startswith(WORKFLOW_DIR) and path.endswith(YAML_SUFFIXES):
-            result = _rewrite_workflow(path, text, tag, commit)
-        elif os.path.dirname(path) in HARNESS_DIRS and path.endswith(
-            YAML_SUFFIXES
-        ):
-            result = _rewrite_harness(path, text, tag, commit, sandbox_image)
-        else:
-            result = _File(text, [], [])
-        if result.problems:
-            problems.extend(result.problems)
-            contents[path] = text
-        else:
-            contents[path] = result.text
-            changes.extend(result.changes)
-    return Result(contents, changes, problems)
+    return problems
 
 
 def _compose(path, text):
@@ -270,7 +301,7 @@ def _compose(path, text):
 def _rewrite_workflow(path, text, tag, commit):
     node, problem = _compose(path, text)
     if problem:
-        return _File(text, [], [problem])
+        return _File(text, [], [], [problem])
     editor = _Editor(path, text)
     handled = set()
     jobs = _key(node, "jobs")
@@ -297,6 +328,7 @@ def _rewrite_workflow(path, text, tag, commit):
     return _File(
         editor.result() if not editor.problems else text,
         editor.changes,
+        editor.reports,
         editor.problems,
     )
 
@@ -318,7 +350,7 @@ def _move_uses(editor, node, tag, commit, handled):
         )
         return None
     target, ref = match.group("target"), match.group("ref")
-    comment = _trailing_comment(editor, node)
+    comment = editor.trailing_comment(node)
     if comment is None:
         editor.problem(node, f"{target} has no rendered '# {tag}' comment")
         return None
@@ -334,8 +366,23 @@ def _move_uses(editor, node, tag, commit, handled):
     quote, inner = _scalar(editor, node, target)
     if inner is None:
         return None
-    editor.replace(node, quote + _replace_span(inner, match, commit) + quote, "uses")
-    editor.replace_span(comment_span[0], comment_span[1], tag)
+    end = editor.offset(node.end_mark)
+    new_value = (
+        quote
+        + inner[: match.start("ref")]
+        + commit
+        + inner[match.end("ref") :]
+        + quote
+        + editor.text[end : comment_span[0]]
+        + tag
+    )
+    editor.replace_span(
+        editor.offset(node.start_mark),
+        comment_span[1],
+        new_value,
+        "uses",
+        node.start_mark.line + 1,
+    )
     return target
 
 
@@ -361,22 +408,6 @@ def _ref_problem(target, ref, rendered):
     if TAG_RE.match(ref) and ref != rendered:
         return f"{target} tag comment {rendered} disagrees with the ref {ref}"
     return f"{target} is pinned to the mutable ref {ref}, not a commit"
-
-
-def _replace_span(value, match, commit):
-    return value[: match.start("ref")] + commit + value[match.end("ref") :]
-
-
-def _trailing_comment(editor, node):
-    """The tag comment after a scalar, with its character span."""
-    end = editor.offset(node.end_mark)
-    line_end = editor.text.find("\n", end)
-    if line_end == -1:
-        line_end = len(editor.text)
-    match = COMMENT_RE.match(editor.text[end:line_end])
-    if not match:
-        return None
-    return match.group(1), (end + match.start(1), end + match.end(1))
 
 
 def _refuse_unhandled(editor, node, handled, seen=None):
@@ -406,14 +437,18 @@ def _refuse_unhandled(editor, node, handled, seen=None):
             _refuse_unhandled(editor, value, handled, seen)
 
 
-def _rewrite_harness(path, text, tag, commit, sandbox_image):
+def _rewrite_harness(path, text, sandbox_image):
     node, problem = _compose(path, text)
     if problem:
-        return _File(text, [], [problem])
+        return _File(text, [], [], [problem])
     editor = _Editor(path, text)
-    base = _key(node, "base")
-    if base is not None:
-        _move_base(editor, base, tag, commit)
+    bases = _values(node, "base")
+    if bases:
+        for base in bases:
+            editor.reports.append(
+                f"{path}:{base.start_mark.line + 1}: base pin; not moved here, "
+                "fullsend agent update <agent> <agents-sha> owns it"
+            )
     else:
         image = _key(node, "image")
         if image is not None:
@@ -421,59 +456,9 @@ def _rewrite_harness(path, text, tag, commit, sandbox_image):
     return _File(
         editor.result() if not editor.problems else text,
         editor.changes,
+        editor.reports,
         editor.problems,
     )
-
-
-def _move_base(editor, node, tag, commit):
-    quote, url = _scalar(editor, node, "base")
-    if url is None:
-        return
-    if not url.startswith("https://raw.githubusercontent.com/fullsend-ai/"):
-        return
-    parsed = BASE_URL_RE.match(url)
-    if not parsed:
-        editor.problem(
-            node,
-            "base is not an integrity-pinned "
-            "`https://raw.githubusercontent.com/fullsend-ai/<repo>/<commit>/"
-            "<path>#sha256=<digest>` URL",
-        )
-        return
-    repo, ref = parsed.group("repo"), parsed.group("ref")
-    comment = _trailing_comment(editor, node)
-    rendered = comment[0] if comment else None
-    target, problem = _base_target(repo, ref, rendered, tag, commit)
-    if problem:
-        editor.problem(node, problem)
-        return
-    new_url = url[: parsed.start("ref")] + target + url[parsed.end("ref") :]
-    editor.replace(node, quote + new_url + quote, "base")
-    if comment and TAG_RE.match(rendered):
-        editor.replace_span(comment[1][0], comment[1][1], tag)
-
-
-def _base_target(repo, ref, rendered, tag, commit):
-    """The ref a base URL moves to, or why it cannot move.
-
-    An agents base follows the release tag, which the release publishes to
-    both repositories; a fullsend base follows the commit. An agents base may
-    already be at a tag and still move on the next release.
-    """
-    if repo == "agents":
-        if not (FULL_SHA_RE.match(ref) or TAG_RE.match(ref)):
-            return None, _ref_problem("base", ref, rendered or ref)
-        if (
-            TAG_RE.match(ref)
-            and rendered
-            and TAG_RE.match(rendered)
-            and rendered != ref
-        ):
-            return None, f"base tag comment {rendered} disagrees with the ref {ref}"
-        return tag, None
-    if FULL_SHA_RE.match(ref):
-        return commit, None
-    return None, _ref_problem("base", ref, rendered or ref)
 
 
 def _move_image(editor, node, sandbox_image):
@@ -586,21 +571,10 @@ def main(argv):
     if not os.path.isdir(args.checkout):
         print(f"error: {args.checkout}: not a directory", file=sys.stderr)
         return 2
-    if not TAG_RE.match(args.tag):
-        print(f"error: invalid release tag {args.tag!r}", file=sys.stderr)
-        return 2
-    if not FULL_SHA_RE.match(args.commit):
-        print(
-            f"error: {args.commit!r} is not a full 40-character commit",
-            file=sys.stderr,
-        )
-        return 2
-    if not SANDBOX_IMAGE_RE.match(args.sandbox_image):
-        print(
-            "error: --sandbox-image must be a "
-            f"{SANDBOX_IMAGE}@sha256:<digest> reference",
-            file=sys.stderr,
-        )
+    problems = _input_problems(args.tag, args.commit, args.sandbox_image)
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
         return 2
 
     try:
@@ -644,6 +618,9 @@ def main(argv):
             print(f"  FAIL {problem}", file=sys.stderr)
         return 2
 
+    for report in result.reports:
+        print(report)
+
     changed = sorted(
         path
         for path in {change.path for change in result.changes}
@@ -664,13 +641,6 @@ def main(argv):
     for path in changed:
         for line in _diff(path, files[path], result.contents[path]):
             print(line)
-    for change in result.changes:
-        if change.kind == "base":
-            print(
-                f"note: {change.path}:{change.line}: #sha256= kept; recompute "
-                "it if the base file changed",
-                file=sys.stderr,
-            )
     return 1
 
 

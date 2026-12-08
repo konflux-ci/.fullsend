@@ -91,6 +91,17 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual([c.kind for c in result.changes], ["uses"])
 
+    def test_a_stale_tag_comment_moves_when_the_ref_is_already_right(self):
+        text = workflow_text(ref=COMMIT, comment=f"# {OLD_TAG}")
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(
+            result.contents[WORKFLOW],
+            workflow_text(ref=COMMIT, comment=f"# {TAG}"),
+        )
+        self.assertEqual([c.kind for c in result.changes], ["uses"])
+        self.assertEqual(run(result.contents).changes, [])
+
     def test_second_run_over_its_own_output_changes_nothing(self):
         first = run({WORKFLOW: workflow_text()})
         second = run(first.contents)
@@ -226,38 +237,32 @@ class WorkflowTests(unittest.TestCase):
 
 
 class HarnessTests(unittest.TestCase):
-    def test_base_with_an_agents_ref_moves_to_the_release_tag(self):
-        result = run({HARNESS: base_text()})
+    def test_a_base_pin_is_reported_and_left_byte_identical(self):
+        text = base_text()
+        result = run({HARNESS: text})
         self.assertEqual(result.problems, [])
-        self.assertEqual(result.contents[HARNESS], base_text(ref=TAG))
-        self.assertEqual([c.kind for c in result.changes], ["base"])
+        self.assertEqual(result.contents[HARNESS], text)
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.reports), 1)
+        self.assertIn(f"{HARNESS}:2: base pin", result.reports[0])
 
-    def test_base_with_a_fullsend_ref_moves_to_the_commit(self):
+    def test_a_fullsend_scoped_base_is_reported_too(self):
         text = (
             "base: https://raw.githubusercontent.com/fullsend-ai/fullsend/"
             f"{OLD_COMMIT}/internal/scaffold/fullsend-repo/policies/base.yaml"
             f"#sha256={OLD_DIGEST}\n"
         )
         result = run({HARNESS: text})
-        self.assertEqual(result.problems, [])
-        self.assertIn(f"/fullsend/{COMMIT}/", result.contents[HARNESS])
+        self.assertEqual(result.contents[HARNESS], text)
+        self.assertEqual(result.changes, [])
+        self.assertEqual(len(result.reports), 1)
 
-    def test_an_agents_base_at_the_previous_tag_moves_to_the_new_one(self):
-        text = base_text(ref=TAG)
-        result = rp.rewrite(
-            {HARNESS: text},
-            tag="v0.59.0",
-            commit="0" * 40,
-            sandbox_image=IMAGE,
-        )
-        self.assertEqual(result.problems, [])
-        self.assertIn("/agents/v0.59.0/", result.contents[HARNESS])
-
-    def test_base_is_idempotent(self):
+    def test_a_base_is_reported_on_every_run(self):
         first = run({HARNESS: base_text(comment=OLD_TAG)})
         second = run(first.contents)
         self.assertEqual(second.changes, [])
         self.assertEqual(second.problems, [])
+        self.assertEqual(second.reports, first.reports)
 
     def test_image_of_a_harness_with_no_base_takes_the_sandbox_image(self):
         result = run({HARNESS: image_text()})
@@ -270,32 +275,38 @@ class HarnessTests(unittest.TestCase):
         text = base_text() + f"image: {OLD_IMAGE}\n"
         result = run({HARNESS: text})
         self.assertNotIn(IMAGE, result.contents[HARNESS])
+        self.assertEqual(len(result.reports), 1)
 
-    def test_non_fullsend_base_is_left_alone(self):
+    def test_a_local_base_is_reported_like_any_other(self):
         text = "base: harness/shared.yaml\n"
         result = run({HARNESS: text})
+        self.assertEqual(result.contents[HARNESS], text)
         self.assertEqual(result.changes, [])
         self.assertEqual(result.problems, [])
+        self.assertEqual(len(result.reports), 1)
 
-    def test_base_without_an_integrity_digest_is_reported(self):
+    def test_a_base_without_an_integrity_digest_is_still_only_reported(self):
         text = (
             "base: https://raw.githubusercontent.com/fullsend-ai/agents/"
             f"{OLD_AGENTS}/harness/review.yaml\n"
         )
         result = run({HARNESS: text})
+        self.assertEqual(result.contents[HARNESS], text)
         self.assertEqual(result.changes, [])
-        self.assertEqual(len(result.problems), 1)
-        self.assertIn("integrity", result.problems[0])
+        self.assertEqual(result.problems, [])
+        self.assertEqual(len(result.reports), 1)
 
 
 class CustomizedOverlayTests(unittest.TestCase):
     CUSTOM = ".fullsend/customized/harness/review.yaml"
 
-    def test_a_customized_base_pin_moves(self):
-        result = run({self.CUSTOM: base_text()})
+    def test_a_customized_base_pin_is_reported_and_left_alone(self):
+        text = base_text()
+        result = run({self.CUSTOM: text})
         self.assertEqual(result.problems, [])
-        self.assertIn(f"/agents/{TAG}/", result.contents[self.CUSTOM])
-        self.assertEqual([c.kind for c in result.changes], ["base"])
+        self.assertEqual(result.contents[self.CUSTOM], text)
+        self.assertEqual(result.changes, [])
+        self.assertIn(f"{self.CUSTOM}:2: base pin", result.reports[0])
 
     def test_a_customized_harness_with_no_base_takes_the_sandbox_image(self):
         result = run({self.CUSTOM: image_text()})
@@ -350,14 +361,28 @@ class CliTests(unittest.TestCase):
 
     def test_changed_checkout_writes_the_pins_and_prints_one_diff(self):
         self.write(WORKFLOW, workflow_text())
-        self.write(HARNESS, base_text())
-        code, out, err = self.invoke()
+        self.write(HARNESS, image_text())
+        code, out, _ = self.invoke()
         self.assertEqual(code, 1)
         self.assertIn("--- a/" + WORKFLOW, out)
         self.assertIn("+++ b/" + WORKFLOW, out)
         self.assertIn(COMMIT, self.read(WORKFLOW))
-        self.assertIn(f"/agents/{TAG}/", self.read(HARNESS))
-        self.assertIn("recompute", err)
+        self.assertEqual(self.read(HARNESS), image_text(IMAGE))
+
+    def test_only_base_pins_exit_zero_with_the_report_on_stdout(self):
+        self.write(HARNESS, base_text())
+        code, out, err = self.invoke()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"{HARNESS}:2: base pin", out)
+        self.assertNotIn("--- a/", out)
+        self.assertEqual(self.read(HARNESS), base_text())
+
+    def test_a_comment_only_move_is_written_and_exits_one(self):
+        self.write(WORKFLOW, workflow_text(ref=COMMIT, comment=f"# {OLD_TAG}"))
+        code, out, _ = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertIn(f"# {TAG}", self.read(WORKFLOW))
+        self.assertIn("--- a/" + WORKFLOW, out)
 
     def test_running_twice_prints_one_diff_then_none(self):
         self.write(WORKFLOW, workflow_text())
@@ -390,12 +415,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, out, err), (0, "", ""))
 
     def test_harnesses_under_the_customized_overlay_are_discovered(self):
-        self.write(".fullsend/customized/harness/review.yaml", base_text())
+        path = ".fullsend/customized/harness/review.yaml"
+        self.write(path, image_text())
         code, _, _ = self.invoke()
         self.assertEqual(code, 1)
-        self.assertIn(
-            f"/agents/{TAG}/", self.read(".fullsend/customized/harness/review.yaml")
-        )
+        self.assertEqual(self.read(path), image_text(IMAGE))
 
     def test_managed_paths_are_read_from_the_commit(self):
         self.write(WORKFLOW, workflow_text())
@@ -406,7 +430,7 @@ class CliTests(unittest.TestCase):
         self.write(WORKFLOW, workflow_text())
         code, out, err = self.invoke(tag="main")
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("invalid release tag", err)
+        self.assertIn("release tag", err)
 
     def test_a_tag_only_sandbox_image_is_refused(self):
         self.write(HARNESS, image_text())
@@ -462,10 +486,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("writing the checkout", err)
         self.assertEqual(self.read(WORKFLOW), workflow_text())
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class QodoRegressionTests(unittest.TestCase):
@@ -535,7 +555,7 @@ class QodoRegressionTests(unittest.TestCase):
         self.assertEqual(result.changes, [])
         self.assertEqual(result.problems, [])
 
-    def test_a_quoted_base_key_keeps_its_image(self):
+    def test_a_quoted_base_key_is_reported_and_keeps_its_image(self):
         text = (
             'base: "https://raw.githubusercontent.com/fullsend-ai/agents/'
             f'{OLD_AGENTS}/harness/h.yaml#sha256={OLD_DIGEST}"\n'
@@ -543,8 +563,9 @@ class QodoRegressionTests(unittest.TestCase):
         )
         result = run({HARNESS: text})
         self.assertEqual(result.problems, [])
-        self.assertIn(f"/agents/{TAG}/", result.contents[HARNESS])
+        self.assertEqual(result.contents[HARNESS], text)
         self.assertIn(OLD_IMAGE, result.contents[HARNESS])
+        self.assertEqual(len(result.reports), 1)
 
     def test_an_attached_hash_is_not_a_tag_comment(self):
         text = (
@@ -591,3 +612,6 @@ class QodoRegressionTests(unittest.TestCase):
         self.assertEqual(result.changes, [])
         self.assertEqual(len(result.problems), 1)
         self.assertIn("does not parse as YAML", result.problems[0])
+
+if __name__ == "__main__":
+    unittest.main()
