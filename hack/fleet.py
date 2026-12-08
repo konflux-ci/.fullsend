@@ -17,6 +17,7 @@ usage:
   fleet.py plan BASE HEAD
   fleet.py apply MANIFEST
   fleet.py drift MANIFEST [--issues FILE] [--run-url URL]
+  fleet.py pins MANIFEST OWNER/REPO CHECKOUT
   fleet.py fixup MANIFEST
 
 Exit status: 0 pass, 1 fail or refused, 2 could not check.
@@ -25,10 +26,12 @@ Exit status: 0 pass, 1 fail or refused, 2 could not check.
 from __future__ import annotations
 
 import argparse
+import difflib
 import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -65,6 +68,12 @@ def _default_build_root():
 
 BUILD_ROOT = _default_build_root()
 TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
+REWRITER = os.path.join(HACK, "rewrite_pins.py")
+AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
+SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
+SANDBOX_IMAGE_RE = re.compile(
+    r"ghcr\.io/fullsend-ai/fullsend-sandbox@sha256:[0-9a-f]{64}"
+)
 
 
 class Verdict(NamedTuple):
@@ -686,6 +695,212 @@ def cmd_drift(
     return verdict.exit_status
 
 
+def parse_agents_tag(remote, tag):
+    """The commit a release tag names in fullsend-ai/agents, peeled if needed."""
+    peeled = None
+    plain = None
+    for line in remote.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        sha, ref = parts
+        if ref == f"refs/tags/{tag}^{{}}":
+            peeled = sha
+        elif ref == f"refs/tags/{tag}":
+            plain = sha
+    sha = peeled or plain
+    if sha and re.fullmatch(r"[0-9a-f]{40}", sha):
+        return sha
+    return None
+
+
+def resolve_agents_sha(tag, run=run_command):
+    result = run(
+        [
+            "git",
+            "ls-remote",
+            "--tags",
+            AGENTS_REMOTE,
+            f"refs/tags/{tag}",
+            f"refs/tags/{tag}^{{}}",
+        ]
+    )
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot list {AGENTS_REMOTE}: {result.stderr.strip()}")
+    sha = parse_agents_tag(result.stdout, tag)
+    if sha is None:
+        raise CannotRun(
+            f"{AGENTS_REMOTE} has no tag {tag}; the fullsend release must "
+            "publish the same tag there"
+        )
+    return sha
+
+
+def resolve_sandbox_image(source):
+    path = os.path.join(source, "internal", "config", "config.go")
+    match = SANDBOX_RE.search(read_text(path))
+    if match is None:
+        raise CannotRun(f"cannot find DefaultSandboxImage in {path}")
+    image = match.group(1)
+    if not SANDBOX_IMAGE_RE.fullmatch(image):
+        raise CannotRun(
+            f"DefaultSandboxImage in {path} is not a digest-pinned fleet "
+            f"image: {image}"
+        )
+    return image
+
+
+def local_agents(config_text):
+    """Map each local harness source to the agent name that registers it."""
+    doc = yaml.safe_load(config_text) or {}
+    mapping = {}
+    for entry in doc.get("agents") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        source = entry.get("source")
+        if not isinstance(name, str) or not isinstance(source, str):
+            continue
+        if source.startswith(("http://", "https://")):
+            continue
+        if source.startswith(".fullsend/"):
+            source = source[len(".fullsend/"):]
+        mapping[os.path.normpath(source)] = name
+    return mapping
+
+
+def harnesses_with_base(checkout):
+    """The (agent, path) pairs whose local harness carries a base: pin."""
+    root = os.path.join(checkout, ".fullsend")
+    harness_dir = os.path.join(root, "harness")
+    if not os.path.isdir(harness_dir):
+        return []
+    config_path = os.path.join(root, "config.yaml")
+    if not os.path.isfile(config_path):
+        raise CannotRun(
+            f"{checkout} has .fullsend/harness but no .fullsend/config.yaml "
+            "to name its agents"
+        )
+    agents = local_agents(read_text(config_path))
+    pairs = []
+    for filename in sorted(os.listdir(harness_dir)):
+        if not filename.endswith((".yaml", ".yml")):
+            continue
+        path = os.path.join(harness_dir, filename)
+        try:
+            doc = yaml.safe_load(read_text(path)) or {}
+        except yaml.YAMLError as exc:
+            raise CannotRun(f"{path} does not parse as YAML: {exc}") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("base"), str):
+            continue
+        source = os.path.normpath(os.path.join("harness", filename))
+        agent = agents.get(source)
+        if agent is None:
+            raise CannotRun(
+                f"{path} has a base: pin but no agent in "
+                ".fullsend/config.yaml registers it; add the agent or move "
+                "the base by hand"
+            )
+        pairs.append((agent, path))
+    return pairs
+
+
+def harness_diff(path, before, after, checkout):
+    relative = os.path.relpath(path, checkout)
+    return "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{relative}",
+            tofile=f"b/{relative}",
+        )
+    )
+
+
+def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
+    if not os.path.isfile(REWRITER):
+        out(
+            "pins is not available yet: it depends on KFLUXDP-1482. Running "
+            "fullsend agent update without the rewriter would move a harness "
+            "base ref and leave its digest stale, so the command refuses."
+        )
+        return EXIT_CANNOT_CHECK
+    guard = judge_manifest_pin(pin_text(), read_text(manifest))
+    if guard.exit_status:
+        out(guard.text)
+        return guard.exit_status
+    try:
+        doc = check_status.parse_manifest(read_text(manifest), "the manifest")
+        entries = check_status.declared_entries(doc, "the manifest")
+        if check_status.match_entry(repo, entries, "the manifest") is None:
+            raise CannotRun(f"{repo} is not declared in {manifest}")
+    except check_status.CannotCheck as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if not os.path.isdir(checkout):
+        out(f"problem: {checkout} is not a directory")
+        return EXIT_CANNOT_CHECK
+    try:
+        tag = check_fleet_pin.read_pin(pin_text())
+        build = ensure_build(tag, run, out)
+        image = resolve_sandbox_image(build.source)
+        agents_sha = resolve_agents_sha(tag, run)
+        pairs = harnesses_with_base(checkout)
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    before = {path: read_text(path) for _, path in pairs}
+    for agent, _ in pairs:
+        result = run(
+            [
+                os.path.join(build.destination, "fullsend"),
+                "agent",
+                "update",
+                agent,
+                agents_sha,
+                "--fullsend-dir",
+                os.path.join(checkout, ".fullsend"),
+            ]
+        )
+        if result.stdout.strip():
+            out(result.stdout.strip())
+        if result.returncode != EXIT_PASS:
+            message = (result.stderr or result.stdout).strip()
+            out(f"problem: fullsend agent update {agent} failed: {message}")
+            return EXIT_CANNOT_CHECK
+    out("agent update diff:")
+    changed = False
+    for _, path in pairs:
+        after = read_text(path)
+        if after == before[path]:
+            continue
+        changed = True
+        out(harness_diff(path, before[path], after, checkout))
+    if not changed:
+        out("(no harness base or digest changed)")
+    result = run(
+        [
+            sys.executable,
+            REWRITER,
+            checkout,
+            "--tag",
+            tag,
+            "--commit",
+            build.revision,
+            "--sandbox-image",
+            image,
+        ]
+    )
+    out("rewriter diff:")
+    out(result.stdout.rstrip() or "(no workflow or image pin changed)")
+    if result.stderr.strip():
+        out(result.stderr.strip())
+    if result.returncode not in (EXIT_PASS, EXIT_FAIL):
+        return EXIT_CANNOT_CHECK
+    out("checkout updated; review the diffs, then commit or discard them")
+    return EXIT_PASS
+
+
 def cmd_apply(manifest, run=run_command, operator=operator, out=print):
     token = authenticate(run, operator, out)
     guard = judge_manifest_pin(pin_text(), read_text(manifest))
@@ -740,6 +955,11 @@ def cmd_apply(manifest, run=run_command, operator=operator, out=print):
     out("manifest after install:")
     diff = git(run, "diff", "--", manifest).stdout.rstrip()
     out(diff or "no change to the manifest")
+    out(
+        "next: run `skills/fullsend-fleet/fleet pins "
+        f"{manifest} OWNER/REPO CHECKOUT` on each branch install opened; local "
+        "apply stops before the pins install does not manage"
+    )
     return EXIT_PASS
 
 
@@ -778,6 +998,12 @@ def main(argv):
     drift.add_argument(
         "--run-url", default="local", help="the run that observed the status"
     )
+    pins = commands.add_parser(
+        "pins", help="move the pins install does not manage (waits for 1482)"
+    )
+    pins.add_argument("manifest")
+    pins.add_argument("repo")
+    pins.add_argument("checkout")
     fixup = commands.add_parser(
         "fixup", help="kept-drift verdict (waits for KFLUXDP-1479)"
     )
@@ -795,6 +1021,8 @@ def main(argv):
             return cmd_apply(args.manifest)
         if args.command == "drift":
             return cmd_drift(args.manifest, args.issues, args.run_url)
+        if args.command == "pins":
+            return cmd_pins(args.manifest, args.repo, args.checkout)
         return cmd_fixup(args.manifest)
     except CannotRun as exc:
         print(f"problem: {exc}")

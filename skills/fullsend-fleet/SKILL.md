@@ -32,6 +32,7 @@ skills/fullsend-fleet/fleet <command> ...
 | `plan BASE HEAD` | what a branch would touch, before merging it | `hack/plan_apply.py` over the two git revisions |
 | `apply MANIFEST` | converge the fleet by hand | `fullsend repos install --dry-run`, then `install` |
 | `drift MANIFEST [--issues FILE] [--run-url URL]` | what the nightly report would open, update, reopen or close | `hack/drift_report.py` |
+| `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | **pending KFLUXDP-1482**; see below |
 | `fixup MANIFEST` | the kept-drift verdict | **not yet available**; see below |
 
 `validate` with no arguments checks every `manifests/**/repos.yaml`. When you
@@ -99,7 +100,8 @@ These are not advice; the wrapper refuses without them:
   empty. `fullsend repos install` rewrites the file it is given while
   recording install defaults, so the wrapper rechecks the same manifest
   immediately before the real install and stops if it changed during the dry
-  run. After a successful install it prints `git diff` for the manifest.
+  run. After a successful install it prints `git diff` for the manifest and
+  names `pins` as the outstanding step.
 - **`apply` never passes `--direct`.** There is no flag to pass it: the
   command is built by the wrapper. Changes arrive as pull requests in the
   managed repositories.
@@ -120,8 +122,31 @@ installer's, not the wrapper's:
   requires one, set `signoff: true` for that entry in the manifest (the pinned
   installer supports it as a manifest field), or amend the generated pull
   request before merging.
+- A local `apply` leaves the files install does not manage at their old pins;
+  run `pins` on that branch before merging.
 
 Both need a manifest or installer change and are outside this skill's scope.
+
+## pins waits for KFLUXDP-1482
+
+`pins` is the local counterpart of what CI runs after install:
+`fullsend agent update` for local harness bases, then the KFLUXDP-1482
+rewriter for workflow `uses:` refs, action `version:` and no-base sandbox
+`image:`. The rewriter is not on `main` yet. The command refuses **before**
+running `fullsend agent update`, because moving a base ref without the
+rewriter would leave its `#sha256=` digest stale; when KFLUXDP-1482 lands it
+becomes live with no other change.
+
+When live it resolves the tag and commit from `fullsend.pin` and the pinned
+build, the agents SHA from the same tag in `fullsend-ai/agents`, and the
+sandbox image from the pinned checkout. It runs `fullsend agent update` for
+each `.fullsend/harness/*.yaml` that carries a `base:`, then the rewriter,
+prints both diffs, and leaves the checkout modified — no commit and no pull
+request. The operator points it at the install branch checkout they already
+have.
+
+One line: `fixup` protects a declared difference in a managed file; `pins`
+changes a pin in a file install never touches.
 
 ## fixup waits for KFLUXDP-1479
 

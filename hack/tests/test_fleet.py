@@ -244,6 +244,7 @@ class LocalFixture(unittest.TestCase):
             fleet.HACK,
             os.environ.get("FULLSEND_SRC"),
             os.environ.get("GITHUB_ENV"),
+            fleet.REWRITER,
         )
         self.addCleanup(self.restore)
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
@@ -254,6 +255,19 @@ class LocalFixture(unittest.TestCase):
             with open(os.path.join(destination, name), "w", encoding="utf-8"):
                 pass
         os.makedirs(os.path.join(destination, "source"), mode=0o700)
+        source_config = os.path.join(
+            destination, "source", "internal", "config"
+        )
+        os.makedirs(source_config)
+        with open(
+            os.path.join(source_config, "config.go"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "package config\n\nconst DefaultSandboxImage = "
+                '"ghcr.io/fullsend-ai/fullsend-sandbox@sha256:'
+                + "a" * 64
+                + '"\n'
+            )
         with open(
             os.path.join(destination, "fullsend-source-revision"),
             "w",
@@ -285,6 +299,7 @@ class LocalFixture(unittest.TestCase):
             fleet.HACK,
             fullsend_src,
             github_env,
+            rewriter,
         ) = self.saved
         if fullsend_src is None:
             os.environ.pop("FULLSEND_SRC", None)
@@ -294,6 +309,7 @@ class LocalFixture(unittest.TestCase):
             os.environ.pop("GITHUB_ENV", None)
         else:
             os.environ["GITHUB_ENV"] = github_env
+        fleet.REWRITER = rewriter
 
     def run_fake(self, responses, calls=None, identity_seen=None):
         calls = [] if calls is None else calls
@@ -648,6 +664,183 @@ class EntryTests(LocalFixture):
         self.assertIn('"action": "open"', out.getvalue())
 
 
+class PinsTests(LocalFixture):
+    def checkout(self):
+        root = os.path.join(self.tmp.name, "checkout")
+        fullsend = os.path.join(root, ".fullsend")
+        os.makedirs(os.path.join(fullsend, "harness"))
+        with open(
+            os.path.join(fullsend, "config.yaml"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "agents:\n  - name: custom\n    source: harness/custom.yaml\n"
+            )
+        self.harness = os.path.join(fullsend, "harness", "custom.yaml")
+        with open(self.harness, "w", encoding="utf-8") as handle:
+            handle.write(
+                "base: https://raw.githubusercontent.com/fullsend-ai/agents/"
+                + "b" * 40
+                + "/harness/triage.yaml#sha256="
+                + "c" * 64
+                + "\n"
+            )
+        return root
+
+    def rewriter(self):
+        path = os.path.join(self.tmp.name, "rewrite_pins.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("# fake rewriter\n")
+        fleet.REWRITER = path
+        return path
+
+    def test_pins_refuses_while_the_rewriter_is_absent(self):
+        fleet.REWRITER = os.path.join(self.tmp.name, "missing.py")
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                self.checkout(),
+                run=self.run_fake([], calls),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("KFLUXDP-1482", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_pins_updates_harnesses_then_calls_the_rewriter(self):
+        rewriter = self.rewriter()
+        checkout = self.checkout()
+        agents_sha = "d" * 40
+        calls = []
+        harness = self.harness
+
+        def update(command):
+            with open(harness, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "base: https://raw.githubusercontent.com/fullsend-ai/"
+                    "agents/"
+                    + agents_sha
+                    + "/harness/triage.yaml#sha256="
+                    + "e" * 64
+                    + "\n"
+                )
+            return Result(0, "Updated agent custom\n")
+
+        responses = [
+            ("ls-remote", Result(0, f"{agents_sha}\trefs/tags/v0.57.1\n")),
+            (["agent", "update"], update),
+            (rewriter, Result(0, "--- a/workflow\n+++ b/workflow\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake(responses, calls),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        agent_call = next(
+            call for call in calls if "agent" in call and "update" in call
+        )
+        self.assertIn(agents_sha, agent_call)
+        self.assertIn("--fullsend-dir", agent_call)
+        rewriter_call = next(
+            call
+            for call in calls
+            if any(rewriter in part for part in call)
+        )
+        self.assertIn("--tag", rewriter_call)
+        self.assertIn("v0.57.1", rewriter_call)
+        self.assertIn("--commit", rewriter_call)
+        self.assertIn("--sandbox-image", rewriter_call)
+        self.assertTrue(
+            any(
+                part.endswith("@sha256:" + "a" * 64)
+                for part in rewriter_call
+            )
+        )
+        self.assertIn("agent update diff:", out.getvalue())
+        self.assertIn(agents_sha, out.getvalue())
+        self.assertIn("rewriter diff:", out.getvalue())
+        self.assertIn("+++ b/workflow", out.getvalue())
+
+    def test_pins_without_harnesses_still_calls_the_rewriter(self):
+        rewriter = self.rewriter()
+        checkout = os.path.join(self.tmp.name, "empty")
+        os.makedirs(checkout)
+        agents_sha = "d" * 40
+        calls = []
+        responses = [
+            ("ls-remote", Result(0, f"{agents_sha}\trefs/tags/v0.57.1\n")),
+            (rewriter, Result(0, "rewriter diff\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake(responses, calls),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertFalse(
+            any("agent" in call and "update" in call for call in calls)
+        )
+        self.assertIn("no harness base", out.getvalue())
+        self.assertIn("rewriter diff", out.getvalue())
+
+    def test_pins_refuses_a_harness_with_no_registered_agent(self):
+        self.rewriter()
+        checkout = self.checkout()
+        with open(
+            os.path.join(checkout, ".fullsend", "config.yaml"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write("version: '1'\n")
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake(
+                    [("ls-remote", Result(0, f"{'d' * 40}\trefs/tags/v0.57.1\n"))],
+                    calls,
+                ),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("no agent", out.getvalue())
+        self.assertFalse(
+            any("agent" in call and "update" in call for call in calls)
+        )
+
+    def test_parse_agents_tag_prefers_the_peeled_commit(self):
+        tag_object = "a" * 40
+        commit = "b" * 40
+        remote = (
+            f"{tag_object}\trefs/tags/v1\n"
+            f"{commit}\trefs/tags/v1^{{}}\n"
+        )
+        self.assertEqual(fleet.parse_agents_tag(remote, "v1"), commit)
+
+    def test_resolve_sandbox_image_requires_a_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "internal", "config")
+            os.makedirs(config)
+            path = os.path.join(config, "config.go")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    'const DefaultSandboxImage = '
+                    '"ghcr.io/fullsend-ai/fullsend-sandbox:latest"\n'
+                )
+            with self.assertRaises(fleet.CannotRun):
+                fleet.resolve_sandbox_image(tmp)
+
+
 class ApplyEntryTests(LocalFixture):
     def manifest_file(self):
         path = os.path.join(self.tmp.name, "repos.yaml")
@@ -688,6 +881,7 @@ class ApplyEntryTests(LocalFixture):
         self.assertIn("git -C", flat[-1])
         self.assertIn("diff", flat[-1])
         self.assertIn("+++ b/repos.yaml", out.getvalue())
+        self.assertIn("pins", out.getvalue())
         self.assertFalse(any("--direct" in call for call in calls))
 
     def test_apply_refuses_a_dirty_manifest_before_installing(self):
