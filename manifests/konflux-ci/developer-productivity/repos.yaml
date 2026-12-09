@@ -49,11 +49,13 @@ github:
           config:
             version: "1"
             tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/kargo
-                            - fullsend-ai/fullsend
+                jira:
+                    base_url: https://redhat.atlassian.net
+                    project: KFLUXDP
+                    allowed_targets: {}
+                    poll:
+                        enabled: true
+                        query: statusCategory != Done and updated > -1week and labels in (fullsend, "ready-to-code")
             roles:
                 - triage
                 - coder
@@ -64,16 +66,24 @@ github:
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/
+            authorization:
+                - provider: jira
+                  labels: project_roles
+            artifacts:
+                by_source:
+                    jira: metadata
         - name: konflux-ci/qe-tools
         - name: konflux-ci/tekton-integration-catalog
           config:
             version: "1"
             tracker:
-                github:
-                    allowed_targets:
-                        repos:
-                            - konflux-ci/tekton-integration-catalog
-                            - fullsend-ai/fullsend
+                jira:
+                    base_url: https://redhat.atlassian.net
+                    project: KFLUXDP
+                    allowed_targets: {}
+                    poll:
+                        enabled: true
+                        query: statusCategory != Done and updated > -1week and labels in (fullsend, "ready-to-code")
             roles:
                 - fullsend
                 - triage
@@ -84,3 +94,9 @@ github:
             allowed_remote_resources:
                 - https://raw.githubusercontent.com/fullsend-ai/fullsend/
                 - https://raw.githubusercontent.com/fullsend-ai/agents/
+            authorization:
+                - provider: jira
+                  labels: project_roles
+            artifacts:
+                by_source:
+                    jira: metadata
