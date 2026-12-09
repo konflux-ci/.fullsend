@@ -50,8 +50,8 @@ cause — do not weaken the check.
 The loop ships in this repository as a skill:
 [`skills/fullsend-fleet/SKILL.md`](skills/fullsend-fleet/SKILL.md). The shared
 driver at `hack/fleet.py` provides `validate`, `status`, `plan`, `apply`,
-`drift`, `pins`, `converge` and `fixup` on the operator's own token; `pins`
-waits for KFLUXDP-1482, `fixup` for KFLUXDP-1479, and `converge` for both. It
-does not replace the pull-request gate or the nightly report. Read it before
-converging a manifest by hand; do not reimplement its guardrails in an ad-hoc
-command.
+`drift`, `bump-review`, `pins`, `converge` and `fixup` on the operator's own
+token; `pins` waits for KFLUXDP-1482, `fixup` for KFLUXDP-1479, and
+`converge` for both. It does not replace the pull-request gate or the nightly
+report. Read it before converging a manifest by hand; do not reimplement its
+guardrails in an ad-hoc command.

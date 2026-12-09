@@ -1,6 +1,6 @@
 ---
 name: fullsend-fleet
-description: Run the fullsend control-plane loop locally for one manifest — validate, status, plan, apply, drift, pins, converge, and (later) fixup — with your own token. Use when a person cloning konflux-ci/.fullsend wants the verdicts CI would give without opening a pull request, or wants to converge one manifest by hand.
+description: Run the fullsend control-plane loop locally for one manifest — validate, status, plan, apply, drift, pins, converge, bump-review, and (later) fixup — with your own token. Use when a person cloning konflux-ci/.fullsend wants the verdicts CI would give without opening a pull request, to review a fullsend bump before merging it, or to converge one manifest by hand.
 ---
 
 # fullsend-fleet
@@ -33,6 +33,7 @@ skills/fullsend-fleet/fleet <command> ...
 | `plan BASE HEAD` | what a branch would touch, before merging it | `hack/plan_apply.py` over the two git revisions |
 | `apply MANIFEST` | converge the fleet by hand | `fullsend repos install --dry-run`, then `install` |
 | `drift MANIFEST [--issues FILE] [--run-url URL]` | what the nightly report would open, update, reopen or close | `hack/drift_report.py` |
+| `bump-review FROM TO` | gather the material for a fullsend bump review | **live**; the reader's assistant assesses it with the steps below |
 | `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | **pending KFLUXDP-1482**; see below |
 | `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | **pending KFLUXDP-1482 and 1479**; see below |
 | `fixup MANIFEST` | the kept-drift verdict | **not yet available**; see below |
@@ -60,7 +61,8 @@ drifted repository reads as `open`.
 
 ## Authentication
 
-`status`, `drift` and `apply` use the operator's own token: `GH_TOKEN` or
+`status`, `drift`, `apply` and `bump-review` use the operator's own token:
+`GH_TOKEN` or
 `GITHUB_TOKEN` from your environment, else `gh auth token`, else the entry in
 your git credential store. The wrapper never reads a shared secret from this
 repository or its workflows. Before it contacts a forge it prints who is
@@ -127,6 +129,57 @@ The first two are the pinned installer's, not the wrapper's:
 A local `apply` leaves the files install does not manage at their old pins;
 run `pins` on that branch before merging. The first two need a manifest or
 installer change; the last is why `pins` exists.
+
+## bump-review FROM TO
+
+<!-- Process adapted from RedHatInsights/hcc-fullsend
+.fullsend/agents/hcc-fullsend-updater.md; the schema delta and
+breaking-marker list are added here. -->
+
+FROM and TO are git revisions in this repository, such as `origin/main HEAD`
+on a bump pull request. The command is live: it gathers deterministic
+material and prints it. The assessment is done by the reader's assistant
+following these steps; nothing here runs a fullsend agent, on the control
+plane or elsewhere.
+
+The material is: the `install --dry-run` output for TO, with a staleness line;
+the release notes for every release between the two pins, oldest first, each
+with the linked `fullsend-ai/agents` release notes; the manifests diff FROM
+against TO; the manifest schema delta read from the fullsend source at each
+pin; and the `!:` breaking subjects between the two pins.
+
+Then assess it in this order:
+
+1. **Dry run first.** If it failed, lead with the errors, name the manifest key
+   or repository entry each one points at, and give the exact YAML edit that
+   fixes it. If the output is empty or stale, say the dry run cannot be relied
+   on.
+2. **Enumerate every change**: each prose item, each changelog line, each
+   agents entry, and each schema-delta entry. Count a change once when prose
+   and changelog describe it together.
+3. **Before concluding a change touches nothing, `grep -rn` the manifests** for
+   the names it mentions: keys, roles, agents, triggers, tracker, inference,
+   authorization, defaults.
+4. **Place each change in exactly one group**:
+   - **Required now** — the next install would fail or behave differently
+     without an edit: a key removed or renamed, a new validation rule that
+     rejects the entry, a default it relies on. Give the YAML edit and say
+     whether it belongs in this pull request.
+   - **What will change** — no edit, but generated config, shims or agent
+     behaviour change in a way people will notice. No step belongs here.
+   - **New option** — something that could replace or simplify what the
+     manifest does today, with before/after YAML. If you cannot name what
+     would change in the manifest, it is not an option.
+   - **Checked, no action** — breaking or touching something we have, and
+     confirmed to need nothing. Keep the one fact that settled it.
+   - **Not applicable** — another forge, a runtime we do not use, docs and
+     message rewording, or the pin bump itself.
+5. **Decide each change once.** Where the facts are thin, choose what a
+   maintainer would want and say in the bullet what you could not confirm.
+
+Output discipline: no padding, no `@`-mentions, references written in full
+(`fullsend-ai/fullsend#9292`, `fullsend-ai/fullsend@6f2854d`) and never as bare
+`#N`. A summary says what was checked against what, not "nothing needs action".
 
 ## converge waits for KFLUXDP-1482 and KFLUXDP-1479
 

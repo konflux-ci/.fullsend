@@ -63,7 +63,7 @@ is committed today:
 ## Converging a change
 
 To run the loop locally — `validate`, `status`, `plan`, `apply`, `drift`,
-`pins`, `converge` — use the skill at
+`bump-review`, `pins`, `converge` — use the skill at
 [`skills/fullsend-fleet/SKILL.md`](skills/fullsend-fleet/SKILL.md). It wraps
 the `hack/` tools with your own token and gives the verdicts CI would. It does
 not replace the pull-request gate or the nightly report.

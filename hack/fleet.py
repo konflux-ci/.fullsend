@@ -22,6 +22,7 @@ usage:
   fleet.py drift MANIFEST [--issues FILE] [--run-url URL]
   fleet.py pins MANIFEST OWNER/REPO CHECKOUT
   fleet.py converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]
+  fleet.py bump-review FROM TO
   fleet.py fixup MANIFEST
 
 Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
@@ -345,7 +346,7 @@ def export_fullsend_src(source):
         raise CannotRun(f"cannot export FULLSEND_SRC to {github_env}: {exc}") from exc
 
 
-def ensure_build(pin, run=run_command, out=print):
+def ensure_build(pin, run=run_command, out=print, pin_file=PIN_FILE):
     """Build the pinned CLI once, in a private cache keyed by its sources.
 
     The fetched release checkout is kept beside the binaries and exported as
@@ -376,7 +377,7 @@ def ensure_build(pin, run=run_command, out=print):
                 "--source-checkout",
                 source,
                 destination,
-                PIN_FILE,
+                pin_file,
             ]
         )
         if result.returncode != EXIT_PASS:
@@ -722,7 +723,7 @@ def cmd_drift(
     return verdict.exit_status
 
 
-def parse_agents_tag(remote, tag):
+def parse_tag(remote, tag):
     """The commit a release tag names in fullsend-ai/agents, peeled if needed."""
     peeled = None
     plain = None
@@ -742,25 +743,7 @@ def parse_agents_tag(remote, tag):
 
 
 def resolve_agents_sha(tag, run=run_command):
-    result = run(
-        [
-            "git",
-            "ls-remote",
-            "--tags",
-            AGENTS_REMOTE,
-            f"refs/tags/{tag}",
-            f"refs/tags/{tag}^{{}}",
-        ]
-    )
-    if result.returncode != EXIT_PASS:
-        raise CannotRun(f"cannot list {AGENTS_REMOTE}: {result.stderr.strip()}")
-    sha = parse_agents_tag(result.stdout, tag)
-    if sha is None:
-        raise CannotRun(
-            f"{AGENTS_REMOTE} has no tag {tag}; the fullsend release must "
-            "publish the same tag there"
-        )
-    return sha
+    return resolve_tag(tag, run, remote=AGENTS_REMOTE)
 
 
 def resolve_sandbox_image(source):
@@ -944,6 +927,365 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         out("checkout updated; review the diffs, then commit or discard them")
         return EXIT_FAIL
     out("nothing to change")
+    return EXIT_PASS
+
+
+FULLSEND_REMOTE = "https://github.com/fullsend-ai/fullsend.git"
+SCHEMA_PATHS = (
+    "internal/repos/manifest.go",
+    "internal/config/config.go",
+)
+TAG_KEY_RE = re.compile(
+    r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$"
+)
+SCHEMA_FIELD_RE = re.compile(r'yaml:"([^",]+)')
+BREAKING_RE = re.compile(r"^[A-Za-z]+(?:\([^)]*\))?!:")
+AGENTS_LINK_RE = re.compile(
+    r"fullsend-ai/agents[^\n]{0,80}?(v\d+\.\d+\.\d+)"
+)
+
+
+def parse_remote_tags(text):
+    """The release tags named by a `git ls-remote --tags` listing."""
+    tags = set()
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        ref = parts[1]
+        if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+            tags.add(ref[len("refs/tags/"):])
+    return sorted(tags)
+
+
+def tag_key(tag):
+    match = TAG_KEY_RE.match(tag)
+    if match is None:
+        return None
+    core = tuple(int(part) for part in match.groups()[:3])
+    prerelease = match.group(4)
+    if prerelease is None:
+        return core + (1, "")
+    return core + (0, prerelease)
+
+
+def tags_in_range(tags, from_tag, to_tag):
+    """Stable release tags after FROM up to and including TO, oldest first."""
+    low, high = tag_key(from_tag), tag_key(to_tag)
+    if low is None or high is None or low >= high:
+        raise CannotRun(
+            f"bump range {from_tag} -> {to_tag} is not ordered stable releases"
+        )
+    selected = [
+        tag for tag in tags if (key := tag_key(tag)) and low < key <= high
+    ]
+    return sorted(selected, key=tag_key)
+
+
+def schema_fields(text):
+    """The repos.yaml field names a fullsend manifest source declares."""
+    return {
+        match.group(1)
+        for match in SCHEMA_FIELD_RE.finditer(text)
+        if match.group(1) != "-"
+    }
+
+
+def schema_delta(from_text, to_text):
+    before = schema_fields(from_text)
+    after = schema_fields(to_text)
+    return sorted(after - before), sorted(before - after)
+
+
+def breaking_subjects(commits):
+    """The conventional `type(scope)!:` subjects in a compare result."""
+    found = []
+    for commit in commits:
+        message = (commit.get("commit") or {}).get("message") or ""
+        subject = message.splitlines()[0] if message else ""
+        if BREAKING_RE.match(subject):
+            found.append((commit.get("sha", "")[:12], subject))
+    return found
+
+
+def agents_tag_from_body(body):
+    match = AGENTS_LINK_RE.search(body or "")
+    return match.group(1) if match else None
+
+
+def pin_at(ref, run=run_command):
+    result = git(run, "show", f"{ref}:fullsend.pin")
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot read fullsend.pin at {ref}: {result.stderr.strip()}")
+    try:
+        return check_fleet_pin.read_pin(result.stdout)
+    except ValueError as exc:
+        raise CannotRun(f"fullsend.pin at {ref}: {exc}") from exc
+
+
+def resolve_tag(tag, run=run_command, remote=FULLSEND_REMOTE):
+    result = run(
+        [
+            "git",
+            "ls-remote",
+            "--tags",
+            remote,
+            f"refs/tags/{tag}",
+            f"refs/tags/{tag}^{{}}",
+        ]
+    )
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot list {remote}: {result.stderr.strip()}")
+    sha = parse_tag(result.stdout, tag)
+    if sha is None:
+        raise CannotRun(f"{remote} has no tag {tag}")
+    return sha
+
+
+def materialize_manifests(ref, root, run=run_command):
+    names = git(run, "ls-tree", "-z", "-r", "--name-only", ref, "--", "manifests")
+    if names.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot list manifests at {ref}: {names.stderr.strip()}"
+        )
+    paths = []
+    for relative in names.stdout.split("\0"):
+        if not relative or os.path.basename(relative) != "repos.yaml":
+            continue
+        shown = git(run, "show", f"{ref}:{relative}")
+        if shown.returncode != EXIT_PASS:
+            raise CannotRun(
+                f"cannot read {relative} at {ref}: {shown.stderr.strip()}"
+            )
+        destination = os.path.join(root, relative)
+        try:
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            with open(destination, "w", encoding="utf-8") as handle:
+                handle.write(shown.stdout)
+        except OSError as exc:
+            raise CannotRun(f"cannot stage {relative}: {exc}") from exc
+        paths.append((relative, destination))
+    return paths
+
+
+def github_json(url, token):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise CannotRun(f"GitHub API {url}: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"GitHub API {url}: {exc}") from exc
+
+
+def github_text(url, token):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github.raw",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise CannotRun(f"GitHub raw {url}: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"GitHub raw {url}: {exc}") from exc
+
+
+def bump_material(
+    from_ref,
+    to_ref,
+    from_tag,
+    to_tag,
+    dry_runs,
+    staleness,
+    releases,
+    agents,
+    diff,
+    added,
+    removed,
+    breaking,
+):
+    lines = [
+        f"# Bump review material: {from_ref} ({from_tag}) -> "
+        f"{to_ref} ({to_tag})",
+        "",
+        "## Install dry run",
+        f"staleness: {staleness}",
+        "",
+    ]
+    for name, code, output in dry_runs:
+        lines += [f"### {name}", f"exit: {code}", output or "(no output)", ""]
+    lines += ["## Release notes (oldest first)", ""]
+    if not releases:
+        lines += ["(no releases in range)", ""]
+    for (tag, body), (agent_tag, agent_body) in zip(releases, agents):
+        lines += [
+            f"### {tag}",
+            body or "(no release notes)",
+            f"### fullsend-ai/agents {agent_tag or '(no link)'}",
+            agent_body or "(no agents release notes)",
+            "",
+        ]
+    lines += [
+        "## Manifest diff",
+        "```diff",
+        diff.rstrip() or "(no manifest changes)",
+        "```",
+        "",
+        "## Schema delta",
+        "added: " + (", ".join(added) or "(none)"),
+        "removed: " + (", ".join(removed) or "(none)"),
+    ]
+    lines += ["", "## Breaking markers", ""]
+    if breaking:
+        lines += [f"- {sha} {subject}" for sha, subject in breaking]
+    else:
+        lines.append("(none)")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_bump_review(
+    from_ref,
+    to_ref,
+    run=run_command,
+    operator=operator,
+    out=print,
+    get_json=github_json,
+    get_text=github_text,
+):
+    token = authenticate(run, operator, out)
+    try:
+        from_pin = pin_at(from_ref, run)
+        to_pin = pin_at(to_ref, run)
+        if from_pin == to_pin:
+            raise CannotRun(f"{from_ref} and {to_ref} pin the same release")
+        diff = git(run, "diff", from_ref, to_ref, "--", "manifests")
+        if diff.returncode != EXIT_PASS:
+            raise CannotRun(f"cannot diff the manifests: {diff.stderr.strip()}")
+        tags_result = run(["git", "ls-remote", "--tags", FULLSEND_REMOTE])
+        if tags_result.returncode != EXIT_PASS:
+            raise CannotRun(f"cannot list {FULLSEND_REMOTE} tags")
+        range_tags = tags_in_range(
+            parse_remote_tags(tags_result.stdout), from_pin, to_pin
+        )
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".pin", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(to_pin + "\n")
+            pin_file = handle.name
+        try:
+            build = ensure_build(
+                to_pin, run, lambda *a: None, pin_file=pin_file
+            )
+        finally:
+            os.unlink(pin_file)
+        to_commit = resolve_tag(to_pin, run)
+        if build.revision == to_commit:
+            staleness = f"fresh (built from {build.revision})"
+        else:
+            staleness = (
+                f"STALE (built from {build.revision}, {to_pin} is "
+                f"{to_commit})"
+            )
+        with tempfile.TemporaryDirectory() as root:
+            manifests = materialize_manifests(to_ref, root, run)
+            if not manifests:
+                raise CannotRun(f"{to_ref} holds no manifests/repos.yaml")
+            env = dict(os.environ, GH_TOKEN=token)
+            dry_runs = []
+            for name, path in manifests:
+                result = run(
+                    [
+                        os.path.join(build.destination, "fullsend"),
+                        "repos",
+                        "install",
+                        "--dry-run",
+                        "-f",
+                        path,
+                    ],
+                    env=env,
+                )
+                output = (result.stdout + result.stderr).strip()
+                dry_runs.append((name, result.returncode, output))
+        releases = []
+        agents = []
+        for tag in range_tags:
+            release = get_json(
+                "https://api.github.com/repos/fullsend-ai/fullsend/"
+                f"releases/tags/{tag}",
+                token,
+            )
+            body = (release or {}).get("body") or ""
+            releases.append((tag, body))
+            agents_tag = agents_tag_from_body(body)
+            if agents_tag is None:
+                agents.append((None, ""))
+                continue
+            agent_release = get_json(
+                "https://api.github.com/repos/fullsend-ai/agents/"
+                f"releases/tags/{agents_tag}",
+                token,
+            )
+            agents.append(
+                (agents_tag, (agent_release or {}).get("body") or "")
+            )
+        from_parts = []
+        to_parts = []
+        for path in SCHEMA_PATHS:
+            for tag, parts in ((from_pin, from_parts), (to_pin, to_parts)):
+                text = get_text(
+                    f"https://raw.githubusercontent.com/fullsend-ai/fullsend/"
+                    f"{tag}/{path}",
+                    token,
+                )
+                if not text:
+                    raise CannotRun(f"cannot read {path} at {tag}")
+                parts.append(text)
+        added, removed = schema_delta(
+            "\n".join(from_parts), "\n".join(to_parts)
+        )
+        compare = get_json(
+            "https://api.github.com/repos/fullsend-ai/fullsend/compare/"
+            f"{from_pin}...{to_pin}",
+            token,
+        )
+        if compare is None:
+            raise CannotRun(f"cannot compare {from_pin}...{to_pin}")
+        breaking = breaking_subjects(compare.get("commits") or [])
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    out(
+        bump_material(
+            from_ref,
+            to_ref,
+            from_pin,
+            to_pin,
+            dry_runs,
+            staleness,
+            releases,
+            agents,
+            diff.stdout,
+            added,
+            removed,
+            breaking,
+        )
+    )
     return EXIT_PASS
 
 
@@ -1139,6 +1481,11 @@ def main(argv):
     drift.add_argument(
         "--run-url", default="local", help="the run that observed the status"
     )
+    bump_review = commands.add_parser(
+        "bump-review", help="gather the material for a fullsend bump review"
+    )
+    bump_review.add_argument("from_ref")
+    bump_review.add_argument("to_ref")
     converge = commands.add_parser(
         "converge", help="install, pins and kept-drift in order"
     )
@@ -1173,6 +1520,8 @@ def main(argv):
             return cmd_drift(args.manifest, args.issues, args.run_url)
         if args.command == "pins":
             return cmd_pins(args.manifest, args.repo, args.checkout)
+        if args.command == "bump-review":
+            return cmd_bump_review(args.from_ref, args.to_ref)
         if args.command == "converge":
             return cmd_converge(
                 args.manifest,
