@@ -55,7 +55,7 @@ github:
                     allowed_targets: {}
                     poll:
                         enabled: true
-                        query: statusCategory != Done and updated > -1week and labels in (fullsend, "ready-to-code")
+                        query: statusCategory != Done and updated > -1week and labels in ("ready-to-triage", "ready-to-code")
             roles:
                 - triage
                 - coder
@@ -83,7 +83,7 @@ github:
                     allowed_targets: {}
                     poll:
                         enabled: true
-                        query: statusCategory != Done and updated > -1week and labels in (fullsend, "ready-to-code")
+                        query: statusCategory != Done and updated > -1week and labels in ("ready-to-triage", "ready-to-code")
             roles:
                 - fullsend
                 - triage
