@@ -55,7 +55,7 @@ github:
                     allowed_targets: {}
                     poll:
                         enabled: true
-                        query: statusCategory != Done and updated > -1week and labels in ("ready-for-triage", "ready-to-code")
+                        query: statusCategory != Done and updated > -1week and component = "Kargo" and labels in ("ready-for-triage", "ready-to-code")
             roles:
                 - triage
                 - coder
@@ -83,7 +83,7 @@ github:
                     allowed_targets: {}
                     poll:
                         enabled: true
-                        query: statusCategory != Done and updated > -1week and labels in ("ready-for-triage", "ready-to-code")
+                        query: statusCategory != Done and updated > -1week and component = "Catalog" and labels in ("ready-for-triage", "ready-to-code")
             roles:
                 - fullsend
                 - triage
