@@ -121,6 +121,16 @@ jobs:
           set -euo pipefail
           validate-manifest "${{ matrix.manifest }}"
 
+      - name: Check the manifest's expected drift
+        run: |
+          set -euo pipefail
+          python3 hack/check_expected_drift.py --manifest "${{ matrix.manifest }}"
+
+      - name: Check the manifest's shim-policy pair
+        run: |
+          set -euo pipefail
+          python3 hack/check_shim_policy.py --manifest "${{ matrix.manifest }}"
+
   # One stable name to require. `validate` is a matrix, so its checks carry a
   # per-manifest name and a manifest added later would not be required by
   # branch protection. This job turns every manifest check into a single

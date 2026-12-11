@@ -36,8 +36,8 @@ skills/fullsend-fleet/fleet <command> ...
 | `drift MANIFEST [--issues FILE] [--run-url URL]` | what the nightly report would open, update, reopen or close | `hack/drift_report.py` |
 | `bump-review FROM TO` | gather the material for a fullsend bump review | the driver gathers material; the reader's assistant assesses it with the steps below |
 | `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | `fullsend agent update`, then `hack/rewrite_pins.py` |
-| `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | `apply`, then `pins`, then `kept_drift`; pending KFLUXDP-1479 |
-| `fixup MANIFEST` | the kept-drift verdict | `kept_drift`; pending KFLUXDP-1479 |
+| `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | `apply`, then `pins`, then `kept_drift` |
+| `fixup MANIFEST OWNER/REPO CHECKOUT` | apply the shim policy and report the kept-drift verdict | `hack/keep_drift.py` |
 
 Command notes:
 
@@ -113,11 +113,12 @@ These are not advice; the driver refuses without them:
 
 Two are the pinned installer's:
 
-- The renderer compiles in the default GitHub runner (`ubuntu-24.04`). A
-  repository that deliberately uses another image will see it replaced in the
-  pull request install opens; release-service's `/fs-fix-stop` job uses
-  `ubuntu-26.04`. To review bytes before publishing, use
-  `hack/probes/preview-change.py ... --keep-runner` and commit them yourself.
+- The renderer compiles in the default GitHub runner (`ubuntu-24.04`) and the
+  shim's full event list. A repository that keeps another image or a narrower
+  `on:` block declares it in `shim-policy.yaml` beside its manifest, and
+  `fixup`/`converge` applies the declaration after install. To review bytes
+  before publishing, use `hack/probes/preview-change.py ... --keep-runner
+  --keep-events`; the declared path is the supported one.
 - Install commits carry no `Signed-off-by`. Where a managed repository
   requires one, set `signoff: true` for that entry in the manifest (the pinned
   installer supports it as a manifest field), or amend the generated pull
@@ -212,14 +213,12 @@ means a pin changed, 2 means it could not check.
 One line: `fixup` protects a declared difference in a managed file; `pins`
 changes a pin in a file install never touches.
 
-## converge waits for KFLUXDP-1479
+## converge
 
 `converge MANIFEST OWNER/REPO CHECKOUT` is the CI entry point KFLUXDP-1462
 will call. It runs the same `apply`, `pins` and kept-drift functions in a fixed
 order — dry run, real install, pins, kept-drift — so the order is not logic in
-a workflow. It refuses before doing anything until KFLUXDP-1479 adds
-`hack/probes/keep-drift.sh` and implements `kept_drift`; `converge` itself does
-not change. `--dry-run` stops after the install preview.
+a workflow. `--dry-run` stops after the install preview.
 
 Its output is the contract with the workflow. One line per repository:
 
@@ -231,13 +230,19 @@ converge: repo=OWNER/REPO decision=leave-open reason=kept-differences
 A dry run prints `decision=pending reason=dry-run`. It never commits, pushes
 or merges; the caller merges or closes.
 
-## fixup waits for KFLUXDP-1479
+## fixup
 
-`fixup` is the one command that depends on another ticket and may land later.
-Today it prints that it is unavailable and exits 2. When 1479 lands its verdict
-is settled: compare the kept render with the default branch. Equal means
-**"nothing to deliver, close the pull request"**, and the driver writes
-nothing.
+`fixup MANIFEST OWNER/REPO CHECKOUT` applies the repository's
+`shim-policy.yaml` declaration to the install branch: the runner slots the
+release parameterises take `runs_on`, and the shim's `on:` keeps only the
+declared `events` with the release's `types:`. It renders from the pin, writes
+only the files the policy changed, prints them, and deletes nothing.
+
+Its verdict compares the kept render with the default branch. Equal means
+**"nothing to deliver, close the pull request"**, and it writes nothing. A
+repository with no policy entry is left untouched. A slot or event the render
+cannot map is exit 2. The same function is `converge`'s last step; the shell
+wrapper is `hack/probes/keep-drift.sh`.
 
 ## Tests
 

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Check a manifest's shim-policy declarations and their pair invariant.
+
+`shim-policy.yaml` sits beside the manifest it qualifies and names the
+repositories that deliberately differ from the render in a way fullsend cannot
+express yet: the runner image and the shim's event list. Only the kept-drift
+fix-up (`hack/keep_drift.py`) reads it. `expected-drift.yaml` keeps its own
+meaning — what to forgive — and the two must agree: a policy entry without a
+declaration is enforcement the nightly gate calls drift, and a shim declaration
+without a policy entry is forgiveness with nothing enforcing it.
+
+usage:
+  check_shim_policy.py --manifest MANIFEST [--policy FILE] [--expected-drift FILE]
+
+The policy and declaration default to beside the manifest. A missing policy or
+expected-drift file is no declarations. Exit status: 0 clean, 1 problems,
+2 could not check.
+"""
+
+import argparse
+import os
+import sys
+
+import yaml
+
+from check_status import (
+    CannotCheck,
+    declared_entries,
+    match_entry,
+    parse_manifest,
+    read_text,
+)
+
+SHIM_PATH = ".github/workflows/fullsend.yaml"
+POLICY_FILE = "shim-policy.yaml"
+EXPECTED_FILE = "expected-drift.yaml"
+POLICY_KEYS = ("name", "runs_on", "events")
+WORKFLOW_EVENTS = frozenset(
+    """    branch_protection_rule check_run check_suite create delete deployment
+    deployment_status discussion discussion_comment fork gollum issue_comment
+    issues label merge_group milestone page_build project project_card
+    project_column public pull_request pull_request_review
+    pull_request_review_comment pull_request_target push registry_package release
+    repository_dispatch schedule status watch workflow_call workflow_dispatch
+    workflow_run
+    """.split()
+)
+
+EXIT_CLEAN = 0
+EXIT_PROBLEMS = 1
+EXIT_CANNOT_CHECK = 2
+
+
+class _PolicyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a mapping repeating a key."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = []
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in keys:
+                raise yaml.YAMLError(f"duplicate key {key!r}")
+            keys.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def parse_policy(text):
+    """The policy document, or None with the problems that stop it parsing."""
+    try:
+        doc = yaml.load(text, Loader=_PolicyLoader)
+    except yaml.YAMLError as exc:
+        return None, [f"does not parse as YAML: {exc}"]
+    if not isinstance(doc, dict):
+        return None, ["is not a YAML mapping"]
+    version = doc.get("version")
+    problems = []
+    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+        problems.append(f"version is {version!r}, not 1")
+    return doc, problems
+
+
+def check(manifest_text, policy_text, expected_text):
+    """Every problem with one manifest's shim-policy declarations."""
+    declared = declared_entries(parse_manifest(manifest_text, "the manifest"), "the manifest")
+    problems = []
+    names = []
+    seen = set()
+    if policy_text is not None:
+        doc, problems = parse_policy(policy_text)
+        if doc is not None:
+            repos = doc.get("repos")
+            if not isinstance(repos, list):
+                problems.append("has no repos list")
+            else:
+                for index, entry in enumerate(repos):
+                    if not isinstance(entry, dict):
+                        problems.append(f"repository entry {index} is not a mapping")
+                        continue
+                    name = entry.get("name")
+                    if not isinstance(name, str) or not name:
+                        problems.append(f"repository entry {index} has no name")
+                        continue
+                    if any(char in name for char in "*?["):
+                        problems.append(
+                            f"project {name} is a pattern, not one repository"
+                        )
+                        continue
+                    if name.lower() in seen:
+                        problems.append(f"project {name} is listed twice")
+                        continue
+                    seen.add(name.lower())
+                    names.append(name)
+                    if match_entry(name, declared, "the manifest") is None:
+                        problems.append(
+                            f"project {name} is not declared in the manifest beside it"
+                        )
+                    problems.extend(_entry_problems(entry, name))
+    declarations = _declarations(expected_text)
+    for name in names:
+        if SHIM_PATH not in declarations.get(name, ()):
+            problems.append(
+                f"project {name} has a policy entry but no expected-drift "
+                f"declaration for {SHIM_PATH}"
+            )
+    for name, fields in declarations.items():
+        if SHIM_PATH in fields and name not in names:
+            problems.append(
+                f"project {name} declares drift on {SHIM_PATH} but has no "
+                "policy entry"
+            )
+    return problems
+
+
+def _entry_problems(entry, name):
+    """Every problem with one repository's policy entry."""
+    problems = [
+        f"project {name} has unknown key {key!r}"
+        for key in entry
+        if key not in POLICY_KEYS
+    ]
+    if "runs_on" in entry:
+        runner = entry["runs_on"]
+        if (
+            not isinstance(runner, str)
+            or not runner
+            or any(char.isspace() for char in runner)
+        ):
+            problems.append(f"project {name} runs_on is not one runner label: {runner!r}")
+    if "events" in entry:
+        events = entry["events"]
+        if not isinstance(events, list) or not events:
+            problems.append(f"project {name} events is not a non-empty list")
+        else:
+            seen = set()
+            for event in events:
+                if not isinstance(event, str) or event not in WORKFLOW_EVENTS:
+                    problems.append(
+                        f"project {name} events names {event}, which is not "
+                        "a workflow event"
+                    )
+                elif event in seen:
+                    problems.append(f"project {name} lists event {event} twice")
+                else:
+                    seen.add(event)
+    return problems
+
+
+def _declarations(text):
+    """Repository name -> the drift fields an expected-drift file declares."""
+    if text is None:
+        return {}
+    try:
+        doc = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return {}
+    repos = doc.get("repos") if isinstance(doc, dict) else None
+    found = {}
+    for entry in repos if isinstance(repos, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        fields = entry.get("fields")
+        if not isinstance(name, str) or not isinstance(fields, list):
+            continue
+        found[name] = {
+            item.get("field") for item in fields if isinstance(item, dict)
+        }
+    return found
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Check a manifest's shim-policy declarations."
+    )
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--policy", default=None)
+    parser.add_argument("--expected-drift", default=None)
+    args = parser.parse_args(argv)
+
+    directory = os.path.dirname(args.manifest)
+    policy_path = args.policy or os.path.join(directory, POLICY_FILE)
+    expected_path = args.expected_drift or os.path.join(directory, EXPECTED_FILE)
+    try:
+        manifest_text = read_text(args.manifest, "the manifest")
+        policy_text = None
+        if args.policy or os.path.exists(policy_path):
+            policy_text = read_text(policy_path, "the shim policy")
+        expected_text = None
+        if args.expected_drift or os.path.exists(expected_path):
+            expected_text = read_text(expected_path, "the expected-drift file")
+        problems = check(manifest_text, policy_text, expected_text)
+    except CannotCheck as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_CANNOT_CHECK
+
+    for problem in problems:
+        print(f"problem: {policy_path}: {problem}")
+    if problems:
+        return EXIT_PROBLEMS
+    if policy_text is None:
+        print(f"ok: no shim-policy file beside {args.manifest}")
+    else:
+        print(f"ok: {policy_path} matches {args.manifest}")
+    return EXIT_CLEAN
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

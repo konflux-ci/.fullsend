@@ -95,6 +95,25 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(verdict.exit_status, 1)
         self.assertIn("not declared", verdict.text)
 
+    def test_a_failing_shim_policy_fails(self):
+        policy = "version: 1\nrepos:\n  - name: konflux-ci/not-declared\n"
+        verdict = fleet.judge_validate(
+            PIN, {"repos.yaml": manifest()}, policies={"repos.yaml": policy}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("not declared", verdict.text)
+
+    def test_a_shim_policy_without_a_declaration_fails(self):
+        policy = (
+            "version: 1\nrepos:\n"
+            f"  - name: {NAME}\n    runs_on: ubuntu-26.04\n"
+        )
+        verdict = fleet.judge_validate(
+            PIN, {"repos.yaml": manifest()}, policies={"repos.yaml": policy}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("no expected-drift declaration", verdict.text)
+
     def test_a_failing_cli_check_fails(self):
         verdict = fleet.judge_validate(
             PIN, {"repos.yaml": manifest()}, cli_checks=[("overlap", 1, "FAIL x")]
@@ -914,7 +933,7 @@ class ConvergeTests(LocalFixture):
         fleet.kept_drift = drift
         return rewriter
 
-    def test_converge_refuses_until_both_dependencies_land(self):
+    def test_converge_refuses_until_the_pin_rewriter_lands(self):
         fleet.REWRITER = os.path.join(self.tmp.name, "missing.py")
         calls = []
         out = io.StringIO()
@@ -927,7 +946,7 @@ class ConvergeTests(LocalFixture):
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("KFLUXDP-1482", out.getvalue())
-        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
 
     def test_converge_refuses_until_the_kept_drift_decision_lands(self):
@@ -1534,13 +1553,57 @@ class ApplyEntryTests(LocalFixture):
         self.assertEqual(caught.exception.code, 2)
 
 
+class KeptDriftTests(unittest.TestCase):
+    def test_the_driver_uses_the_modules_decision(self):
+        with mock.patch.object(
+            fleet.keep_drift,
+            "keep_drift",
+            return_value=("close", "nothing-to-deliver"),
+        ) as module:
+            decision = fleet.kept_drift("m.yaml", NAME, "/tmp/x")
+        self.assertEqual(
+            decision, fleet.Decision(fleet.DECISION_CLOSE, "nothing-to-deliver")
+        )
+        module.assert_called_once()
+
+
 class FixupTests(unittest.TestCase):
-    def test_fixup_says_it_waits_for_1479(self):
+    def manifest_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "repos.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        return path
+
+    def test_fixup_reports_the_kept_drift_verdict(self):
         out = io.StringIO()
-        with redirect_stdout(out):
-            code = fleet.cmd_fixup("m.yaml")
+        with mock.patch.object(
+            fleet.keep_drift,
+            "keep_drift",
+            return_value=("leave-open", "kept-differences"),
+        ):
+            code = fleet.cmd_fixup(
+                self.manifest_file(), NAME, "/tmp/x", out=out.write
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn(
+            f"fixup: repo={NAME} decision=leave-open reason=kept-differences",
+            out.getvalue(),
+        )
+
+    def test_fixup_cannot_check_an_unmappable_policy(self):
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "keep_drift",
+            side_effect=fleet.keep_drift.CannotKeep("cannot map event"),
+        ):
+            code = fleet.cmd_fixup(
+                self.manifest_file(), NAME, "/tmp/x", out=out.write
+            )
         self.assertEqual(code, 2)
-        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertIn("cannot map event", out.getvalue())
 
 
 if __name__ == "__main__":

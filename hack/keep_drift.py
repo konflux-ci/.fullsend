@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Apply a manifest's shim-policy declarations to the release's render.
+
+`fullsend repos install` renders every managed file from the manifest. Two
+things those files carry cannot be declared there yet: the GitHub runner image
+(`config.DefaultGHRunner` is compiled in, fullsend-ai/fullsend#10015) and the
+shim's `on:` block (template-owned). A repository that deliberately differs
+declares it in `shim-policy.yaml` beside its manifest, and this fix-up applies
+the declaration after install:
+
+  runner slots the release parameterises  -> `runs_on`
+  the shim's `on:` mapping                -> `events`, with the release's
+                                             `types:` kept for each event
+
+Only the declared values are rewritten. A repository with no policy entry is
+left byte-identical, a template literal (the fork stub's `ubuntu-latest`) is
+not a parameterised slot and is never touched, and a slot or event the render
+cannot map stops the fix-up instead of passing silently.
+
+`apply_policy` is the pure seam: rendered files and one policy entry in, the
+files after the declaration plus the paths that changed out.
+"""
+
+import argparse
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from typing import NamedTuple
+
+import check_shim_policy
+import fullsend_ownership
+from check_status import parse_manifest
+
+
+def run_command(command, **kwargs):
+    return subprocess.run(command, capture_output=True, text=True, **kwargs)
+
+
+SHIM_PATH = ".github/workflows/fullsend.yaml"
+POLICY_FILE = "shim-policy.yaml"
+
+RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
+RUNNER_BLOCK = re.compile(r"^\s*(?:runner_image|runs-on):\s*$")
+EVENT_LINE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):")
+ON_LINE = "on:"
+
+
+class CannotKeep(Exception):
+    """A declaration or render this fix-up cannot map."""
+
+
+class PolicyEntry(NamedTuple):
+    """One repository's declared differences."""
+
+    name: str
+    runs_on: str | None = None
+    events: tuple[str, ...] | None = None
+
+
+def apply_policy(rendered, entry):
+    """Apply one policy entry to the rendered managed files.
+
+    Returns `(files, changed)`: every rendered path with the declaration
+    applied, and the sorted paths whose bytes changed. `entry` is None for a
+    repository with no policy declaration.
+    """
+    files = dict(rendered)
+    if entry is None:
+        return files, []
+    default = _default_runner(files) if entry.runs_on else None
+    changed = []
+    slots = 0
+    for path, text in files.items():
+        rewritten = text
+        if entry.runs_on:
+            rewritten, found = _rewrite_runners(text, entry.runs_on, default)
+            slots += found
+        if entry.events and path == SHIM_PATH:
+            rewritten = _narrow_events(rewritten, entry.events)
+        if rewritten != text:
+            files[path] = rewritten
+            changed.append(path)
+    if entry.runs_on and slots == 0:
+        raise CannotKeep(
+            f"{entry.name} declares runs_on {entry.runs_on!r} but the render "
+            "has no parameterised runner slot"
+        )
+    if entry.events and SHIM_PATH not in files:
+        raise CannotKeep(
+            f"{entry.name} declares events but the render has no {SHIM_PATH}"
+        )
+    return files, sorted(changed)
+
+
+def load_entry(manifest, repo):
+    """The policy entry for `repo`, or None; refuses an unpaired policy."""
+    policy_path = os.path.join(os.path.dirname(manifest), POLICY_FILE)
+    if not os.path.exists(policy_path):
+        return None
+    expected_path = os.path.join(os.path.dirname(manifest), "expected-drift.yaml")
+    with open(manifest, encoding="utf-8") as handle:
+        manifest_text = handle.read()
+    with open(policy_path, encoding="utf-8") as handle:
+        policy_text = handle.read()
+    expected_text = None
+    if os.path.exists(expected_path):
+        with open(expected_path, encoding="utf-8") as handle:
+            expected_text = handle.read()
+    problems = check_shim_policy.check(manifest_text, policy_text, expected_text)
+    if problems:
+        raise CannotKeep(f"{policy_path}: " + "; ".join(problems))
+    doc, _ = check_shim_policy.parse_policy(policy_text)
+    if doc is None:
+        raise CannotKeep(f"{policy_path}: is not a policy document")
+    for entry in doc.get("repos") or []:
+        if entry.get("name") == repo:
+            events = entry.get("events")
+            return PolicyEntry(
+                repo,
+                entry.get("runs_on"),
+                tuple(events) if events is not None else None,
+            )
+    return None
+
+
+def keep_drift(
+    manifest, repo, checkout, run=run_command, out=print, render=None, defaults=None
+):
+    """Enforce the policy on one checkout; return the converge decision.
+
+    The decision is `("close", "nothing-to-deliver")` when the policy-applied
+    render equals the checkout's default branch, and `("leave-open",
+    "kept-differences")` when anything remains to merge. Only files the policy
+    changed are written, and nothing is deleted.
+    """
+    try:
+        entry = load_entry(manifest, repo)
+    except (OSError, check_shim_policy.CannotCheck) as exc:
+        raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
+    if entry is None:
+        out(f"{repo}: no shim-policy entry; left untouched")
+    render = render or (
+        lambda path, name, branch: _render_from_pin(path, name, branch, run, out)
+    )
+    try:
+        rendered = render(manifest, repo, checkout)
+    except SystemExit as exc:
+        raise CannotKeep(str(exc.code)) from None
+    except (OSError, check_shim_policy.CannotCheck) as exc:
+        raise CannotKeep(str(exc)) from exc
+    files, changed = apply_policy(rendered, entry)
+    try:
+        default = (
+            defaults(checkout, files)
+            if defaults
+            else _default_files(checkout, files, run)
+        )
+    except SystemExit as exc:
+        raise CannotKeep(str(exc.code)) from None
+    if files == default:
+        out(f"{repo}: the kept render equals the default branch")
+        return "close", "nothing-to-deliver"
+    write_updates(checkout, files, changed, out=out)
+    return "leave-open", "kept-differences"
+
+
+_PREVIEW = None
+
+
+def _preview():
+    """The preview engine, imported the way its own tests import it."""
+    global _PREVIEW
+    if _PREVIEW is None:
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "probes", "preview-change.py"
+        )
+        spec = importlib.util.spec_from_file_location("preview_change", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PREVIEW = module
+    return _PREVIEW
+
+
+def _render_from_pin(manifest, repo, checkout, run, out):
+    """Render the managed set from the pinned release, as install would."""
+    with open(manifest, encoding="utf-8") as handle:
+        doc = parse_manifest(handle.read(), "the manifest")
+    tag = (doc.get("github") or {}).get("fullsend_ref")
+    if not isinstance(tag, str) or not tag:
+        raise CannotKeep(f"{manifest} names no github.fullsend_ref")
+    preview = _preview()
+    commit = preview.resolve_ref(tag)
+    preview.require_probe_revision(commit)
+    try:
+        managed = fullsend_ownership.managed_paths(commit)
+    except ValueError as exc:
+        raise CannotKeep(str(exc)) from exc
+    rendered_config = preview.probe("render", manifest, repo, commit, tag)
+    present = {}
+    for path in managed:
+        target = os.path.join(checkout, path)
+        try:
+            with open(target, encoding="utf-8") as handle:
+                present[path] = handle.read()
+        except FileNotFoundError:
+            present[path] = None
+    rendered = {}
+    for path, action in preview.plan(managed, rendered_config, present):
+        if action == preview.LEAVE_ALONE:
+            out(f"{repo}: {path} exists but is not managed by fullsend; left alone")
+            continue
+        if action == preview.REMOVE:
+            out(f"{repo}: install would remove {path}; this fix-up deletes nothing")
+            continue
+        rendered[path] = preview.render_file(
+            path, rendered_config, present.get(path), manifest, repo, commit, tag
+        )
+    return rendered
+
+
+def _default_files(checkout, files, run):
+    """The default branch's bytes at each rendered path, None when absent."""
+    ref = _default_ref(checkout, run)
+    default = {}
+    for path in files:
+        result = run(["git", "-C", checkout, "show", f"{ref}:{path}"])
+        default[path] = result.stdout if result.returncode == 0 else None
+    return default
+
+
+def _default_ref(checkout, run):
+    for candidate in ("origin/HEAD", "origin/main", "main"):
+        result = run(
+            ["git", "-C", checkout, "rev-parse", "--verify", "--quiet", candidate]
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return candidate
+    raise CannotKeep(
+        f"{checkout} has no origin/HEAD, origin/main or main to compare with"
+    )
+
+
+def write_updates(checkout, files, changed, out=print):
+    """Write the changed rendered files into the checkout; delete nothing."""
+    written = []
+    for path in changed:
+        target = os.path.join(checkout, path)
+        try:
+            with open(target, encoding="utf-8") as handle:
+                if handle.read() == files[path]:
+                    continue
+        except FileNotFoundError:
+            pass
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(files[path])
+        out(f"{path}: applied the policy")
+        written.append(path)
+    return written
+
+
+def _default_runner(files):
+    """The runner the release compiles in, as the render shows it.
+
+    Every `runner_image:` slot in the release's callers is filled from
+    `config.DefaultGHRunner`, so the rendered value is that default. The
+    shim's `runs-on:` carries the same value; a template literal such as the
+    fork stub's `ubuntu-latest` does not.
+    """
+    values = {
+        match.group(3)
+        for text in files.values()
+        for line in text.splitlines()
+        if (match := RUNNER_LINE.match(line)) and match.group(2) == "runner_image"
+    }
+    if len(values) != 1:
+        raise CannotKeep(
+            "cannot tell the release's default runner from the render: "
+            f"{sorted(values) or 'no runner_image slot'}"
+        )
+    return values.pop()
+
+
+def _rewrite_runners(text, runner, default):
+    """Set every parameterised runner slot to `runner`; return the count."""
+    lines = []
+    slots = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\n")
+        match = RUNNER_LINE.match(body)
+        if match is None:
+            if RUNNER_BLOCK.match(body):
+                raise CannotKeep(f"cannot map runner slot {body.strip()!r}")
+            lines.append(line)
+            continue
+        indent, key, value = match.groups()
+        if value != default:
+            lines.append(line)
+            continue
+        lines.append(f"{indent}{key}: {runner}\n")
+        slots += 1
+    return "".join(lines), slots
+
+
+def _narrow_events(text, events):
+    """Keep only the declared events in the shim's top-level `on:` mapping."""
+    lines = text.splitlines(keepends=True)
+    start = next(
+        (index for index, line in enumerate(lines) if line.rstrip("\n") == ON_LINE),
+        None,
+    )
+    if start is None:
+        raise CannotKeep(f"cannot map {SHIM_PATH}: no top-level on: mapping")
+    end = start + 1
+    while end < len(lines) and (
+        not lines[end].strip() or lines[end].startswith((" ", "\t"))
+    ):
+        end += 1
+    segments = {}
+    order = []
+    current = None
+    for line in lines[start + 1:end]:
+        match = EVENT_LINE.match(line)
+        if match:
+            current = match.group(1)
+            order.append(current)
+            segments[current] = [line]
+        elif current is not None:
+            segments[current].append(line)
+    if not segments:
+        raise CannotKeep(f"cannot map {SHIM_PATH}: on: is not an event mapping")
+    missing = [event for event in events if event not in segments]
+    if missing:
+        raise CannotKeep(
+            "cannot map declared event(s) "
+            + ", ".join(missing)
+            + f": not in the release's {SHIM_PATH} on: mapping"
+        )
+    wanted = set(events)
+    kept = [lines[start]]
+    for event in order:
+        if event in wanted:
+            kept.extend(segments[event])
+    if end < len(lines) and kept[-1].strip():
+        kept.append("\n")
+    return "".join(lines[:start] + kept + lines[end:])
+
+
+def main(argv):
+    """Apply one repository's policy to an install checkout."""
+    parser = argparse.ArgumentParser(
+        description="Apply a manifest's shim-policy declaration after install."
+    )
+    parser.add_argument("manifest")
+    parser.add_argument("repo", help="owner/repo")
+    parser.add_argument("checkout", help="the branch fullsend repos install opened")
+    args = parser.parse_args(argv)
+    try:
+        decision, reason = keep_drift(args.manifest, args.repo, args.checkout)
+    except (CannotKeep, OSError) as exc:
+        print(f"problem: {exc}", file=sys.stderr)
+        return 2
+    print(f"keep-drift: repo={args.repo} decision={decision} reason={reason}")
+    return 0 if decision == "close" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
