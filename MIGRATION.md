@@ -106,6 +106,13 @@ breaks the repositories still using the org shim.
   per field, with a reason, in the `expected-drift.yaml` beside its manifest,
   and reviewed with that manifest — not by exempting the repository or the
   field anywhere else.
+- **Differences install cannot express are declared and enforced.** A
+  repository that keeps a different runner image, or a narrower shim `on:`
+  block, declares it in `shim-policy.yaml` beside its manifest.
+  `hack/check_shim_policy.py` keeps that declaration paired with
+  `expected-drift.yaml` in CI, and `hack/probes/keep-drift.sh` applies it after
+  install. See
+  [ADR 0001](docs/adr/0001-hold-declared-shim-differences.md).
 
 ## 6. Jira polling on `konflux-ci/konflux-ui`
 
