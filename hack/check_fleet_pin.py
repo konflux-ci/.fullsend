@@ -57,8 +57,10 @@ def manifest_ref(text):
         raise ValueError("does not parse as a manifest document")
     github = doc.get("github")
     ref = github.get("fullsend_ref") if isinstance(github, dict) else None
-    if not isinstance(ref, str) or not ref:
+    if not isinstance(ref, str) or not ref or ref == "none":
         raise ValueError("github.fullsend_ref is missing")
+    if not PIN_RE.match(ref):
+        raise ValueError(f"github.fullsend_ref contains invalid characters: {ref!r}")
     return ref
 
 
@@ -74,15 +76,22 @@ def check_agreement(manifests):
     counts = Counter(values.values())
     if not counts:
         return problems
-    # The most common value wins; a tie follows the first path in sorted order.
     most = max(counts.values())
-    tied = {ref for ref, count in counts.items() if count == most}
-    agreed = next(values[path] for path in sorted(values) if values[path] in tied)
-    for path, ref in values.items():
-        if ref != agreed:
+    leaders = [ref for ref, count in counts.items() if count == most]
+    if len(leaders) == 1:
+        agreed = leaders[0]
+        for path, ref in values.items():
+            if ref == agreed:
+                continue
             problems.append(
                 f"{path}: github.fullsend_ref {ref} is not the agreed {agreed}"
             )
+        return problems
+    # No value has a majority, so every manifest is in disagreement.
+    for path, ref in sorted(values.items()):
+        problems.append(
+            f"{path}: github.fullsend_ref {ref} is not shared by every manifest"
+        )
     return problems
 
 

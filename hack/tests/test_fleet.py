@@ -73,7 +73,11 @@ class ValidateTests(unittest.TestCase):
 
     def test_a_manifest_pinned_elsewhere_fails(self):
         verdict = fleet.judge_validate(
-            {"a.yaml": manifest(), "repos.yaml": manifest("v0.56.1")}
+            {
+                "a.yaml": manifest(),
+                "b.yaml": manifest(),
+                "repos.yaml": manifest("v0.56.1"),
+            }
         )
         self.assertEqual(verdict.exit_status, 1)
         self.assertIn("pin-agreement", verdict.text)
@@ -82,14 +86,22 @@ class ValidateTests(unittest.TestCase):
     def test_the_pin_rule_is_the_tools_not_the_wrappers(self):
         """Change the tool's rule and the wrapper's verdict changes with it."""
         failing = fleet.judge_validate(
-            {"a.yaml": manifest(), "repos.yaml": manifest("v0.56.1")}
+            {
+                "a.yaml": manifest(),
+                "b.yaml": manifest(),
+                "repos.yaml": manifest("v0.56.1"),
+            }
         )
         self.assertEqual(failing.exit_status, 1)
         with mock.patch.object(
             fleet.check_fleet_pin, "check_agreement", return_value=[]
         ):
             passing = fleet.judge_validate(
-                {"a.yaml": manifest(), "repos.yaml": manifest("v0.56.1")}
+                {
+                    "a.yaml": manifest(),
+                    "b.yaml": manifest(),
+                    "repos.yaml": manifest("v0.56.1"),
+                }
             )
         self.assertEqual(passing.exit_status, 0)
 

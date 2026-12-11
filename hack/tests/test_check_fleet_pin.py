@@ -56,7 +56,11 @@ class AgreementTests(unittest.TestCase):
 
     def test_one_manifest_that_differs_names_it_and_both_values(self):
         problems = cfp.check_agreement(
-            {"a.yaml": manifest(PIN), "b.yaml": manifest("v0.56.1")}
+            {
+                "a.yaml": manifest(PIN),
+                "b.yaml": manifest("v0.56.1"),
+                "c.yaml": manifest(PIN),
+            }
         )
         self.assertEqual(len(problems), 1)
         self.assertIn("b.yaml", problems[0])
@@ -77,11 +81,30 @@ class AgreementTests(unittest.TestCase):
                 "a.yaml": manifest(PIN),
                 "b.yaml": manifest("v0.56.1"),
                 "c.yaml": manifest("v0.55.0"),
+                "d.yaml": manifest(PIN),
             }
         )
         self.assertEqual(len(problems), 2)
         self.assertTrue(any("b.yaml" in problem for problem in problems))
         self.assertTrue(any("c.yaml" in problem for problem in problems))
+
+    def test_a_tie_reports_every_value_instead_of_electing_a_winner(self):
+        problems = cfp.check_agreement(
+            {
+                "a.yaml": manifest(PIN),
+                "b.yaml": manifest("v0.56.1"),
+                "c.yaml": manifest(PIN),
+                "d.yaml": manifest("v0.56.1"),
+            }
+        )
+        self.assertEqual(len(problems), 4)
+        for path in ("a.yaml", "b.yaml", "c.yaml", "d.yaml"):
+            self.assertTrue(any(path in problem for problem in problems))
+
+    def test_a_manifest_that_pins_none_is_rejected(self):
+        problems = cfp.check_agreement({"a.yaml": manifest("none")})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("missing", problems[0])
 
     def test_only_the_github_section_is_checked(self):
         text = (

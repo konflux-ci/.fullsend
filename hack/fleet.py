@@ -488,7 +488,7 @@ def expected_drift_map(manifest):
     }
 
 
-def manifest_ref(manifest):
+def read_manifest_ref(manifest):
     """The release ref this manifest pins, or CannotRun when it names none."""
     try:
         return check_fleet_pin.manifest_ref(read_text(manifest))
@@ -580,7 +580,7 @@ def read_git_revision(revision, run):
 
 def status_payload(manifest, run, out=print, token=None):
     """The pinned CLI's `repos status --json`; None when the probe guard stops."""
-    build = ensure_build(manifest_ref(manifest), manifest, run, out)
+    build = ensure_build(read_manifest_ref(manifest), manifest, run, out)
     if probe_guard(build.revision, out):
         return None
     env = dict(os.environ, GH_TOKEN=token) if token else None
@@ -604,13 +604,8 @@ def status_payload(manifest, run, out=print, token=None):
 
 
 def live_status(manifest, run, operator, out):
-    """Authenticate, check the manifest's ref, and return `(status, payload)`."""
+    """Authenticate and return `(exit_status, payload)` for one manifest."""
     token = authenticate(run, operator, out)
-    try:
-        manifest_ref(manifest)
-    except CannotRun as exc:
-        out(f"problem: {exc}")
-        return EXIT_CANNOT_CHECK, None
     try:
         payload = status_payload(manifest, run, out, token)
     except (CannotRun, ValueError) as exc:
@@ -626,10 +621,9 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         manifest_paths = all_manifests()
     if not manifest_paths:
         raise CannotRun("no manifest given and none found under manifests/")
-    manifest_paths = [os.path.realpath(path) for path in manifest_paths]
-    paths = sorted(
-        {os.path.realpath(path) for path in all_manifests() + list(manifest_paths)}
-    )
+    named = {os.path.realpath(path) for path in manifest_paths}
+    paths = sorted(named | {os.path.realpath(path) for path in all_manifests()})
+    manifest_paths = sorted(named)
     texts = {path: read_text(path) for path in paths}
     refs = []
     for path in paths:
@@ -843,7 +837,7 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         out(f"problem: {checkout} is not a directory")
         return EXIT_CANNOT_CHECK
     try:
-        tag = manifest_ref(manifest)
+        tag = read_manifest_ref(manifest)
         build = ensure_build(tag, manifest, run, out)
         image = resolve_sandbox_image(build.source)
         pairs = harnesses_with_base(checkout)
@@ -1157,7 +1151,16 @@ def cmd_bump_review(
 ):
     token = authenticate(run, operator, out)
     try:
-        changed = git(run, "diff", "--name-only", from_ref, to_ref, "--", "manifests")
+        changed = git(
+            run,
+            "diff",
+            "--name-only",
+            "--diff-filter=d",
+            from_ref,
+            to_ref,
+            "--",
+            "manifests",
+        )
         if changed.returncode != EXIT_PASS:
             raise CannotRun(f"cannot list the changed manifests: {changed.stderr.strip()}")
         head_manifests = sorted(
@@ -1372,7 +1375,7 @@ def cmd_apply(
     token = authenticate(run, operator, out)
     try:
         absolute, _ = repo_relative(manifest)
-        pin = manifest_ref(manifest)
+        pin = read_manifest_ref(manifest)
         build = ensure_build(pin, manifest, run, out)
     except CannotRun as exc:
         out(f"problem: {exc}")
