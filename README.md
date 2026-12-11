@@ -13,7 +13,8 @@ manifest edit here, reviewed as a pull request.
 
 | Path | What it holds |
 |---|---|
-| `manifests/konflux-ci/repos.yaml` | Declared repositories for the org. The only place fleet configuration is edited. |
+| `manifests/konflux-ci/<team>/repos.yaml` | The repositories one team owns. A team edits its own file; no repository may be declared in two manifests. |
+| `manifests/konflux-ci/repos.yaml` | The fleet staging ground: repositories no team owns yet, and ones whose owner is still being settled. |
 | `manifests/konflux-ci/expected-drift.yaml` | Drift this manifest's reviewer has declared structural, per repository and field with a reason; one sits beside each manifest. A field not named here is reported normally. |
 | `fullsend.pin` | The fleet pin: one release tag, and the only version any CI job uses. |
 | `hack/build-fullsend.sh` | Builds the `fullsend` CLI and `validate-manifest` once from `fullsend.pin` (`--pin`), or from a manifest for the preview probes. |
@@ -63,8 +64,9 @@ Until apply lands (KFLUXDP-1462), convergence is manual:
 
 1. Merge the manifest pull request. Only shape and uniqueness are checked, so a
    merge does not mean the fleet matches the manifest.
-2. Run `fullsend repos install -f manifests/konflux-ci/repos.yaml` locally, with
-   a token that can write the targets, then `repos status` to confirm.
+2. Run `fullsend repos install -f <the manifest that declares the repositories
+   you changed>` locally, with a token that can write the targets, then
+   `repos status -f <the same manifest>` to confirm.
 3. Scaffold changes arrive as pull requests in each managed repository and take
    effect when those merge.
 
