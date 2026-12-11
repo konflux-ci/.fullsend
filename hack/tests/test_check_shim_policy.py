@@ -118,6 +118,13 @@ class CheckShimPolicyTests(unittest.TestCase):
             problems,
         )
 
+    def test_an_unparseable_expected_drift_file_is_reported(self):
+        problems = check_shim_policy.check(MANIFEST, POLICY, "repos: [\n")
+        self.assertTrue(
+            any("expected-drift file does not parse" in problem for problem in problems),
+            problems,
+        )
+
     def test_a_declaration_for_another_field_does_not_cover_the_shim(self):
         expected = EXPECTED.replace(
             ".github/workflows/fullsend.yaml", ".fullsend/config.yaml"

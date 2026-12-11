@@ -78,7 +78,6 @@ BUILD_ROOT = _default_build_root()
 TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
 KEEP_DRIFT = os.path.join(HACK, "probes", "keep-drift.sh")
-KEEP_DRIFT_IMPLEMENTED = True
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
 SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
 SANDBOX_IMAGE_RE = re.compile(
@@ -666,7 +665,7 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
     for path in manifest_paths:
         if sidecar(path) is not None:
             expected[path] = read_text(sidecar(path))
-        policy = os.path.join(os.path.dirname(path), "shim-policy.yaml")
+        policy = os.path.join(os.path.dirname(path), check_shim_policy.POLICY_FILE)
         if os.path.exists(policy):
             policies[path] = read_text(policy)
     checks = []
@@ -1305,8 +1304,8 @@ def cmd_bump_review(
 
 
 def kept_drift_ready():
-    """True when the fix-up is implemented and its operator script is present."""
-    return KEEP_DRIFT_IMPLEMENTED and os.path.isfile(KEEP_DRIFT)
+    """True when the fix-up's operator script is present."""
+    return os.path.isfile(KEEP_DRIFT)
 
 
 def kept_drift(manifest, repo, checkout, run=run_command, out=print):
@@ -1333,7 +1332,7 @@ def cmd_converge(
     if not os.path.isfile(REWRITER):
         pending.append("KFLUXDP-1482 (the pin rewriter)")
     if not kept_drift_ready():
-        pending.append("KFLUXDP-1479 (the kept-drift decision)")
+        pending.append("the kept-drift fix-up (hack/probes/keep-drift.sh missing)")
     if pending:
         out("converge is not available yet: it depends on " + ", ".join(pending))
         return EXIT_CANNOT_CHECK

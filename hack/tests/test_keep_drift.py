@@ -146,6 +146,12 @@ on:
         self.assertIn("startsWith(github.event.comment.body, '/fs-')", files[SHIM])
         self.assertEqual(changed, [SHIM])
 
+    def test_the_release_events_a_policy_excludes_are_named(self):
+        self.assertEqual(
+            keep_drift.undeclared_events(SHIM_TEXT, ("issue_comment",)),
+            ("issues", "pull_request", "pull_request_review"),
+        )
+
     def test_events_keep_the_managed_preamble(self):
         entry = keep_drift.PolicyEntry(
             "konflux-ci/image-controller", events=("issue_comment",)
@@ -254,6 +260,20 @@ class KeepDriftTests(unittest.TestCase):
             )
             self.assertTrue(os.path.exists(os.path.join(checkout, FORK)))
             self.assertIn(SHIM, out.getvalue())
+
+    def test_a_release_event_the_policy_excludes_is_reported(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            out = io.StringIO()
+            keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                self.checkout(root),
+                render=lambda manifest, repo, checkout: {SHIM: SHIM_TEXT},
+                defaults=lambda checkout, files: dict(files),
+                out=out.write,
+            )
+            self.assertIn("release event issues is not declared", out.getvalue())
 
     def test_an_equal_kept_render_delivers_nothing(self):
         with tempfile.TemporaryDirectory() as root:

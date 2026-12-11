@@ -115,7 +115,8 @@ def check(manifest_text, policy_text, expected_text):
                             f"project {name} is not declared in the manifest beside it"
                         )
                     problems.extend(_entry_problems(entry, name))
-    declarations = _declarations(expected_text)
+    declarations, declaration_problems = _declarations(expected_text)
+    problems.extend(declaration_problems)
     for name in names:
         if SHIM_PATH not in declarations.get(name, ()):
             problems.append(
@@ -166,14 +167,16 @@ def _entry_problems(entry, name):
 
 
 def _declarations(text):
-    """Repository name -> the drift fields an expected-drift file declares."""
+    """Repository name -> drift fields, plus the problems reading the file."""
     if text is None:
-        return {}
+        return {}, []
     try:
-        doc = yaml.safe_load(text) or {}
-    except yaml.YAMLError:
-        return {}
-    repos = doc.get("repos") if isinstance(doc, dict) else None
+        doc = yaml.load(text, Loader=_PolicyLoader)
+    except yaml.YAMLError as exc:
+        return {}, [f"the expected-drift file does not parse as YAML: {exc}"]
+    if not isinstance(doc, dict):
+        return {}, ["the expected-drift file is not a YAML mapping"]
+    repos = doc.get("repos")
     found = {}
     for entry in repos if isinstance(repos, list) else []:
         if not isinstance(entry, dict):
@@ -185,7 +188,7 @@ def _declarations(text):
         found[name] = {
             item.get("field") for item in fields if isinstance(item, dict)
         }
-    return found
+    return found, []
 
 
 def main(argv):

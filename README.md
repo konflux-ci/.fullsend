@@ -16,17 +16,20 @@ manifest edit here, reviewed as a pull request.
 | `manifests/konflux-ci/<team>/repos.yaml` | The repositories one team owns. A team edits its own file; no repository may be declared in two manifests. |
 | `manifests/konflux-ci/repos.yaml` | The fleet staging ground: repositories no team owns yet, and ones whose owner is still being settled. |
 | `manifests/konflux-ci/expected-drift.yaml` | Drift this manifest's reviewer has declared structural, per repository and field with a reason; one sits beside each manifest. A field not named here is reported normally. |
+| `manifests/konflux-ci/<team>/shim-policy.yaml` | The runner image and shim events a repository keeps where fullsend cannot express them yet, declared beside the manifest that owns it. Read by the fix-up; each entry is paired with an `expected-drift.yaml` declaration for the shim. |
 | `fullsend.pin` | The fleet pin: one release tag, and the only version any CI job uses. |
 | `hack/build-fullsend.sh` | Builds the `fullsend` CLI and `validate-manifest` once from `fullsend.pin` (`--pin`), or from a manifest for the preview probes. |
 | `hack/check_fleet_pin.py` | Fails a manifest whose `github.fullsend_ref` differs from the pin, and a reusable-workflow reference whose rendered `# vX.Y.Z` comment or ref does not match it. |
 | `hack/check_expected_drift.py` | Checks the `expected-drift.yaml` beside a manifest: only concrete projects that manifest declares, each field once per project, every field with a reason. Exit 0 clean, 1 problems, 2 could not check. |
+| `hack/check_shim_policy.py` | Checks the `shim-policy.yaml` beside a manifest: only concrete repositories that manifest declares, one runner label, real workflow events, and the pair invariant with `expected-drift.yaml`. Exit 0 clean, 1 problems, 2 could not check. |
 | `hack/check_status.py` | Classifies one manifest change against a `repos status --json` payload: drift is judged per entry; repaired fields, and fields the classification function is given from a reviewed `expected-drift.yaml`, are reported rather than blocking; and an input it cannot judge exits 2. The job that supplies the payload is KFLUXDP-1472. |
 | `hack/drift_report.py` | Decides the nightly drift issues for one manifest: one record per repository (`open`, `update`, `reopen`, `close`, `none`) plus the stable issue body, from a `repos status --json` payload and the existing issues. The decision function closes an open issue when drift is made only of fields a reviewed `expected-drift.yaml` declares, and lists only the undeclared fields in a mixed report. The job that acts on the records is KFLUXDP-1474. |
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
+| `hack/keep_drift.py` | Renders the managed set from the pin and applies a `shim-policy.yaml` entry after install: parameterised runner slots take `runs_on`, and the shim's `on:` keeps the declared events with the release's `types:`. Writes only the files the policy changed; deletes nothing. |
 | `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
-| `.github/workflows/manifest-check.yml` | `fleet-pin` builds the CLI once from the pin; `manifest-overlap` and `validate-manifest (<manifest>)` run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
+| `.github/workflows/manifest-check.yml` | `fleet-pin` builds the CLI once from the pin; `manifest-overlap` and `validate-manifest (<manifest>)` — which also checks that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
 ## What runs, and when
@@ -39,14 +42,17 @@ manifest edit here, reviewed as a pull request.
 - `manifest-overlap` rejects a repository declared in two manifests.
 - `validate-manifest` fails a manifest whose `github.fullsend_ref` differs from
   the pin (naming both values) and then parses it with the shared validator.
+  The same job checks the manifest's `expected-drift.yaml` and
+  `shim-policy.yaml`, including the rule that the two must name the same
+  repositories for the shim.
 - `fleet-pin` also checks the rendered `# vX.Y.Z` comment on every reusable
   workflow reference in `.github/` against the pin, so a hand-edited ref that no
   longer matches its tag fails.
 - All of it is rolled up into `manifests-checked`, which is the name to require:
   the matrix gives each manifest its own `validate-manifest (...)` check, so
   requiring those by name would leave a manifest added later unrequired.
-- **Nothing else yet.** There is no drift check, no nightly job and no apply
-  workflow in this repository.
+- **Nothing else yet.** There is no live drift check against a repository, no
+  nightly job and no apply workflow in this repository.
 
 ## Not here yet
 

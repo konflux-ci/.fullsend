@@ -38,8 +38,8 @@ def run_command(command, **kwargs):
     return subprocess.run(command, capture_output=True, text=True, **kwargs)
 
 
-SHIM_PATH = ".github/workflows/fullsend.yaml"
-POLICY_FILE = "shim-policy.yaml"
+SHIM_PATH = check_shim_policy.SHIM_PATH
+POLICY_FILE = check_shim_policy.POLICY_FILE
 
 RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
 RUNNER_BLOCK = re.compile(r"^\s*(?:runner_image|runs-on):\s*$")
@@ -150,6 +150,9 @@ def keep_drift(
         raise CannotKeep(str(exc.code)) from None
     except (OSError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(str(exc)) from exc
+    if entry is not None and entry.events and SHIM_PATH in rendered:
+        for event in undeclared_events(rendered[SHIM_PATH], entry.events):
+            out(f"{SHIM_PATH}: release event {event} is not declared; dropped")
     files, changed = apply_policy(rendered, entry)
     try:
         default = (
@@ -304,8 +307,8 @@ def _rewrite_runners(text, runner, default):
     return "".join(lines), slots
 
 
-def _narrow_events(text, events):
-    """Keep only the declared events in the shim's top-level `on:` mapping."""
+def _on_segments(text):
+    """The shim's top-level `on:` lines, split into one segment per event."""
     lines = text.splitlines(keepends=True)
     start = next(
         (index for index, line in enumerate(lines) if line.rstrip("\n") == ON_LINE),
@@ -331,6 +334,19 @@ def _narrow_events(text, events):
             segments[current].append(line)
     if not segments:
         raise CannotKeep(f"cannot map {SHIM_PATH}: on: is not an event mapping")
+    return lines, start, end, segments, order
+
+
+def undeclared_events(text, events):
+    """The release's shim events a policy does not keep, in release order."""
+    _, _, _, _, order = _on_segments(text)
+    wanted = set(events)
+    return tuple(event for event in order if event not in wanted)
+
+
+def _narrow_events(text, events):
+    """Keep only the declared events in the shim's top-level `on:` mapping."""
+    lines, start, end, segments, order = _on_segments(text)
     missing = [event for event in events if event not in segments]
     if missing:
         raise CannotKeep(
@@ -363,7 +379,7 @@ def main(argv):
         print(f"problem: {exc}", file=sys.stderr)
         return 2
     print(f"keep-drift: repo={args.repo} decision={decision} reason={reason}")
-    return 0 if decision == "close" else 1
+    return 0
 
 
 if __name__ == "__main__":

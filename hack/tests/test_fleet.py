@@ -273,7 +273,6 @@ class LocalFixture(unittest.TestCase):
             fleet.REWRITER,
             fleet.kept_drift_ready,
             fleet.kept_drift,
-            fleet.KEEP_DRIFT_IMPLEMENTED,
         )
         self.addCleanup(self.restore)
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
@@ -333,7 +332,6 @@ class LocalFixture(unittest.TestCase):
             rewriter,
             drift_ready,
             drift,
-            drift_implemented,
         ) = self.saved
         if fullsend_src is None:
             os.environ.pop("FULLSEND_SRC", None)
@@ -346,7 +344,6 @@ class LocalFixture(unittest.TestCase):
         fleet.REWRITER = rewriter
         fleet.kept_drift_ready = drift_ready
         fleet.kept_drift = drift
-        fleet.KEEP_DRIFT_IMPLEMENTED = drift_implemented
 
     def run_fake(self, responses, calls=None, identity_seen=None):
         calls = [] if calls is None else calls
@@ -920,7 +917,6 @@ class ConvergeTests(LocalFixture):
 
     def ready(self, calls, decision=None):
         rewriter = self.fake_rewriter()
-        fleet.KEEP_DRIFT_IMPLEMENTED = True
         fleet.kept_drift_ready = lambda: True
         decision = decision or fleet.Decision(
             fleet.DECISION_CLOSE, "nothing-to-deliver"
@@ -949,9 +945,8 @@ class ConvergeTests(LocalFixture):
         self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
 
-    def test_converge_refuses_until_the_kept_drift_decision_lands(self):
+    def test_converge_refuses_until_the_kept_drift_fix_up_is_present(self):
         self.fake_rewriter()
-        fleet.KEEP_DRIFT_IMPLEMENTED = False
         fleet.kept_drift_ready = lambda: False
         calls = []
         out = io.StringIO()
@@ -963,7 +958,8 @@ class ConvergeTests(LocalFixture):
                 run=self.run_fake([], calls),
             )
         self.assertEqual(code, 2, out.getvalue())
-        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertIn("keep-drift.sh missing", out.getvalue())
+        self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
 
     def test_converge_orders_install_pins_and_the_decision(self):

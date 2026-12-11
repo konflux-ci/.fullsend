@@ -86,9 +86,11 @@ not copied from the repository.
    from the pin through `fullsend_ownership` and the preview engine, applies
    the declaration, writes back only the files the policy changed, prints
    them, and deletes nothing. A repository with no policy entry is left alone.
-   A slot or event the render cannot map is exit 2. The fix-up also replaces a
-   hand-merged dispatch `if:` with the release's expression, because it writes
-   the release's shim; it never preserves a hand-edited one.
+   A slot or event the render cannot map is exit 2. A release event the
+   declaration excludes is named in the output before it is dropped, so a
+   release that adds a trigger does not lose it silently. The fix-up also
+   replaces a hand-merged dispatch `if:` with the release's expression,
+   because it writes the release's shim; it never preserves a hand-edited one.
 5. **`expected-drift.yaml` declares the resulting difference**, so the gate and
    the nightly report treat it as structural rather than as a defect.
 6. **Ask upstream for the fields** — a per-entry runner and an event selection
@@ -152,15 +154,17 @@ Failure modes this table exists to prevent:
 - `hack/check_shim_policy.py` runs in the `validate-manifest` matrix beside
   `hack/check_expected_drift.py --manifest` for every manifest, and the local
   driver's `validate` runs the same check.
-- Applying the policies to the v0.57.1 render was compared with the seven
-  repositories' default branches. `konflux-clamav` matched byte-for-byte;
+- Applying the policies to the v0.57.1 render was compared with the six
+  repositories' default branches (seven row entries; `build-service` is in both
+  lists). `konflux-clamav` matched byte-for-byte;
   `image-rbac-proxy` and `integration-service` differed only in
   `runner_image:`; `release-service` also differed in its `uses:` ref because
   it currently carries v0.58.0; the three comment-only repositories differed in
   the release's dispatch expression, not in their `on:` block.
-- The release's normalized dispatch expression is the v0.57.1 shim's:
-  `github.event_name != 'pull_request'` plus
-  `github.event.pull_request.head.repo.id == github.repository_id`. The
+- The release's normalized dispatch expression is the v0.57.1 shim's: the
+  `pull_request_target` test becomes `pull_request`, the same-repo clause
+  `github.event.pull_request.head.repo.id == github.repository_id` is added,
+  and the `fullsend/scaffold-install` and `/fs-` clauses are kept. The
   hand-merged expression used `pull_request_target` and omitted the same-repo
   clause.
 - Narrowing `on:` to `issue_comment` leaves no bot filter in the shim's

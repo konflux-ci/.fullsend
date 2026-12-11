@@ -236,7 +236,8 @@ or merges; the caller merges or closes.
 `shim-policy.yaml` declaration to the install branch: the runner slots the
 release parameterises take `runs_on`, and the shim's `on:` keeps only the
 declared `events` with the release's `types:`. It renders from the pin, writes
-only the files the policy changed, prints them, and deletes nothing.
+only the files the policy changed, prints them, and deletes nothing. A release
+event the declaration excludes is named before it is dropped.
 
 Its verdict compares the kept render with the default branch. Equal means
 **"nothing to deliver, close the pull request"**, and it writes nothing. A
