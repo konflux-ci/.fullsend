@@ -1,0 +1,26 @@
+# Expected drift: fields a reviewer has declared structural for a repository,
+# each with the reason. Checked against repos.yaml beside it; a drift field not
+# named here is reported normally.
+version: 1
+repos:
+    - name: konflux-ci/image-rbac-proxy
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: >-
+              Runner is ubuntu-26.04; declared in shim-policy.yaml and enforced
+              after install. The field covers the whole shim, so it also
+              forgives a stale uses: ref there.
+    - name: konflux-ci/integration-service
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: >-
+              Runner is ubuntu-26.04; declared in shim-policy.yaml and enforced
+              after install. The field covers the whole shim, so it also
+              forgives a stale uses: ref there.
+    - name: konflux-ci/konflux-clamav
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: >-
+              Runner is ubuntu-26.04; declared in shim-policy.yaml and enforced
+              after install. The field covers the whole shim, so it also
+              forgives a stale uses: ref there.

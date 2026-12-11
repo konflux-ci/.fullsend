@@ -1,0 +1,13 @@
+# Differences these repositories keep from the render that fullsend cannot
+# express yet: the runner image is compiled in and the shim's event list is
+# template-owned. Read only by hack/keep_drift.py after install; every entry
+# needs a matching expected-drift.yaml declaration for the shim.
+version: 1
+repos:
+    - name: konflux-ci/build-service
+      runs_on: ubuntu-26.04
+      events: [issue_comment]
+    - name: konflux-ci/image-controller
+      events: [issue_comment]
+    - name: konflux-ci/konflux-build-cli
+      events: [issue_comment]
