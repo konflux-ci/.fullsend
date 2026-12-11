@@ -3,6 +3,8 @@
 #
 #   build-fullsend.sh OUTPUT_DIRECTORY MANIFEST      # manifest mode
 #   build-fullsend.sh --pin OUTPUT_DIRECTORY PIN     # fleet pin mode
+#   build-fullsend.sh --pin --source-checkout DIR OUTPUT_DIRECTORY PIN
+#                                                    # keep the checkout at DIR
 #
 # Manifest mode reads github.fullsend_ref from MANIFEST; the preview probes
 # still use it to render one manifest before a PR exists. Pin mode reads the
@@ -11,15 +13,23 @@
 # resolve fails here instead of after 56 repos have been compared.
 set -euo pipefail
 
+usage="usage: build-fullsend.sh [--pin] [--source-checkout DIR] OUTPUT_DIRECTORY MANIFEST|PIN_FILE"
+
 pin_mode=false
 if [[ "${1:-}" == "--pin" ]]; then
   pin_mode=true
   shift
 fi
 
+keep_source=
+if [[ "${1:-}" == "--source-checkout" ]]; then
+  keep_source=${2:?$usage}
+  shift 2
+fi
+
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-destination=${1:?usage: build-fullsend.sh [--pin] OUTPUT_DIRECTORY MANIFEST|PIN_FILE}
-source=${2:?usage: build-fullsend.sh [--pin] OUTPUT_DIRECTORY MANIFEST|PIN_FILE}
+destination=${1:?$usage}
+source=${2:?$usage}
 source_file=$source
 [[ $source_file == /* ]] || source_file="$root/$source"
 upstream=https://github.com/fullsend-ai/fullsend.git
@@ -83,3 +93,19 @@ cp -R "$root/hack/manifest-validator" "$source_dir/cmd/fleet-manifest-validate"
   go build -o "$destination/validate-manifest" ./cmd/fleet-manifest-validate
 )
 echo "Built installer and validator from $revision (fullsend ref=$fullsend_ref)"
+if [[ -n $keep_source ]]; then
+  keep_source_parent=$(cd "$(dirname "$keep_source")" 2>/dev/null && pwd) ||
+    fail "the parent of --source-checkout does not exist: $keep_source"
+  keep_source="$keep_source_parent/$(basename "$keep_source")"
+  case "$keep_source" in
+    "$destination"/*) ;;
+    *) fail "--source-checkout must be under $destination: $keep_source" ;;
+  esac
+  [[ ! -e $keep_source ]] ||
+    fail "--source-checkout already exists: $keep_source"
+  mv "$source_dir" "$keep_source"
+  # The shallow fetch keeps the tag in FETCH_HEAD only; the preview resolves
+  # the tag in FULLSEND_SRC, so record it in the kept checkout.
+  git -C "$keep_source" update-ref "refs/tags/$fullsend_ref" "$revision"
+  echo "Kept the pinned checkout at $keep_source"
+fi

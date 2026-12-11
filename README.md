@@ -25,6 +25,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
+| `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
 | `.github/workflows/manifest-check.yml` | `fleet-pin` builds the CLI once from the pin; `manifest-overlap` and `validate-manifest (<manifest>)` run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
@@ -60,6 +61,12 @@ is committed today:
 | Bump automation with release notes | KFLUXDP-1465 |
 
 ## Converging a change
+
+To run the loop locally — `validate`, `status`, `plan`, `apply`, `drift`,
+`bump-review`, `pins`, `converge` — use the skill at
+[`skills/fullsend-fleet/SKILL.md`](skills/fullsend-fleet/SKILL.md). It wraps
+the `hack/` tools with your own token and gives the verdicts CI would. It does
+not replace the pull-request gate or the nightly report.
 
 Until apply lands (KFLUXDP-1462), convergence is manual:
 

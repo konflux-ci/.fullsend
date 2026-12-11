@@ -1,0 +1,1547 @@
+"""Tests for the shared local/CI driver, hack/fleet.py.
+
+Two seams per command: the entry point (does the file and process I/O) and the
+delegation function it calls (text in, verdict and exit status out, no I/O).
+The delegation tests patch a rule inside a hack/ tool and expect the wrapper's
+verdict to move with it, so a copied rule fails them.
+"""
+
+import importlib.util
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(HACK)
+_spec = importlib.util.spec_from_file_location(
+    "fleet", os.path.join(HACK, "fleet.py")
+)
+fleet = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fleet)
+
+PIN = "v0.57.1\n"
+NAME = "konflux-ci/x"
+RELATIVE = "manifests/konflux-ci/repos.yaml"
+
+
+def manifest(ref="v0.57.1", runner_tags=None, tracker_repo=NAME, roles=None):
+    config = {
+        "version": "1",
+        "tracker": {"github": {"allowed_targets": {"repos": [tracker_repo]}}},
+    }
+    if roles is not None:
+        config["roles"] = list(roles)
+    github = {
+        "mint_url": "https://mint.fullsend.sh",
+        "fullsend_ref": ref,
+        "repos": [{"name": NAME, "config": config}],
+    }
+    if runner_tags is not None:
+        github["runner_tags"] = runner_tags
+    return json.dumps({"version": 1, "github": github})
+
+
+def payload(fields=(), installed=True, name=NAME):
+    owner, repo = name.split("/", 1)
+    return json.dumps(
+        {
+            "repos": [
+                {
+                    "owner": owner,
+                    "repo": repo,
+                    "forge": "github",
+                    "installed": installed,
+                    "drifts": [
+                        {"field": field, "expected": "a", "actual": "b"}
+                        for field in fields
+                    ],
+                }
+            ]
+        }
+    )
+
+
+class ValidateTests(unittest.TestCase):
+    def test_a_manifest_matching_the_pin_and_its_checks_passes(self):
+        verdict = fleet.judge_validate(PIN, {"repos.yaml": manifest()})
+        self.assertEqual(verdict.exit_status, 0)
+        self.assertIn("verdict: pass", verdict.text)
+
+    def test_a_manifest_pinned_elsewhere_fails(self):
+        verdict = fleet.judge_validate(PIN, {"repos.yaml": manifest("v0.56.1")})
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("is not the fleet pin", verdict.text)
+
+    def test_the_pin_rule_is_the_tools_not_the_wrappers(self):
+        """Change the tool's rule and the wrapper's verdict changes with it."""
+        failing = fleet.judge_validate(PIN, {"repos.yaml": manifest("v0.56.1")})
+        self.assertEqual(failing.exit_status, 1)
+        with mock.patch.object(
+            fleet.check_fleet_pin, "check_manifest_text", return_value=[]
+        ):
+            passing = fleet.judge_validate(PIN, {"repos.yaml": manifest("v0.56.1")})
+        self.assertEqual(passing.exit_status, 0)
+
+    def test_a_failing_expected_drift_file_fails(self):
+        text = "repos:\n  - name: konflux-ci/not-declared\n"
+        verdict = fleet.judge_validate(
+            PIN, {"repos.yaml": manifest()}, {"repos.yaml": text}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("not declared", verdict.text)
+
+    def test_a_failing_cli_check_fails(self):
+        verdict = fleet.judge_validate(
+            PIN, {"repos.yaml": manifest()}, cli_checks=[("overlap", 1, "FAIL x")]
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("FAIL x", verdict.text)
+
+
+class StatusTests(unittest.TestCase):
+    def test_drift_on_a_repaired_field_while_it_changes_passes(self):
+        verdict = fleet.judge_status(
+            manifest(runner_tags=["self-hosted"]),
+            manifest(runner_tags=["ubuntu-latest"]),
+            payload(["runner_tags"]),
+        )
+        self.assertEqual(verdict.exit_status, 0, verdict.text)
+        self.assertIn("verdict: pass", verdict.text)
+
+    def test_the_repaired_field_rule_is_the_tools_not_the_wrappers(self):
+        """Empty the tool's repaired-field list and the same change now fails."""
+        with mock.patch.object(fleet.check_status, "REPAIRED_FIELDS", ()):
+            verdict = fleet.judge_status(
+                manifest(runner_tags=["self-hosted"]),
+                manifest(runner_tags=["ubuntu-latest"]),
+                payload(["runner_tags"]),
+            )
+        self.assertEqual(verdict.exit_status, 1, verdict.text)
+        self.assertIn("verdict: fail", verdict.text)
+
+    def test_drift_on_an_unchanged_declaration_passes(self):
+        verdict = fleet.judge_status(manifest(), manifest(), payload(["roles"]))
+        self.assertEqual(verdict.exit_status, 0, verdict.text)
+
+    def test_a_declared_field_does_not_block_when_the_sidecar_is_passed(self):
+        head = manifest(roles=["fullsend", "coder"])
+        base = manifest(roles=["fullsend"])
+        blocked = fleet.judge_status(head, base, payload(["roles"]))
+        self.assertEqual(blocked.exit_status, 1, blocked.text)
+        declared = fleet.judge_status(
+            head, base, payload(["roles"]), {NAME: ["roles"]}
+        )
+        self.assertEqual(declared.exit_status, 0, declared.text)
+        self.assertIn("declared expected", declared.text)
+
+
+class PlanTests(unittest.TestCase):
+    def plan(self, base, head):
+        return fleet.judge_plan(
+            {RELATIVE: json.loads(base)},
+            {RELATIVE: json.loads(head)},
+        )
+
+    def test_the_plan_comes_from_build_plan(self):
+        head = manifest("v0.57.1", tracker_repo="konflux-ci/y")
+        verdict = self.plan(manifest(), head)
+        body = json.loads(verdict.text)
+        self.assertEqual(verdict.exit_status, 0)
+        self.assertEqual(body["repositories"][0]["change"], "updated")
+
+    def test_the_repaired_field_rule_is_the_tools_not_the_wrappers(self):
+        base = manifest()
+        head = manifest(tracker_repo="konflux-ci/y")
+        repaired = json.loads(self.plan(base, head).text)
+        self.assertTrue(repaired["repositories"][0]["repaired_only"])
+        with mock.patch.object(fleet.plan_apply, "REPAIRED_FIELDS", ()):
+            unchecked = json.loads(self.plan(base, head).text)
+        self.assertFalse(unchecked["repositories"][0]["repaired_only"])
+
+
+class DriftTests(unittest.TestCase):
+    def test_a_drifted_repo_opens_an_issue(self):
+        verdict = fleet.judge_drift(manifest(), payload(["roles"]), "local", [], None)
+        records = json.loads(verdict.text)["records"]
+        self.assertEqual(verdict.exit_status, 0)
+        self.assertEqual(records[0]["action"], "open")
+
+    def test_a_duplicate_key_in_expected_drift_stops_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = os.path.join(tmp, "repos.yaml")
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                handle.write(manifest())
+            sidecar = os.path.join(tmp, "expected-drift.yaml")
+            with open(sidecar, "w", encoding="utf-8") as handle:
+                handle.write("version: 1\nrepos: []\nrepos: []\n")
+            with self.assertRaises(fleet.CannotRun):
+                fleet.expected_drift_map(manifest_path)
+
+    def test_the_title_rule_is_the_tools_not_the_wrappers(self):
+        with mock.patch.object(fleet.drift_report, "TITLE_PREFIX", "changed: "):
+            verdict = fleet.judge_drift(
+                manifest(), payload(["roles"]), "local", [], None
+            )
+        self.assertEqual(
+            json.loads(verdict.text)["records"][0]["title"], "changed: konflux-ci/x"
+        )
+
+
+class ApplyGuardTests(unittest.TestCase):
+    def test_a_dirty_manifest_is_refused(self):
+        verdict = fleet.judge_apply(dirty=True)
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("dirty", verdict.text)
+
+    def test_a_clean_manifest_is_allowed(self):
+        self.assertEqual(fleet.judge_apply(dirty=False).exit_status, 0)
+
+    def test_the_install_commands_select_one_repo_when_given(self):
+        dry, install = fleet.install_commands(
+            "/b/fullsend", "m.yaml", "konflux-ci/x"
+        )
+        for command in (dry, install):
+            self.assertIn("konflux-ci/x", command)
+
+    def test_the_install_commands_never_pass_direct(self):
+        dry, install = fleet.install_commands("/b/fullsend", "m.yaml")
+        self.assertIn("--dry-run", dry)
+        self.assertNotIn("--dry-run", install)
+        for command in (dry, install):
+            self.assertNotIn("--direct", command)
+            self.assertIn("install", command)
+
+    def test_a_probe_build_for_another_pin_is_refused(self):
+        verdict = fleet.judge_probe("abc", "def")
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("hack/probes/build.sh", verdict.text)
+
+    def test_a_matching_probe_build_is_allowed(self):
+        self.assertEqual(fleet.judge_probe("abc", "abc").exit_status, 0)
+
+    def test_a_manifest_pin_that_disagrees_stops(self):
+        verdict = fleet.judge_manifest_pin(PIN, manifest("v0.56.1"))
+        self.assertEqual(verdict.exit_status, 2)
+        self.assertIn("v0.56.1", verdict.text)
+
+
+class Result:
+    def __init__(self, code=0, out="", err=""):
+        self.returncode = code
+        self.stdout = out
+        self.stderr = err
+
+
+class LocalFixture(unittest.TestCase):
+    """A private temp pin and prebuilt pinned CLI; no test reaches the network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.saved = (
+            fleet.BUILD_ROOT,
+            fleet.PIN_FILE,
+            fleet.TMP_PROBE_RECORD,
+            fleet.ROOT,
+            fleet.HACK,
+            os.environ.get("FULLSEND_SRC"),
+            os.environ.get("GITHUB_ENV"),
+            fleet.REWRITER,
+            fleet.kept_drift_ready,
+            fleet.kept_drift,
+            fleet.KEEP_DRIFT_IMPLEMENTED,
+        )
+        self.addCleanup(self.restore)
+        fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
+        os.makedirs(fleet.BUILD_ROOT, mode=0o700)
+        self.prebuild("v0.57.1", "abc")
+        self.probe = os.path.join(self.tmp.name, "probe-revision")
+        with open(self.probe, "w", encoding="utf-8") as handle:
+            handle.write("abc\n")
+        fleet.TMP_PROBE_RECORD = self.probe
+        fleet.PIN_FILE = os.path.join(self.tmp.name, "fullsend.pin")
+        with open(fleet.PIN_FILE, "w", encoding="utf-8") as handle:
+            handle.write(PIN)
+        fleet.ROOT = self.tmp.name
+        self.repo_manifest = os.path.join(
+            self.tmp.name, "manifests", "konflux-ci", "repos.yaml"
+        )
+        os.makedirs(os.path.dirname(self.repo_manifest))
+        self.repo_text = manifest()
+        with open(self.repo_manifest, "w", encoding="utf-8") as handle:
+            handle.write(self.repo_text)
+
+    def prebuild(self, pin, revision):
+        destination = os.path.join(fleet.BUILD_ROOT, fleet.build_key(pin))
+        os.makedirs(destination, mode=0o700, exist_ok=True)
+        for name in ("fullsend", "validate-manifest"):
+            with open(os.path.join(destination, name), "w", encoding="utf-8"):
+                pass
+        source = os.path.join(destination, "source")
+        os.makedirs(source, mode=0o700, exist_ok=True)
+        source_config = os.path.join(source, "internal", "config")
+        os.makedirs(source_config, exist_ok=True)
+        with open(
+            os.path.join(source_config, "config.go"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "package config\n\nconst DefaultSandboxImage = "
+                '"ghcr.io/fullsend-ai/fullsend-sandbox@sha256:'
+                + "a" * 64
+                + '"\n'
+            )
+        with open(
+            os.path.join(destination, "fullsend-source-revision"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write(revision + "\n")
+
+    def restore(self):
+        (
+            fleet.BUILD_ROOT,
+            fleet.PIN_FILE,
+            fleet.TMP_PROBE_RECORD,
+            fleet.ROOT,
+            fleet.HACK,
+            fullsend_src,
+            github_env,
+            rewriter,
+            drift_ready,
+            drift,
+            drift_implemented,
+        ) = self.saved
+        if fullsend_src is None:
+            os.environ.pop("FULLSEND_SRC", None)
+        else:
+            os.environ["FULLSEND_SRC"] = fullsend_src
+        if github_env is None:
+            os.environ.pop("GITHUB_ENV", None)
+        else:
+            os.environ["GITHUB_ENV"] = github_env
+        fleet.REWRITER = rewriter
+        fleet.kept_drift_ready = drift_ready
+        fleet.kept_drift = drift
+        fleet.KEEP_DRIFT_IMPLEMENTED = drift_implemented
+
+    def run_fake(self, responses, calls=None, identity_seen=None):
+        calls = [] if calls is None else calls
+
+        def run(command, **kwargs):
+            calls.append(list(command))
+            if identity_seen is not None and not identity_seen:
+                raise AssertionError("a command ran before the identity was printed")
+            for key, result in responses:
+                keys = key if isinstance(key, list) else [key]
+                matched = all(
+                    any(part in token for token in command) for part in keys
+                )
+                if matched:
+                    return result(command) if callable(result) else result
+            return Result()
+
+        return run
+
+    def pins_checkout(self):
+        root = os.path.join(self.tmp.name, "checkout")
+        fullsend = os.path.join(root, ".fullsend")
+        os.makedirs(os.path.join(fullsend, "harness"))
+        with open(
+            os.path.join(fullsend, "config.yaml"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "agents:\n  - name: custom\n    source: harness/custom.yaml\n"
+            )
+        self.harness = os.path.join(fullsend, "harness", "custom.yaml")
+        with open(self.harness, "w", encoding="utf-8") as handle:
+            handle.write(
+                "base: https://raw.githubusercontent.com/fullsend-ai/agents/"
+                + "b" * 40
+                + "/harness/triage.yaml#sha256="
+                + "c" * 64
+                + "\n"
+            )
+        return root
+
+    def fake_rewriter(self):
+        path = os.path.join(self.tmp.name, "rewrite_pins.py")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("# fake rewriter\n")
+        fleet.REWRITER = path
+        return path
+
+    def whoami(self, seen):
+        def operator(run):
+            seen.append("who")
+            return "tester", "token"
+
+        return operator
+
+    def status_responses(self, status_result, base_text=None):
+        base_text = self.repo_text if base_text is None else base_text
+        return [
+            ("status", status_result),
+            ("merge-base", Result(0, "base-sha\n")),
+            ("ls-tree", Result(0, RELATIVE + "\0")),
+            ("show", Result(0, base_text)),
+        ]
+
+
+class BuildCacheTests(LocalFixture):
+    def test_a_world_writable_build_root_is_refused(self):
+        bad = os.path.join(self.tmp.name, "shared cache")
+        os.makedirs(bad)
+        os.chmod(bad, 0o777)
+        fleet.BUILD_ROOT = bad
+        with self.assertRaises(fleet.CannotRun):
+            fleet.ensure_build(
+                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+            )
+
+    def test_a_symlinked_build_destination_is_refused(self):
+        fleet.BUILD_ROOT = os.path.join(self.tmp.name, "cache")
+        os.makedirs(fleet.BUILD_ROOT, mode=0o700)
+        target = os.path.join(self.tmp.name, "target")
+        os.makedirs(target)
+        os.symlink(target, os.path.join(fleet.BUILD_ROOT, fleet.build_key("v0.57.1")))
+        with self.assertRaises(fleet.CannotRun):
+            fleet.ensure_build(
+                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+            )
+
+    def test_a_missing_source_checkout_triggers_a_rebuild_with_it(self):
+        destination = os.path.join(
+            fleet.BUILD_ROOT, fleet.build_key("v0.57.1")
+        )
+        shutil.rmtree(os.path.join(destination, "source"))
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(list(command))
+            os.makedirs(os.path.join(destination, "source"), mode=0o700)
+            for name in ("fullsend", "validate-manifest"):
+                with open(os.path.join(destination, name), "w"):
+                    pass
+            with open(
+                os.path.join(destination, "fullsend-source-revision"), "w"
+            ) as handle:
+                handle.write("abc\n")
+            return Result()
+
+        fleet.ensure_build("v0.57.1", run=run, out=lambda *a: None)
+        self.assertIn("--source-checkout", calls[0])
+        self.assertIn(os.path.join(destination, "source"), calls[0])
+
+    def test_ensure_build_publishes_the_checkout_to_the_workflow(self):
+        github_env = os.path.join(self.tmp.name, "github-env")
+        with open(github_env, "w", encoding="utf-8"):
+            pass
+        os.environ["GITHUB_ENV"] = github_env
+        build = fleet.ensure_build(
+            "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+        )
+        with open(github_env, encoding="utf-8") as handle:
+            self.assertIn(f"FULLSEND_SRC={build.source}\n", handle.read())
+
+    def test_ensure_build_refuses_an_unwritable_workflow_environment(self):
+        os.environ["GITHUB_ENV"] = self.tmp.name
+        with self.assertRaises(fleet.CannotRun):
+            fleet.ensure_build(
+                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+            )
+
+    def test_ensure_build_exports_the_pinned_checkout_for_managed_paths(self):
+        lines = []
+        build = fleet.ensure_build(
+            "v0.57.1", run=lambda *a, **k: Result(), out=lines.append
+        )
+        self.assertEqual(os.environ.get("FULLSEND_SRC"), build.source)
+        self.assertEqual(build.source, os.path.join(build.destination, "source"))
+        self.assertIn(f"pinned checkout: {build.source}", lines)
+
+    def test_the_build_key_tracks_the_local_validator_source(self):
+        root = os.path.join(self.tmp.name, "hack")
+        os.makedirs(os.path.join(root, "manifest-validator"))
+        with open(os.path.join(root, "build-fullsend.sh"), "w") as handle:
+            handle.write("build\n")
+        source = os.path.join(root, "manifest-validator", "main.go")
+        with open(source, "w") as handle:
+            handle.write("one\n")
+        first = fleet.build_inputs_digest(root)
+        with open(source, "w") as handle:
+            handle.write("two\n")
+        self.assertNotEqual(first, fleet.build_inputs_digest(root))
+
+
+class ProbeRecordTests(LocalFixture):
+    def test_an_empty_record_is_refused(self):
+        with open(self.probe, "w", encoding="utf-8") as handle:
+            handle.write("\n")
+        with self.assertRaises(fleet.CannotRun):
+            fleet.probe_revision()
+
+    def test_the_local_probe_record_wins_over_the_tmp_one(self):
+        local = os.path.join(self.tmp.name, "probes")
+        os.makedirs(local)
+        with open(os.path.join(local, "renderprobe"), "w") as handle:
+            handle.write("")
+        with open(
+            os.path.join(local, "fullsend-source-revision"), "w"
+        ) as handle:
+            handle.write("local\n")
+        fleet.HACK = self.tmp.name
+        self.assertEqual(fleet.probe_revision(), "local")
+
+
+class EntryTests(LocalFixture):
+    def test_validate_entry_runs_the_checks_and_prints_the_verdict(self):
+        calls = []
+        responses = [
+            ("check-manifest-overlap.sh", Result(0, "checked 1 manifest(s)")),
+            ("validate-manifest", Result(0, "")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_validate(
+                [self.repo_manifest], run=self.run_fake(responses, calls)
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("verdict: pass", out.getvalue())
+        flat = [" ".join(call) for call in calls]
+        self.assertTrue(any("check-manifest-overlap.sh" in line for line in flat))
+        self.assertTrue(any("validate-manifest" in line for line in flat))
+
+    def test_a_failing_validator_check_fails_validate(self):
+        responses = [
+            ("check-manifest-overlap.sh", Result(0, "checked 1")),
+            ("validate-manifest", Result(1, "bad manifest")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_validate(
+                [self.repo_manifest], run=self.run_fake(responses)
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("bad manifest", out.getvalue())
+
+    def test_validate_overlap_covers_fleet_and_the_named_draft(self):
+        fleet_manifest = os.path.join(
+            self.tmp.name, "manifests", "konflux-ci", "release-team", "repos.yaml"
+        )
+        os.makedirs(os.path.dirname(fleet_manifest))
+        with open(fleet_manifest, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        draft = os.path.join(self.tmp.name, "drafts", "repos.yaml")
+        os.makedirs(os.path.dirname(draft))
+        with open(draft, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        calls = []
+        responses = [
+            ("check-manifest-overlap.sh", Result(0, "checked 3")),
+            ("validate-manifest", Result(0, "")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_validate(
+                [draft], run=self.run_fake(responses, calls)
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        overlap = next(
+            call
+            for call in calls
+            if any("check-manifest-overlap.sh" in part for part in call)
+        )
+        self.assertIn(os.path.realpath(fleet_manifest), overlap)
+        self.assertIn(os.path.realpath(draft), overlap)
+
+    def test_status_entry_prints_the_login_before_the_drift(self):
+        seen = []
+        responses = self.status_responses(Result(1, payload(["roles"])))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(responses, [], seen),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(out.getvalue().startswith("authenticated as tester"))
+        self.assertIn("verdict: pass", out.getvalue())
+
+    def test_status_uses_the_expected_drift_sidecar(self):
+        with open(self.repo_manifest, "w", encoding="utf-8") as handle:
+            handle.write(manifest(roles=["fullsend", "coder"]))
+        with open(
+            os.path.join(os.path.dirname(self.repo_manifest), "expected-drift.yaml"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write(
+                "version: 1\n"
+                "repos:\n"
+                f"  - name: {NAME}\n"
+                "    fields:\n"
+                "      - field: roles\n"
+                "        reason: structural\n"
+            )
+        responses = self.status_responses(
+            Result(1, payload(["roles"])), manifest(roles=["fullsend"])
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(responses),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("declared expected", out.getvalue())
+
+    def test_status_stops_without_a_merge_base(self):
+        responses = [
+            ("status", Result(0, payload())),
+            ("merge-base", Result(1, "", "fatal: no merge base")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(responses),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("origin/main", out.getvalue())
+
+    def test_status_cannot_read_the_base_blob(self):
+        responses = [
+            ("status", Result(0, payload())),
+            ("merge-base", Result(0, "base-sha\n")),
+            ("ls-tree", Result(0, RELATIVE + "\0")),
+            ("show", Result(1, "", "bad object")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(responses),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("cannot read", out.getvalue())
+
+    def test_status_treats_a_manifest_absent_from_the_base_as_new(self):
+        responses = [
+            ("status", Result(0, payload())),
+            ("merge-base", Result(0, "base-sha\n")),
+            ("ls-tree", Result(0, "")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(responses),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("new against origin/main", out.getvalue())
+
+    def test_plan_entry_reads_both_revisions(self):
+        responses = [
+            ("ls-tree", Result(0, RELATIVE + "\0")),
+            ("show", Result(0, manifest())),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_plan("base", "head", run=self.run_fake(responses))
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('"repositories": []', out.getvalue())
+
+    def test_plan_rejects_a_duplicate_key(self):
+        responses = [
+            ("ls-tree", Result(0, RELATIVE + "\0")),
+            ("show", Result(0, "version: 1\nrepos: []\nrepos: []\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_plan("base", "head", run=self.run_fake(responses))
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("duplicate key", out.getvalue())
+
+    def test_plan_rejects_a_revision_with_no_manifests(self):
+        responses = [("ls-tree", Result(0, ""))]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_plan("base", "head", run=self.run_fake(responses))
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("holds no repos.yaml", out.getvalue())
+
+    def test_plan_preserves_a_path_containing_spaces(self):
+        spaced = "manifests/my team/repos.yaml"
+        responses = [
+            ("ls-tree", Result(0, spaced + "\0")),
+            ("show", Result(0, manifest())),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_plan("base", "head", run=self.run_fake(responses))
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('"repositories": []', out.getvalue())
+
+    def test_drift_entry_opens_an_issue_from_a_drifting_status(self):
+        issues = os.path.join(self.tmp.name, "issues.json")
+        with open(issues, "w", encoding="utf-8") as handle:
+            handle.write("[]")
+        seen = []
+        responses = [("status", Result(1, payload(["roles"])))]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_drift(
+                self.repo_manifest,
+                issues,
+                run=self.run_fake(responses, [], seen),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('"action": "open"', out.getvalue())
+
+
+class PinsTests(LocalFixture):
+    def test_pins_refuses_while_the_rewriter_is_absent(self):
+        fleet.REWRITER = os.path.join(self.tmp.name, "missing.py")
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake([], calls),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("KFLUXDP-1482", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_pins_updates_harnesses_then_calls_the_rewriter(self):
+        rewriter = self.fake_rewriter()
+        checkout = self.pins_checkout()
+        agents_sha = "d" * 40
+        calls = []
+        harness = self.harness
+
+        def update(command):
+            with open(harness, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "base: https://raw.githubusercontent.com/fullsend-ai/"
+                    "agents/"
+                    + agents_sha
+                    + "/harness/triage.yaml#sha256="
+                    + "e" * 64
+                    + "\n"
+                )
+            return Result(0, "Updated agent custom\n")
+
+        responses = [
+            ("ls-remote", Result(0, f"{agents_sha}\trefs/tags/v0.57.1\n")),
+            (["agent", "update"], update),
+            (rewriter, Result(0, "--- a/workflow\n+++ b/workflow\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake(responses, calls),
+            )
+        self.assertEqual(code, 1, out.getvalue())
+        agent_call = next(
+            call for call in calls if "agent" in call and "update" in call
+        )
+        self.assertIn(agents_sha, agent_call)
+        self.assertIn("--fullsend-dir", agent_call)
+        rewriter_call = next(
+            call
+            for call in calls
+            if any(rewriter in part for part in call)
+        )
+        self.assertIn("--tag", rewriter_call)
+        self.assertIn("v0.57.1", rewriter_call)
+        self.assertIn("--commit", rewriter_call)
+        self.assertIn("--sandbox-image", rewriter_call)
+        self.assertTrue(
+            any(
+                part.endswith("@sha256:" + "a" * 64)
+                for part in rewriter_call
+            )
+        )
+        self.assertIn("agent update diff:", out.getvalue())
+        self.assertIn(agents_sha, out.getvalue())
+        self.assertIn("--- a/.fullsend/harness/custom.yaml", out.getvalue())
+        self.assertIn("+++ b/.fullsend/harness/custom.yaml", out.getvalue())
+        self.assertIn("rewriter diff:", out.getvalue())
+        self.assertIn("+++ b/workflow", out.getvalue())
+
+    def test_pins_without_harnesses_still_calls_the_rewriter(self):
+        rewriter = self.fake_rewriter()
+        checkout = os.path.join(self.tmp.name, "empty")
+        os.makedirs(checkout)
+        agents_sha = "d" * 40
+        calls = []
+        responses = [
+            ("ls-remote", Result(0, f"{agents_sha}\trefs/tags/v0.57.1\n")),
+            (rewriter, Result(0, "rewriter diff\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake(responses, calls),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertFalse(
+            any("agent" in call and "update" in call for call in calls)
+        )
+        self.assertIn("no harness base", out.getvalue())
+        self.assertIn("rewriter diff", out.getvalue())
+
+    def test_pins_treats_rewriter_exit_one_as_changed(self):
+        rewriter = self.fake_rewriter()
+        checkout = os.path.join(self.tmp.name, "empty")
+        os.makedirs(checkout)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake([(rewriter, Result(1, "rewriter diff"))]),
+            )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("checkout updated", out.getvalue())
+
+    def test_pins_delegates_manifest_membership_to_check_status(self):
+        self.fake_rewriter()
+        with mock.patch.object(
+            fleet.check_status, "match_entry", return_value=None
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = fleet.cmd_pins(
+                    self.repo_manifest,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake([]),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("not declared", out.getvalue())
+
+    def test_pins_refuses_a_harness_with_no_registered_agent(self):
+        self.fake_rewriter()
+        checkout = self.pins_checkout()
+        with open(
+            os.path.join(checkout, ".fullsend", "config.yaml"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write("version: '1'\n")
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest,
+                NAME,
+                checkout,
+                run=self.run_fake(
+                    [("ls-remote", Result(0, f"{'d' * 40}\trefs/tags/v0.57.1\n"))],
+                    calls,
+                ),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("no agent", out.getvalue())
+        self.assertFalse(
+            any("agent" in call and "update" in call for call in calls)
+        )
+
+    def test_parse_tag_prefers_the_peeled_commit(self):
+        tag_object = "a" * 40
+        commit = "b" * 40
+        remote = (
+            f"{tag_object}\trefs/tags/v1\n"
+            f"{commit}\trefs/tags/v1^{{}}\n"
+        )
+        self.assertEqual(fleet.parse_tag(remote, "v1"), commit)
+
+    def test_resolve_sandbox_image_requires_a_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "internal", "config")
+            os.makedirs(config)
+            path = os.path.join(config, "config.go")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    'const DefaultSandboxImage = '
+                    '"ghcr.io/fullsend-ai/fullsend-sandbox:latest"\n'
+                )
+            with self.assertRaises(fleet.CannotRun):
+                fleet.resolve_sandbox_image(tmp)
+
+
+class ConvergeTests(LocalFixture):
+    def manifest_file(self):
+        path = os.path.join(self.tmp.name, "repos.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        return path
+
+    def ready(self, calls, decision=None):
+        rewriter = self.fake_rewriter()
+        fleet.KEEP_DRIFT_IMPLEMENTED = True
+        fleet.kept_drift_ready = lambda: True
+        decision = decision or fleet.Decision(
+            fleet.DECISION_CLOSE, "nothing-to-deliver"
+        )
+
+        def drift(manifest, repo, checkout, run=..., out=...):
+            calls.append("decision")
+            return decision
+
+        fleet.kept_drift = drift
+        return rewriter
+
+    def test_converge_refuses_until_both_dependencies_land(self):
+        fleet.REWRITER = os.path.join(self.tmp.name, "missing.py")
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                self.repo_manifest,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake([], calls),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("KFLUXDP-1482", out.getvalue())
+        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_converge_refuses_until_the_kept_drift_decision_lands(self):
+        self.fake_rewriter()
+        fleet.KEEP_DRIFT_IMPLEMENTED = False
+        fleet.kept_drift_ready = lambda: False
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                self.repo_manifest,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake([], calls),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_converge_orders_install_pins_and_the_decision(self):
+        manifest_path = self.manifest_file()
+        checkout = self.pins_checkout()
+        calls = []
+        rewriter = self.ready(calls)
+        agents_sha = "d" * 40
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+            ("--dry-run", Result(0, "would update")),
+            (["repos", "install", "-f"], Result(0, "opened a pull request")),
+            ("diff", Result(0, "--- a/repos.yaml\n")),
+            ("ls-remote", Result(0, f"{agents_sha}\trefs/tags/v0.57.1\n")),
+            (["agent", "update"], Result(0, "Updated agent custom")),
+            (rewriter, Result(0, "rewriter diff")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                checkout,
+                run=self.run_fake(responses, calls),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        flat = [" ".join(call) if isinstance(call, list) else call for call in calls]
+        dry_run = next(index for index, c in enumerate(flat) if "--dry-run" in c)
+        real_install = next(
+            index
+            for index, c in enumerate(flat)
+            if "install" in c and "--dry-run" not in c
+        )
+        agent = next(index for index, c in enumerate(flat) if "agent update" in c)
+        rewritten = next(index for index, c in enumerate(flat) if "rewrite_pins" in c)
+        decision = flat.index("decision")
+        self.assertLess(dry_run, real_install)
+        self.assertLess(real_install, agent)
+        self.assertLess(agent, rewritten)
+        self.assertLess(rewritten, decision)
+        agent_call = calls[agent]
+        expected = os.path.join(
+            fleet.BUILD_ROOT, fleet.build_key("v0.57.1"), "fullsend"
+        )
+        self.assertEqual(agent_call[0], expected)
+        self.assertEqual(calls[dry_run][0], expected)
+        self.assertEqual(calls[real_install][0], expected)
+        self.assertIn(NAME, calls[real_install])
+        self.assertIn(
+            f"converge: repo={NAME} decision=close reason=nothing-to-deliver",
+            out.getvalue(),
+        )
+        self.assertIn("next: close the pull request", out.getvalue())
+        self.assertFalse(
+            any(
+                c.startswith("git") and ("commit" in c or "push" in c)
+                for c in flat
+            )
+        )
+
+    def test_converge_reports_leave_open_when_a_step_cannot_start(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+
+        def no_token(run):
+            raise fleet.CannotRun("no GitHub token")
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake([], calls),
+                operator=no_token,
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn(
+            f"converge: repo={NAME} decision=leave-open reason=install-failed",
+            out.getvalue(),
+        )
+        self.assertEqual(calls, [])
+
+    def test_converge_reports_leave_open_when_install_fails(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, " M repos.yaml")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake(responses, calls),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn(
+            f"converge: repo={NAME} decision=leave-open reason=install-failed",
+            out.getvalue(),
+        )
+        self.assertFalse(
+            any("agent update" in " ".join(call) for call in calls)
+        )
+
+    def test_converge_reports_leave_open_when_pins_fail(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        rewriter = self.ready(calls)
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+            ("--dry-run", Result(0, "would update")),
+            (["repos", "install", "-f"], Result(0, "opened a pull request")),
+            ("diff", Result(0, "--- a/repos.yaml\n")),
+            ("ls-remote", Result(0, f"{'d' * 40}\trefs/tags/v0.57.1\n")),
+            (["agent", "update"], Result(0, "Updated agent custom")),
+            (rewriter, Result(2, "", "cannot check")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake(responses, calls),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn(
+            f"converge: repo={NAME} decision=leave-open reason=pins-failed",
+            out.getvalue(),
+        )
+
+    def test_converge_keeps_the_decision_line_parseable(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(
+            calls,
+            fleet.Decision(fleet.DECISION_CLOSE, "two words"),
+        )
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+            ("--dry-run", Result(0, "would update")),
+            (["repos", "install", "-f"], Result(0, "opened a pull request")),
+            ("diff", Result(0, "--- a/repos.yaml\n")),
+            ("ls-remote", Result(0, f"{'d' * 40}\trefs/tags/v0.57.1\n")),
+            (["agent", "update"], Result(0, "Updated agent custom")),
+            (fleet.REWRITER, Result(0, "rewriter diff")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake(responses, calls),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn(
+            f"converge: repo={NAME} decision=close reason=unreported",
+            out.getvalue(),
+        )
+
+    def test_converge_dry_run_stops_before_pins(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+            ("--dry-run", Result(0, "would update")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                dry_run=True,
+                run=self.run_fake(responses, calls),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        flat = [" ".join(call) for call in calls]
+        self.assertTrue(any("--dry-run" in c for c in flat))
+        self.assertFalse(any("agent update" in c for c in flat))
+        self.assertFalse(any("rewrite_pins" in c for c in flat))
+        self.assertNotIn("decision", calls)
+        self.assertIn("decision=pending reason=dry-run", out.getvalue())
+
+    def test_converge_reports_leave_open_when_differences_remain(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(
+            calls,
+            fleet.Decision(fleet.DECISION_OPEN, "kept-differences"),
+        )
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+            ("--dry-run", Result(0, "would update")),
+            (["repos", "install", "-f"], Result(0, "opened a pull request")),
+            ("diff", Result(0, "--- a/repos.yaml\n")),
+            ("ls-remote", Result(0, f"{'d' * 40}\trefs/tags/v0.57.1\n")),
+            (["agent", "update"], Result(0, "Updated agent custom")),
+            (fleet.REWRITER, Result(0, "rewriter diff")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake(responses, calls),
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn(
+            f"converge: repo={NAME} decision=leave-open "
+            "reason=kept-differences",
+            out.getvalue(),
+        )
+        self.assertIn(
+            "next: commit the branch, then merge the pull request",
+            out.getvalue(),
+        )
+
+
+class BumpMaterialTests(unittest.TestCase):
+    def test_tags_in_range_are_oldest_first(self):
+        tags = ["v0.57.1", "v0.58.0", "v0.58.1", "v0.59.0-rc1"]
+        self.assertEqual(
+            fleet.tags_in_range(tags, "v0.57.1", "v0.58.1"),
+            ["v0.58.0", "v0.58.1"],
+        )
+
+    def test_prereleases_sort_before_the_release(self):
+        tags = ["v0.57.1", "v0.58.0-rc1", "v0.58.0"]
+        self.assertEqual(
+            fleet.tags_in_range(tags, "v0.57.1", "v0.58.0"),
+            ["v0.58.0-rc1", "v0.58.0"],
+        )
+
+    def test_schema_delta_reads_yaml_tags(self):
+        before = 'yaml:"fullsend_ref"\nyaml:"old_field"\n'
+        after = 'yaml:"fullsend_ref"\nyaml:"new_field"\n'
+        self.assertEqual(
+            fleet.schema_delta(before, after), (["new_field"], ["old_field"])
+        )
+
+    def test_breaking_subjects_are_filtered(self):
+        commits = [
+            {"sha": "a" * 40, "commit": {"message": "feat!: drop a key\n"}},
+            {"sha": "b" * 40, "commit": {"message": "fix: typo\n"}},
+            {
+                "sha": "c" * 40,
+                "commit": {"message": "refactor(config)!: rename\n"},
+            },
+        ]
+        self.assertEqual(
+            fleet.breaking_subjects(commits),
+            [
+                ("a" * 12, "feat!: drop a key"),
+                ("c" * 12, "refactor(config)!: rename"),
+            ],
+        )
+
+    def test_agents_tag_is_read_from_the_release_body(self):
+        body = "See fullsend-ai/agents/releases/tag/v0.58.0 for the agents."
+        self.assertEqual(fleet.agents_tag_from_body(body), "v0.58.0")
+        self.assertIsNone(fleet.agents_tag_from_body("no link"))
+
+
+class BumpReviewTests(LocalFixture):
+    def setUp(self):
+        super().setUp()
+        self.prebuild("v0.58.0", "d" * 40)
+
+    def fetch_json(self, url, token):
+        if "agents/releases" in url:
+            return {"body": "agents notes"}
+        if "fullsend/releases" in url:
+            return {"body": "notes\nfullsend-ai/agents@v0.58.0"}
+        if "compare" in url:
+            return {
+                "commits": [
+                    {
+                        "sha": "a" * 40,
+                        "commit": {"message": "feat!: drop old key\n\nbody"},
+                    }
+                ]
+            }
+        raise AssertionError(url)
+
+    def fetch_text(self, url, token):
+        if "/v0.57.1/" in url:
+            return 'yaml:"fullsend_ref"\nyaml:"old_field"\n'
+        if "/v0.58.0/" in url:
+            return 'yaml:"fullsend_ref"\nyaml:"new_field"\n'
+        raise AssertionError(url)
+
+    def run_fake(self, calls, tag_revision="d" * 40):
+        def run(command, **kwargs):
+            calls.append(list(command))
+            joined = " ".join(command)
+            if "main:fullsend.pin" in joined:
+                return Result(0, "v0.57.1\n")
+            if "bump:fullsend.pin" in joined:
+                return Result(0, "v0.58.0\n")
+            if "bump:manifests/" in joined:
+                return Result(0, manifest())
+            if "refs/tags/v0.58.0" in joined:
+                return Result(0, f"{tag_revision}\trefs/tags/v0.58.0\n")
+            if "ls-remote" in command:
+                return Result(
+                    0,
+                    "x\trefs/tags/v0.57.1\nx\trefs/tags/v0.58.0\n",
+                )
+            if "diff" in command:
+                return Result(0, "diff --git a/manifests/x b/manifests/x\n")
+            if "ls-tree" in command:
+                return Result(0, "manifests/konflux-ci/repos.yaml\0")
+            if "--dry-run" in command:
+                return Result(0, "dry run output")
+            return Result()
+
+        return run
+
+    def review(self, calls, tag_revision="d" * 40):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_bump_review(
+                "main",
+                "bump",
+                run=self.run_fake(calls, tag_revision),
+                operator=lambda run: ("tester", "token"),
+                get_json=self.fetch_json,
+                get_text=self.fetch_text,
+            )
+        return code, out.getvalue()
+
+    def test_bump_review_gathers_all_material(self):
+        code, text = self.review([])
+        self.assertEqual(code, 0, text)
+        for needle in (
+            "Bump review material: main (v0.57.1) -> bump (v0.58.0)",
+            "staleness: fresh",
+            "dry run output",
+            "### v0.58.0",
+            "notes",
+            "### fullsend-ai/agents v0.58.0",
+            "agents notes",
+            "diff --git",
+            "added: new_field",
+            "removed: old_field",
+            "feat!: drop old key",
+        ):
+            self.assertIn(needle, text)
+
+    def test_a_missing_schema_stops_the_material(self):
+        def fetch_text(url, token):
+            if "/v0.58.0/internal/config/config.go" in url:
+                return None
+            return self.fetch_text(url, token)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_bump_review(
+                "main",
+                "bump",
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                get_json=self.fetch_json,
+                get_text=fetch_text,
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("internal/config/config.go at v0.58.0", out.getvalue())
+
+    def test_a_missing_agents_link_is_reported_not_guessed(self):
+        def fetch_json(url, token):
+            if "agents/releases" in url:
+                raise AssertionError("agents release must not be guessed")
+            if "fullsend/releases" in url:
+                return {"body": "notes without an agents link"}
+            return self.fetch_json(url, token)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_bump_review(
+                "main",
+                "bump",
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                get_json=fetch_json,
+                get_text=self.fetch_text,
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("### fullsend-ai/agents (no link)", out.getvalue())
+
+    def test_a_missing_compare_stops_the_material(self):
+        def fetch_json(url, token):
+            if "compare" in url:
+                return None
+            return self.fetch_json(url, token)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_bump_review(
+                "main",
+                "bump",
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                get_json=fetch_json,
+                get_text=self.fetch_text,
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("cannot compare", out.getvalue())
+
+    def test_bump_review_flags_a_stale_dry_run(self):
+        self.prebuild("v0.58.0", "e" * 40)
+        code, text = self.review([], tag_revision="d" * 40)
+        self.assertEqual(code, 0, text)
+        self.assertIn("STALE", text)
+        self.assertIn("built from " + "e" * 40, text)
+
+
+class ApplyEntryTests(LocalFixture):
+    def manifest_file(self):
+        path = os.path.join(self.tmp.name, "repos.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        return path
+
+    def responses(self, status_result):
+        return [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", status_result),
+            ("--dry-run", Result(0, "would update")),
+            (["repos", "install", "-f"], Result(0, "opened a pull request")),
+            ("diff", Result(0, "--- a/repos.yaml\n+++ b/repos.yaml\n")),
+        ]
+
+    def test_apply_dry_runs_then_installs_and_prints_the_manifest_diff(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        seen = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=self.run_fake(self.responses(Result(0, "")), calls, seen),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(out.getvalue().startswith("authenticated as tester"))
+        flat = [" ".join(call) for call in calls]
+        dry_run = next(index for index, call in enumerate(flat) if "--dry-run" in call)
+        install = next(
+            index
+            for index, call in enumerate(flat)
+            if "install" in call and "--dry-run" not in call
+        )
+        self.assertLess(dry_run, install)
+        self.assertIn("git -C", flat[-1])
+        self.assertIn("diff", flat[-1])
+        self.assertIn("+++ b/repos.yaml", out.getvalue())
+        self.assertIn("pins", out.getvalue())
+        self.assertFalse(any("--direct" in call for call in calls))
+
+    def test_apply_refuses_a_dirty_manifest_before_installing(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        seen = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=self.run_fake(
+                    self.responses(Result(0, " M repos.yaml")), calls, seen
+                ),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("dirty", out.getvalue())
+        self.assertFalse(any("install" in call for call in calls))
+
+    def test_apply_refuses_a_manifest_outside_the_checkout(self):
+        calls = []
+        seen = []
+        with tempfile.TemporaryDirectory() as other:
+            outside = os.path.join(other, "repos.yaml")
+            with open(outside, "w", encoding="utf-8") as handle:
+                handle.write(manifest())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = fleet.cmd_apply(
+                    outside,
+                    run=self.run_fake([], calls, seen),
+                    operator=self.whoami(seen),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("outside", out.getvalue())
+        self.assertFalse(any("install" in call for call in calls))
+
+    def test_apply_refuses_an_untracked_manifest(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        seen = []
+        responses = [
+            ("ls-files", Result(1, "", "error: pathspec did not match")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=self.run_fake(responses, calls, seen),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("not a tracked file", out.getvalue())
+        self.assertFalse(any("install" in call for call in calls))
+
+    def test_apply_refuses_when_git_cannot_inspect_the_manifest(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        seen = []
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(128, "", "fatal: not a git repository")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=self.run_fake(responses, calls, seen),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("cannot inspect", out.getvalue())
+        self.assertFalse(any("install" in call for call in calls))
+
+    def test_apply_rechecks_the_manifest_before_the_real_install(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        statuses = iter(["", " M repos.yaml"])
+
+        def run(command, **kwargs):
+            calls.append(list(command))
+            joined = " ".join(command)
+            if "ls-files" in joined:
+                return Result(0, "repos.yaml\n")
+            if "status" in command:
+                return Result(0, next(statuses))
+            if "--dry-run" in command:
+                return Result(0, "would update")
+            if "install" in command:
+                return Result(0, "opened a pull request")
+            return Result()
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=run,
+                operator=lambda run: ("tester", "token"),
+            )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("changed during the dry run", out.getvalue())
+        installs = [call for call in calls if "install" in call]
+        self.assertEqual(len(installs), 1)
+        self.assertIn("--dry-run", installs[0])
+
+    def test_the_apply_entry_point_refuses_direct(self):
+        manifest_path = self.manifest_file()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            fleet.main(["apply", manifest_path, "--direct"])
+        self.assertEqual(caught.exception.code, 2)
+
+
+class FixupTests(unittest.TestCase):
+    def test_fixup_says_it_waits_for_1479(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_fixup("m.yaml")
+        self.assertEqual(code, 2)
+        self.assertIn("KFLUXDP-1479", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

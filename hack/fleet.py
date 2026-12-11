@@ -1,0 +1,1539 @@
+#!/usr/bin/env python3
+"""The local operator loop for one fullsend manifest, on the operator's token.
+
+Every verdict about a manifest comes from the tool in `hack/` that CI also
+runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
+`check_expected_drift.py`, `validate-manifest`, `check_status.py`,
+`plan_apply.py` and `drift_report.py`. The driver resolves the inputs those
+tools need (the pin's commit, the agents SHA, the sandbox image), sequences
+them, and enforces its own guardrails: the pin, the private build cache, the
+dirty manifest and the probe build. The `judge_*` functions take already-read
+inputs and return a verdict and an exit status without doing I/O; the `cmd_*`
+functions do the reading, git and subprocess work and print.
+
+It does not replace the pull-request gate or the nightly report. Nothing here
+blocks a merge and nothing here runs on a schedule.
+
+usage:
+  fleet.py validate [MANIFEST ...]
+  fleet.py status MANIFEST
+  fleet.py plan BASE HEAD
+  fleet.py apply MANIFEST
+  fleet.py drift MANIFEST [--issues FILE] [--run-url URL]
+  fleet.py pins MANIFEST OWNER/REPO CHECKOUT
+  fleet.py converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]
+  fleet.py bump-review FROM TO
+  fleet.py fixup MANIFEST
+
+Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
+2 could not check.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from typing import NamedTuple
+
+import yaml
+
+HACK = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HACK)
+PIN_FILE = os.path.join(ROOT, "fullsend.pin")
+sys.path.insert(0, HACK)
+
+import check_expected_drift  # noqa: E402
+import check_fleet_pin  # noqa: E402
+import check_status  # noqa: E402
+import drift_report  # noqa: E402
+import plan_apply  # noqa: E402
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_CANNOT_CHECK = 2
+
+
+def _default_build_root():
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return os.path.join(cache, "fullsend-fleet")
+
+
+BUILD_ROOT = _default_build_root()
+TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
+REWRITER = os.path.join(HACK, "rewrite_pins.py")
+KEEP_DRIFT = os.path.join(HACK, "probes", "keep-drift.sh")
+KEEP_DRIFT_IMPLEMENTED = False
+AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
+SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
+SANDBOX_IMAGE_RE = re.compile(
+    r"ghcr\.io/fullsend-ai/fullsend-sandbox@sha256:[0-9a-f]{64}"
+)
+
+
+class Verdict(NamedTuple):
+    """A verdict to print and the exit status that goes with it."""
+
+    text: str
+    exit_status: int
+
+
+class CannotRun(Exception):
+    """A local condition the wrapper cannot judge; always exit 2, never a pass."""
+
+
+class Decision(NamedTuple):
+    """The kept-drift outcome for one repository."""
+
+    decision: str
+    reason: str
+
+
+DECISION_CLOSE = "close"
+DECISION_OPEN = "leave-open"
+
+
+class Build(NamedTuple):
+    """The pinned build: its binaries, the release commit, and its checkout."""
+
+    destination: str
+    revision: str
+    source: str
+
+
+def _clean(problems):
+    lines = [f"problem: {problem}" for problem in problems]
+    lines.append("verdict: " + ("fail" if problems else "pass"))
+    return Verdict("\n".join(lines), EXIT_FAIL if problems else EXIT_PASS)
+
+
+def judge_validate(pin_text, manifests, expected_drifts=None, cli_checks=()):
+    """Combine the pin, expected-drift, overlap and validator checks.
+
+    `manifests` maps a label to its text. `expected_drifts` maps the same
+    labels to the text of the `expected-drift.yaml` beside them, absent when
+    there is no such file. `cli_checks` is `(label, exit_status, output)` for
+    the checks that are only a command line (overlap, validate-manifest).
+    """
+    try:
+        pin = check_fleet_pin.read_pin(pin_text)
+    except ValueError as exc:
+        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
+    problems = []
+    try:
+        for label, text in manifests.items():
+            problems += [
+                f"pin: {label}: {problem}"
+                for problem in check_fleet_pin.check_manifest_text(text, pin)
+            ]
+        for label, text in manifests.items():
+            expected = (expected_drifts or {}).get(label)
+            if expected is not None:
+                problems += [
+                    f"expected-drift: {label}: {problem}"
+                    for problem in check_expected_drift.check(expected, text)
+                ]
+    except check_status.CannotCheck as exc:
+        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
+    for label, status, output in cli_checks:
+        if status != EXIT_PASS:
+            problems.append(f"{label}: exit {status}: {output.strip()}")
+    return _clean(problems)
+
+
+def judge_manifest_pin(pin_text, manifest_text):
+    """Stop when one manifest's pin is not the fleet pin.
+
+    The other commands cannot proceed on a manifest off the pin, so this is
+    `cannot check` (2). `validate` reports the same mismatch as a failed
+    check (1) instead, because that is what CI does.
+    """
+    try:
+        pin = check_fleet_pin.read_pin(pin_text)
+    except ValueError as exc:
+        return Verdict(f"problem: {exc}", EXIT_CANNOT_CHECK)
+    problems = check_fleet_pin.check_manifest_text(manifest_text, pin)
+    text = "\n".join(f"problem: {problem}" for problem in problems)
+    return Verdict(text, EXIT_CANNOT_CHECK if problems else EXIT_PASS)
+
+
+def judge_status(head_text, base_text, payload_text, expected_drift=None):
+    """One manifest change judged against `repos status --json`, as drift.
+
+    The layout is this function's own; the verdict and every table row come
+    from `check_status.classify`, including the declarations passed through.
+    """
+    try:
+        report = check_status.classify(
+            head_text, base_text, payload_text, expected_drift
+        )
+    except check_status.CannotCheck as exc:
+        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
+    lines = [f"{'repo':<44} {'state':<14} drift"]
+    lines += [
+        f"{name:<44} {state:<14} {drift}" for name, state, drift in report.table
+    ]
+    lines += report.notes
+    lines += report.problems
+    lines.append(f"verdict: {report.verdict}")
+    return Verdict("\n".join(lines), report.exit_status)
+
+
+def judge_plan(base_docs, head_docs):
+    """Which repositories a branch would touch, from the two parsed revisions."""
+    try:
+        plan = plan_apply.build_plan(base_docs, head_docs)
+    except plan_apply.CannotPlan as exc:
+        text = f"problem: {exc}\nverdict: cannot plan"
+        return Verdict(text, plan_apply.EXIT_CANNOT_PLAN)
+    return Verdict(json.dumps(plan, indent=2), plan_apply.EXIT_PLANNED)
+
+
+def judge_drift(manifest_text, payload_text, run_url, issues, expected_drift=None):
+    """What the nightly report would open, update, reopen or close."""
+    try:
+        records = drift_report.build_report(
+            manifest_text, payload_text, run_url, issues, expected_drift
+        )
+    except drift_report.CannotCheck as exc:
+        text = f"problem: {exc}\nverdict: cannot check"
+        return Verdict(text, drift_report.EXIT_CANNOT_CHECK)
+    return Verdict(
+        json.dumps({"records": records}, indent=2), drift_report.EXIT_DECIDED
+    )
+
+
+def judge_apply(dirty):
+    """Refuse install while the manifest has uncommitted changes."""
+    if dirty:
+        return Verdict(
+            "refusing: the manifest is dirty; commit or stash it first, because "
+            "install rewrites the file it is given",
+            EXIT_FAIL,
+        )
+    return Verdict("manifest is clean", EXIT_PASS)
+
+
+def install_commands(fullsend, manifest, repo=None):
+    """The dry run and the install. Neither ever carries `--direct`."""
+    target = [repo] if repo else []
+    dry_run = [
+        fullsend,
+        "repos",
+        "install",
+        "--dry-run",
+        *target,
+        "-f",
+        manifest,
+    ]
+    install = [fullsend, "repos", "install", *target, "-f", manifest]
+    return dry_run, install
+
+
+def judge_probe(pin_revision, recorded_revision):
+    """Refuse a checkout whose visible probe build is from another release."""
+    if recorded_revision is not None and recorded_revision != pin_revision:
+        return Verdict(
+            f"refusing: probes were built from {recorded_revision}, not the pin's "
+            f"{pin_revision}; rerun hack/probes/build.sh <pin>",
+            EXIT_FAIL,
+        )
+    return Verdict("", EXIT_PASS)
+
+
+def all_manifests():
+    """Every manifest the pull-request gate checks in this repository."""
+    return sorted(
+        glob.glob(os.path.join(ROOT, "manifests", "*", "repos.yaml"))
+        + glob.glob(os.path.join(ROOT, "manifests", "*", "*", "repos.yaml"))
+    )
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise CannotRun(f"cannot read {path}: {exc}") from exc
+
+
+def run_command(command, **kwargs):
+    return subprocess.run(command, capture_output=True, text=True, **kwargs)
+
+
+def git(run, *args):
+    return run(["git", "-C", ROOT, *args])
+
+
+def build_inputs_digest(root=HACK):
+    """A digest of the local sources the pinned build compiles."""
+    digest = hashlib.sha256()
+    inputs = [
+        os.path.join(root, "build-fullsend.sh"),
+        os.path.join(root, "manifest-validator"),
+    ]
+    try:
+        for path in inputs:
+            if os.path.isfile(path):
+                files = [path]
+            else:
+                files = []
+                for dirpath, dirnames, filenames in os.walk(path):
+                    dirnames.sort()
+                    for name in sorted(filenames):
+                        files.append(os.path.join(dirpath, name))
+            for file in files:
+                digest.update(os.path.relpath(file, root).encode() + b"\0")
+                with open(file, "rb") as handle:
+                    digest.update(handle.read())
+                digest.update(b"\0")
+    except OSError as exc:
+        raise CannotRun(f"cannot read the build inputs: {exc}") from exc
+    return digest.hexdigest()[:16]
+
+
+def build_key(pin):
+    return f"{pin}-{build_inputs_digest()}"
+
+
+def _require_private(path, directory):
+    if os.path.islink(path):
+        raise CannotRun(f"refusing {path}: it is a symlink")
+    info = os.stat(path)
+    if info.st_uid != os.getuid():
+        raise CannotRun(f"refusing {path}: it is not owned by this user")
+    if directory and not stat.S_ISDIR(info.st_mode):
+        raise CannotRun(f"refusing {path}: it is not a directory")
+    if directory and info.st_mode & 0o077:
+        raise CannotRun(f"refusing {path}: it is not private to this user")
+    if not directory and not stat.S_ISREG(info.st_mode):
+        raise CannotRun(f"refusing {path}: it is not a regular file")
+    if not directory and info.st_mode & 0o022:
+        raise CannotRun(f"refusing {path}: it is writable by other users")
+
+
+def private_directory(path):
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        _require_private(path, directory=True)
+    except OSError as exc:
+        raise CannotRun(f"cannot prepare {path}: {exc}") from exc
+
+
+def export_fullsend_src(source):
+    """Point this process and later workflow steps at the pinned checkout."""
+    os.environ["FULLSEND_SRC"] = source
+    github_env = os.environ.get("GITHUB_ENV")
+    if not github_env:
+        return
+    try:
+        with open(github_env, "a", encoding="utf-8") as handle:
+            handle.write(f"FULLSEND_SRC={source}\n")
+    except OSError as exc:
+        raise CannotRun(f"cannot export FULLSEND_SRC to {github_env}: {exc}") from exc
+
+
+def ensure_build(pin, run=run_command, out=print, pin_file=PIN_FILE):
+    """Build the pinned CLI once, in a private cache keyed by its sources.
+
+    The fetched release checkout is kept beside the binaries and exported as
+    `FULLSEND_SRC`, so a managed-path lookup reads the release the CLI was
+    built from. When the driver runs as a script in a workflow, the path is
+    also written to `$GITHUB_ENV` for the steps that follow. A caller that
+    already holds the managed set should pass it in and skip that lookup.
+    """
+    private_directory(BUILD_ROOT)
+    destination = os.path.join(BUILD_ROOT, build_key(pin))
+    private_directory(destination)
+    source = os.path.join(destination, "source")
+    artifacts = [
+        os.path.join(destination, "fullsend"),
+        os.path.join(destination, "validate-manifest"),
+        os.path.join(destination, "fullsend-source-revision"),
+    ]
+    current = all(os.path.exists(path) for path in artifacts)
+    if not current or not os.path.isdir(source):
+        shutil.rmtree(destination)
+        private_directory(destination)
+        out(f"building the CLI once from the pin: {pin}")
+        build = os.path.join(HACK, "build-fullsend.sh")
+        result = run(
+            [
+                build,
+                "--pin",
+                "--source-checkout",
+                source,
+                destination,
+                pin_file,
+            ]
+        )
+        if result.returncode != EXIT_PASS:
+            raise CannotRun(
+                "hack/build-fullsend.sh --pin failed: "
+                + (result.stderr or "").strip()[-400:]
+            )
+    for path in artifacts:
+        _require_private(path, directory=False)
+    try:
+        _require_private(source, directory=True)
+    except OSError as exc:
+        raise CannotRun(f"cannot inspect {source}: {exc}") from exc
+    revision = read_text(artifacts[-1]).strip()
+    if not revision:
+        raise CannotRun(f"the build at {destination} records no revision")
+    export_fullsend_src(source)
+    out(f"CLI built from {revision}")
+    out(f"pinned checkout: {source}")
+    return Build(destination, revision, source)
+
+
+def probe_record():
+    """The record beside the probe binary the preview would actually run."""
+    local = os.path.join(HACK, "probes", "renderprobe")
+    if os.path.exists(local):
+        return os.path.join(HACK, "probes", "fullsend-source-revision")
+    return TMP_PROBE_RECORD
+
+
+def probe_revision():
+    record = probe_record()
+    if not os.path.exists(record):
+        return None
+    revision = read_text(record).strip()
+    if not revision:
+        raise CannotRun(
+            f"{record} records no revision; rerun hack/probes/build.sh <pin>"
+        )
+    return revision
+
+
+def probe_guard(revision, out=print):
+    verdict = judge_probe(revision, probe_revision())
+    if verdict.text:
+        out(verdict.text)
+    return verdict.exit_status
+
+
+def operator_token(run=run_command):
+    """The operator's token: their environment, `gh`, then their credentials."""
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    try:
+        result = run(["gh", "auth", "token"])
+        if result.returncode == EXIT_PASS and result.stdout.strip():
+            return result.stdout.strip()
+    except OSError:
+        pass
+    result = run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+    )
+    for line in result.stdout.splitlines():
+        if line.startswith("password="):
+            return line.split("=", 1)[1]
+    raise CannotRun(
+        "no GitHub token: set GH_TOKEN or GITHUB_TOKEN, run 'gh auth login', or "
+        "put one in the git credential store"
+    )
+
+
+def github_login(token):
+    request = urllib.request.Request(
+        "https://api.github.com/user",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            login = json.loads(response.read().decode()).get("login")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"could not confirm who is authenticated: {exc}") from exc
+    if not login:
+        raise CannotRun("the GitHub API returned no login for this token")
+    return login
+
+
+def operator(run=run_command):
+    """Who is authenticated and the token to hand the pinned CLI."""
+    token = operator_token(run)
+    return github_login(token), token
+
+
+def authenticate(run, operator, out):
+    """Print who is authenticated and return the token for the child process."""
+    login, token = operator(run)
+    out(f"authenticated as {login}")
+    return token
+
+
+def sidecar(manifest):
+    path = os.path.join(os.path.dirname(manifest), "expected-drift.yaml")
+    return path if os.path.exists(path) else None
+
+
+def expected_drift_map(manifest):
+    """The declarations a reviewed expected-drift.yaml makes, for the tools.
+
+    The file is checked by `check_expected_drift` first, so a declaration the
+    validator would reject cannot quietly change a verdict.
+    """
+    path = sidecar(manifest)
+    if path is None:
+        return None
+    text = read_text(path)
+    problems = check_expected_drift.check(text, read_text(manifest))
+    if problems:
+        raise CannotRun(f"{path} is not a valid declaration: {'; '.join(problems)}")
+    doc = yaml.safe_load(text) or {}
+    return {
+        entry["name"]: [item.get("field") for item in entry.get("fields") or []]
+        for entry in doc.get("repos") or []
+    }
+
+
+def pin_text():
+    return read_text(PIN_FILE)
+
+
+def default_base(run):
+    result = git(run, "merge-base", "HEAD", "origin/main")
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(
+            "cannot find the merge base with origin/main; run "
+            "`git fetch origin main` first, so status judges the same range "
+            "as the pull-request gate"
+        )
+    return result.stdout.strip()
+
+
+def repo_relative(manifest):
+    """The canonical path of a manifest and its path inside the checkout."""
+    absolute = os.path.realpath(os.path.abspath(manifest))
+    root = os.path.realpath(ROOT)
+    if os.path.commonpath([absolute, root]) != root:
+        raise CannotRun(
+            f"{manifest} is outside {ROOT}; this command needs a manifest in "
+            "the repository"
+        )
+    return absolute, os.path.relpath(absolute, root)
+
+
+def manifest_dirty(manifest, run):
+    """True when the manifest is modified; cannot-check when Git cannot say."""
+    _, relative = repo_relative(manifest)
+    tracked = git(run, "ls-files", "--error-unmatch", "--", relative)
+    if tracked.returncode != EXIT_PASS:
+        raise CannotRun(f"{manifest} is not a tracked file in {ROOT}")
+    status = git(run, "status", "--porcelain", "--", relative)
+    if status.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot inspect {manifest}: {status.stderr.strip()}")
+    return bool(status.stdout.strip())
+
+
+def committed_manifest(revision, manifest, run):
+    _, relative = repo_relative(manifest)
+    listed = git(run, "ls-tree", "-z", "-r", "--name-only", revision, "--", relative)
+    if listed.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot list {relative} at {revision}: {listed.stderr.strip()}"
+        )
+    if relative not in listed.stdout.split("\0"):
+        return None
+    shown = git(run, "show", f"{revision}:{relative}")
+    if shown.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot read {relative} at {revision}: {shown.stderr.strip()}"
+        )
+    return shown.stdout
+
+
+def read_git_revision(revision, run):
+    """One revision's manifests, parsed by the planner's own strict reader."""
+    names = git(run, "ls-tree", "-z", "-r", "--name-only", revision, "--", "manifests")
+    if names.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot list manifests at {revision}: {names.stderr.strip()}"
+        )
+    with tempfile.TemporaryDirectory() as root:
+        for relative in names.stdout.split("\0"):
+            if not relative or os.path.basename(relative) != "repos.yaml":
+                continue
+            shown = git(run, "show", f"{revision}:{relative}")
+            if shown.returncode != EXIT_PASS:
+                raise CannotRun(
+                    f"cannot read {relative} at {revision}: "
+                    f"{shown.stderr.strip()}"
+                )
+            destination = os.path.join(root, relative)
+            try:
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                with open(destination, "w", encoding="utf-8") as handle:
+                    handle.write(shown.stdout)
+            except OSError as exc:
+                raise CannotRun(f"cannot stage {relative}: {exc}") from exc
+        try:
+            return plan_apply.read_revision(root, revision)
+        except plan_apply.CannotPlan as exc:
+            raise CannotRun(str(exc)) from exc
+
+
+def status_payload(manifest, run, out=print, token=None):
+    """The pinned CLI's `repos status --json`; None when the probe guard stops."""
+    build = ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
+    if probe_guard(build.revision, out):
+        return None
+    env = dict(os.environ, GH_TOKEN=token) if token else None
+    result = run(
+        [
+            os.path.join(build.destination, "fullsend"),
+            "repos",
+            "status",
+            "--json",
+            "-f",
+            manifest,
+        ],
+        env=env,
+    )
+    if not result.stdout.strip():
+        raise CannotRun(
+            "fullsend repos status produced no JSON: "
+            + (result.stderr or "").strip()
+        )
+    return result.stdout
+
+
+def live_status(manifest, run, operator, out):
+    """Authenticate, check the pin, and return `(exit_status, payload)`."""
+    token = authenticate(run, operator, out)
+    guard = judge_manifest_pin(pin_text(), read_text(manifest))
+    if guard.exit_status:
+        out(guard.text)
+        return guard.exit_status, None
+    try:
+        payload = status_payload(manifest, run, out, token)
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK, None
+    if payload is None:
+        return EXIT_FAIL, None
+    return EXIT_PASS, payload
+
+
+def cmd_validate(manifest_paths, run=run_command, out=print):
+    if not manifest_paths:
+        manifest_paths = all_manifests()
+    if not manifest_paths:
+        raise CannotRun("no manifest given and none found under manifests/")
+    try:
+        pin = check_fleet_pin.read_pin(pin_text())
+    except ValueError as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    build = ensure_build(pin, run, out)
+    if probe_guard(build.revision, out):
+        return EXIT_FAIL
+    texts = {path: read_text(path) for path in manifest_paths}
+    expected = {}
+    for path in manifest_paths:
+        if sidecar(path) is not None:
+            expected[path] = read_text(sidecar(path))
+    checks = []
+    for path in manifest_paths:
+        result = run([os.path.join(build.destination, "validate-manifest"), path])
+        output = result.stdout + result.stderr
+        checks.append((f"validate-manifest {path}", result.returncode, output))
+    overlap_paths = sorted(
+        {os.path.realpath(path) for path in all_manifests() + list(manifest_paths)}
+    )
+    overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *overlap_paths])
+    checks.append(("overlap", overlap.returncode, overlap.stdout + overlap.stderr))
+    verdict = judge_validate(pin_text(), texts, expected, checks)
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_status(manifest, run=run_command, operator=operator, out=print):
+    code, payload = live_status(manifest, run, operator, out)
+    if code:
+        return code
+    try:
+        base = committed_manifest(default_base(run), manifest, run)
+        expected = expected_drift_map(manifest)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if base is None:
+        out("note: the manifest is new against origin/main; judged as an addition")
+    verdict = judge_status(read_text(manifest), base, payload, expected)
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_plan(base, head, run=run_command, out=print):
+    try:
+        verdict = judge_plan(
+            read_git_revision(base, run), read_git_revision(head, run)
+        )
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def cmd_drift(
+    manifest,
+    issues_path=None,
+    run_url="local",
+    run=run_command,
+    operator=operator,
+    out=print,
+):
+    code, payload = live_status(manifest, run, operator, out)
+    if code:
+        return code
+    try:
+        issues = [] if issues_path is None else json.loads(read_text(issues_path))
+        expected = expected_drift_map(manifest)
+    except json.JSONDecodeError as exc:
+        out(f"problem: {issues_path} does not parse as JSON: {exc}")
+        return EXIT_CANNOT_CHECK
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    verdict = judge_drift(read_text(manifest), payload, run_url, issues, expected)
+    out(verdict.text)
+    return verdict.exit_status
+
+
+def parse_tag(remote, tag):
+    """The commit a release tag names in fullsend-ai/agents, peeled if needed."""
+    peeled = None
+    plain = None
+    for line in remote.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        sha, ref = parts
+        if ref == f"refs/tags/{tag}^{{}}":
+            peeled = sha
+        elif ref == f"refs/tags/{tag}":
+            plain = sha
+    sha = peeled or plain
+    if sha and re.fullmatch(r"[0-9a-f]{40}", sha):
+        return sha
+    return None
+
+
+def resolve_agents_sha(tag, run=run_command):
+    return resolve_tag(tag, run, remote=AGENTS_REMOTE)
+
+
+def resolve_sandbox_image(source):
+    path = os.path.join(source, "internal", "config", "config.go")
+    match = SANDBOX_RE.search(read_text(path))
+    if match is None:
+        raise CannotRun(f"cannot find DefaultSandboxImage in {path}")
+    image = match.group(1)
+    if not SANDBOX_IMAGE_RE.fullmatch(image):
+        raise CannotRun(
+            f"DefaultSandboxImage in {path} is not a digest-pinned fleet "
+            f"image: {image}"
+        )
+    return image
+
+
+def local_agents(config_text):
+    """Map each local harness source to the agent name that registers it."""
+    doc = yaml.safe_load(config_text) or {}
+    mapping = {}
+    for entry in doc.get("agents") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        source = entry.get("source")
+        if not isinstance(name, str) or not isinstance(source, str):
+            continue
+        if source.startswith(("http://", "https://")):
+            continue
+        if source.startswith(".fullsend/"):
+            source = source[len(".fullsend/"):]
+        mapping[os.path.normpath(source)] = name
+    return mapping
+
+
+def harnesses_with_base(checkout):
+    """The (agent, path) pairs whose local harness carries a base: pin."""
+    root = os.path.join(checkout, ".fullsend")
+    harness_dir = os.path.join(root, "harness")
+    if not os.path.isdir(harness_dir):
+        return []
+    config_path = os.path.join(root, "config.yaml")
+    if not os.path.isfile(config_path):
+        raise CannotRun(
+            f"{checkout} has .fullsend/harness but no .fullsend/config.yaml "
+            "to name its agents"
+        )
+    agents = local_agents(read_text(config_path))
+    pairs = []
+    try:
+        names = sorted(os.listdir(harness_dir))
+    except OSError as exc:
+        raise CannotRun(f"cannot list {harness_dir}: {exc}") from exc
+    for filename in names:
+        if not filename.endswith((".yaml", ".yml")):
+            continue
+        path = os.path.join(harness_dir, filename)
+        try:
+            doc = yaml.safe_load(read_text(path)) or {}
+        except yaml.YAMLError as exc:
+            raise CannotRun(f"{path} does not parse as YAML: {exc}") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("base"), str):
+            continue
+        source = os.path.normpath(os.path.join("harness", filename))
+        agent = agents.get(source)
+        if agent is None:
+            raise CannotRun(
+                f"{path} has a base: pin but no agent in "
+                ".fullsend/config.yaml registers it; add the agent or move "
+                "the base by hand"
+            )
+        pairs.append((agent, path))
+    return pairs
+
+
+def harness_diff(path, before, after, checkout):
+    relative = os.path.relpath(path, checkout)
+    return "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{relative}",
+            tofile=f"b/{relative}",
+        )
+    )
+
+
+def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
+    if not os.path.isfile(REWRITER):
+        out(
+            "pins is not available yet: it depends on KFLUXDP-1482. Running "
+            "fullsend agent update without the rewriter would move a harness "
+            "base ref and leave its digest stale, so the command refuses."
+        )
+        return EXIT_CANNOT_CHECK
+    guard = judge_manifest_pin(pin_text(), read_text(manifest))
+    if guard.exit_status:
+        out(guard.text)
+        return guard.exit_status
+    try:
+        doc = check_status.parse_manifest(read_text(manifest), "the manifest")
+        entries = check_status.declared_entries(doc, "the manifest")
+        if check_status.match_entry(repo, entries, "the manifest") is None:
+            out(f"problem: {repo} is not declared in {manifest}")
+            return EXIT_CANNOT_CHECK
+    except check_status.CannotCheck as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if not os.path.isdir(checkout):
+        out(f"problem: {checkout} is not a directory")
+        return EXIT_CANNOT_CHECK
+    try:
+        tag = check_fleet_pin.read_pin(pin_text())
+        build = ensure_build(tag, run, out)
+        image = resolve_sandbox_image(build.source)
+        pairs = harnesses_with_base(checkout)
+        agents_sha = resolve_agents_sha(tag, run) if pairs else None
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    before = {path: read_text(path) for _, path in pairs}
+    updated = 0
+    for agent, _ in pairs:
+        result = run(
+            [
+                os.path.join(build.destination, "fullsend"),
+                "agent",
+                "update",
+                agent,
+                agents_sha,
+                "--fullsend-dir",
+                os.path.join(checkout, ".fullsend"),
+            ]
+        )
+        if result.stdout.strip():
+            out(result.stdout.strip())
+        if result.returncode != EXIT_PASS:
+            message = (result.stderr or result.stdout).strip()
+            out(
+                f"problem: fullsend agent update {agent} failed after "
+                f"{updated} of {len(pairs)} harness(es); the checkout is "
+                f"partially updated: {message}"
+            )
+            return EXIT_CANNOT_CHECK
+        updated += 1
+    out("agent update diff:")
+    changed = False
+    for _, path in pairs:
+        after = read_text(path)
+        if after == before[path]:
+            continue
+        changed = True
+        out(harness_diff(path, before[path], after, checkout))
+    if not changed:
+        out("(no harness base or digest changed)")
+    result = run(
+        [
+            sys.executable,
+            REWRITER,
+            checkout,
+            "--tag",
+            tag,
+            "--commit",
+            build.revision,
+            "--sandbox-image",
+            image,
+        ]
+    )
+    out("rewriter diff:")
+    out(result.stdout.rstrip() or "(no workflow or image pin changed)")
+    if result.stderr.strip():
+        out(result.stderr.strip())
+    if result.returncode not in (EXIT_PASS, EXIT_FAIL):
+        out(
+            "problem: the rewriter could not check the checkout after agent "
+            "update; harness bases are moved, workflow pins are not"
+        )
+        return EXIT_CANNOT_CHECK
+    changed = changed or result.returncode == EXIT_FAIL
+    if changed:
+        out("checkout updated; review the diffs, then commit or discard them")
+        return EXIT_FAIL
+    out("nothing to change")
+    return EXIT_PASS
+
+
+FULLSEND_REMOTE = "https://github.com/fullsend-ai/fullsend.git"
+SCHEMA_PATHS = (
+    "internal/repos/manifest.go",
+    "internal/config/config.go",
+)
+TAG_KEY_RE = re.compile(
+    r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$"
+)
+SCHEMA_FIELD_RE = re.compile(r'yaml:"([^",]+)')
+BREAKING_RE = re.compile(r"^[A-Za-z]+(?:\([^)]*\))?!:")
+AGENTS_LINK_RE = re.compile(
+    r"fullsend-ai/agents[^\n]{0,80}?(v\d+\.\d+\.\d+)"
+)
+
+
+def parse_remote_tags(text):
+    """The release tags named by a `git ls-remote --tags` listing."""
+    tags = set()
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        ref = parts[1]
+        if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+            tags.add(ref[len("refs/tags/"):])
+    return sorted(tags)
+
+
+def tag_key(tag):
+    match = TAG_KEY_RE.match(tag)
+    if match is None:
+        return None
+    core = tuple(int(part) for part in match.groups()[:3])
+    prerelease = match.group(4)
+    if prerelease is None:
+        return core + (1, "")
+    return core + (0, prerelease)
+
+
+def tags_in_range(tags, from_tag, to_tag):
+    """Stable release tags after FROM up to and including TO, oldest first."""
+    low, high = tag_key(from_tag), tag_key(to_tag)
+    if low is None or high is None or low >= high:
+        raise CannotRun(
+            f"bump range {from_tag} -> {to_tag} is not ordered stable releases"
+        )
+    selected = [
+        tag for tag in tags if (key := tag_key(tag)) and low < key <= high
+    ]
+    return sorted(selected, key=tag_key)
+
+
+def schema_fields(text):
+    """The repos.yaml field names a fullsend manifest source declares."""
+    return {
+        match.group(1)
+        for match in SCHEMA_FIELD_RE.finditer(text)
+        if match.group(1) != "-"
+    }
+
+
+def schema_delta(from_text, to_text):
+    before = schema_fields(from_text)
+    after = schema_fields(to_text)
+    return sorted(after - before), sorted(before - after)
+
+
+def breaking_subjects(commits):
+    """The conventional `type(scope)!:` subjects in a compare result."""
+    found = []
+    for commit in commits:
+        message = (commit.get("commit") or {}).get("message") or ""
+        subject = message.splitlines()[0] if message else ""
+        if BREAKING_RE.match(subject):
+            found.append((commit.get("sha", "")[:12], subject))
+    return found
+
+
+def agents_tag_from_body(body):
+    match = AGENTS_LINK_RE.search(body or "")
+    return match.group(1) if match else None
+
+
+def pin_at(ref, run=run_command):
+    result = git(run, "show", f"{ref}:fullsend.pin")
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot read fullsend.pin at {ref}: {result.stderr.strip()}")
+    try:
+        return check_fleet_pin.read_pin(result.stdout)
+    except ValueError as exc:
+        raise CannotRun(f"fullsend.pin at {ref}: {exc}") from exc
+
+
+def resolve_tag(tag, run=run_command, remote=FULLSEND_REMOTE):
+    result = run(
+        [
+            "git",
+            "ls-remote",
+            "--tags",
+            remote,
+            f"refs/tags/{tag}",
+            f"refs/tags/{tag}^{{}}",
+        ]
+    )
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot list {remote}: {result.stderr.strip()}")
+    sha = parse_tag(result.stdout, tag)
+    if sha is None:
+        raise CannotRun(f"{remote} has no tag {tag}")
+    return sha
+
+
+def materialize_manifests(ref, root, run=run_command):
+    names = git(run, "ls-tree", "-z", "-r", "--name-only", ref, "--", "manifests")
+    if names.returncode != EXIT_PASS:
+        raise CannotRun(
+            f"cannot list manifests at {ref}: {names.stderr.strip()}"
+        )
+    paths = []
+    for relative in names.stdout.split("\0"):
+        if not relative or os.path.basename(relative) != "repos.yaml":
+            continue
+        shown = git(run, "show", f"{ref}:{relative}")
+        if shown.returncode != EXIT_PASS:
+            raise CannotRun(
+                f"cannot read {relative} at {ref}: {shown.stderr.strip()}"
+            )
+        destination = os.path.join(root, relative)
+        try:
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            with open(destination, "w", encoding="utf-8") as handle:
+                handle.write(shown.stdout)
+        except OSError as exc:
+            raise CannotRun(f"cannot stage {relative}: {exc}") from exc
+        paths.append((relative, destination))
+    return paths
+
+
+def github_json(url, token):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise CannotRun(f"GitHub API {url}: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"GitHub API {url}: {exc}") from exc
+
+
+def github_text(url, token):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github.raw",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise CannotRun(f"GitHub raw {url}: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"GitHub raw {url}: {exc}") from exc
+
+
+def bump_material(
+    from_ref,
+    to_ref,
+    from_tag,
+    to_tag,
+    dry_runs,
+    staleness,
+    releases,
+    agents,
+    diff,
+    added,
+    removed,
+    breaking,
+):
+    lines = [
+        f"# Bump review material: {from_ref} ({from_tag}) -> "
+        f"{to_ref} ({to_tag})",
+        "",
+        "## Install dry run",
+        f"staleness: {staleness}",
+        "",
+    ]
+    for name, code, output in dry_runs:
+        lines += [f"### {name}", f"exit: {code}", output or "(no output)", ""]
+    lines += ["## Release notes (oldest first)", ""]
+    if not releases:
+        lines += ["(no releases in range)", ""]
+    for (tag, body), (agent_tag, agent_body) in zip(releases, agents):
+        lines += [
+            f"### {tag}",
+            body or "(no release notes)",
+            f"### fullsend-ai/agents {agent_tag or '(no link)'}",
+            agent_body or "(no agents release notes)",
+            "",
+        ]
+    lines += [
+        "## Manifest diff",
+        "```diff",
+        diff.rstrip() or "(no manifest changes)",
+        "```",
+        "",
+        "## Schema delta",
+        "added: " + (", ".join(added) or "(none)"),
+        "removed: " + (", ".join(removed) or "(none)"),
+    ]
+    lines += ["", "## Breaking markers", ""]
+    if breaking:
+        lines += [f"- {sha} {subject}" for sha, subject in breaking]
+    else:
+        lines.append("(none)")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_bump_review(
+    from_ref,
+    to_ref,
+    run=run_command,
+    operator=operator,
+    out=print,
+    get_json=github_json,
+    get_text=github_text,
+):
+    token = authenticate(run, operator, out)
+    try:
+        from_pin = pin_at(from_ref, run)
+        to_pin = pin_at(to_ref, run)
+        if from_pin == to_pin:
+            raise CannotRun(f"{from_ref} and {to_ref} pin the same release")
+        diff = git(run, "diff", from_ref, to_ref, "--", "manifests")
+        if diff.returncode != EXIT_PASS:
+            raise CannotRun(f"cannot diff the manifests: {diff.stderr.strip()}")
+        tags_result = run(["git", "ls-remote", "--tags", FULLSEND_REMOTE])
+        if tags_result.returncode != EXIT_PASS:
+            raise CannotRun(f"cannot list {FULLSEND_REMOTE} tags")
+        range_tags = tags_in_range(
+            parse_remote_tags(tags_result.stdout), from_pin, to_pin
+        )
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".pin", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(to_pin + "\n")
+            pin_file = handle.name
+        try:
+            build = ensure_build(
+                to_pin, run, lambda *a: None, pin_file=pin_file
+            )
+        finally:
+            os.unlink(pin_file)
+        to_commit = resolve_tag(to_pin, run)
+        if build.revision == to_commit:
+            staleness = f"fresh (built from {build.revision})"
+        else:
+            staleness = (
+                f"STALE (built from {build.revision}, {to_pin} is "
+                f"{to_commit})"
+            )
+        with tempfile.TemporaryDirectory() as root:
+            manifests = materialize_manifests(to_ref, root, run)
+            if not manifests:
+                raise CannotRun(f"{to_ref} holds no manifests/repos.yaml")
+            env = dict(os.environ, GH_TOKEN=token)
+            dry_runs = []
+            for name, path in manifests:
+                result = run(
+                    [
+                        os.path.join(build.destination, "fullsend"),
+                        "repos",
+                        "install",
+                        "--dry-run",
+                        "-f",
+                        path,
+                    ],
+                    env=env,
+                )
+                output = (result.stdout + result.stderr).strip()
+                dry_runs.append((name, result.returncode, output))
+        releases = []
+        agents = []
+        for tag in range_tags:
+            release = get_json(
+                "https://api.github.com/repos/fullsend-ai/fullsend/"
+                f"releases/tags/{tag}",
+                token,
+            )
+            body = (release or {}).get("body") or ""
+            releases.append((tag, body))
+            agents_tag = agents_tag_from_body(body)
+            if agents_tag is None:
+                agents.append((None, ""))
+                continue
+            agent_release = get_json(
+                "https://api.github.com/repos/fullsend-ai/agents/"
+                f"releases/tags/{agents_tag}",
+                token,
+            )
+            agents.append(
+                (agents_tag, (agent_release or {}).get("body") or "")
+            )
+        from_parts = []
+        to_parts = []
+        for path in SCHEMA_PATHS:
+            for tag, parts in ((from_pin, from_parts), (to_pin, to_parts)):
+                text = get_text(
+                    f"https://raw.githubusercontent.com/fullsend-ai/fullsend/"
+                    f"{tag}/{path}",
+                    token,
+                )
+                if not text:
+                    raise CannotRun(f"cannot read {path} at {tag}")
+                parts.append(text)
+        added, removed = schema_delta(
+            "\n".join(from_parts), "\n".join(to_parts)
+        )
+        compare = get_json(
+            "https://api.github.com/repos/fullsend-ai/fullsend/compare/"
+            f"{from_pin}...{to_pin}",
+            token,
+        )
+        if compare is None:
+            raise CannotRun(f"cannot compare {from_pin}...{to_pin}")
+        breaking = breaking_subjects(compare.get("commits") or [])
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    out(
+        bump_material(
+            from_ref,
+            to_ref,
+            from_pin,
+            to_pin,
+            dry_runs,
+            staleness,
+            releases,
+            agents,
+            diff.stdout,
+            added,
+            removed,
+            breaking,
+        )
+    )
+    return EXIT_PASS
+
+
+def kept_drift_ready():
+    """True once KFLUXDP-1479 lands the script and implements kept_drift."""
+    return KEEP_DRIFT_IMPLEMENTED and os.path.isfile(KEEP_DRIFT)
+
+
+def kept_drift(manifest, repo, checkout, run=run_command, out=print):
+    """The kept-drift decision for one repository; waits for KFLUXDP-1479."""
+    raise CannotRun(
+        "the kept-drift decision depends on KFLUXDP-1479; converge stays "
+        "pending until it lands"
+    )
+
+
+def cmd_converge(
+    manifest,
+    repo,
+    checkout,
+    dry_run=False,
+    run=run_command,
+    operator=operator,
+    out=print,
+):
+    pending = []
+    if not os.path.isfile(REWRITER):
+        pending.append("KFLUXDP-1482 (the pin rewriter)")
+    if not kept_drift_ready():
+        pending.append("KFLUXDP-1479 (the kept-drift decision)")
+    if pending:
+        out("converge is not available yet: it depends on " + ", ".join(pending))
+        return EXIT_CANNOT_CHECK
+    try:
+        code = cmd_apply(
+            manifest,
+            run=run,
+            operator=operator,
+            out=out,
+            dry_run_only=dry_run,
+            announce_pins=False,
+            repo=repo,
+        )
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=install-failed")
+        return EXIT_CANNOT_CHECK
+    if code:
+        out(f"converge: repo={repo} decision=leave-open reason=install-failed")
+        return EXIT_CANNOT_CHECK
+    if dry_run:
+        out(f"converge: repo={repo} decision=pending reason=dry-run")
+        return EXIT_PASS
+    try:
+        code = cmd_pins(manifest, repo, checkout, run=run, out=out)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=pins-failed")
+        return EXIT_CANNOT_CHECK
+    if code not in (EXIT_PASS, EXIT_FAIL):
+        out(f"converge: repo={repo} decision=leave-open reason=pins-failed")
+        return EXIT_CANNOT_CHECK
+    try:
+        decision = kept_drift(manifest, repo, checkout, run=run, out=out)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=decision-failed")
+        return EXIT_CANNOT_CHECK
+    if not isinstance(decision, Decision):
+        out("problem: the kept-drift decision is not a Decision")
+        out(f"converge: repo={repo} decision=leave-open reason=decision-failed")
+        return EXIT_CANNOT_CHECK
+    value = decision.decision
+    if value not in (DECISION_CLOSE, DECISION_OPEN):
+        value = DECISION_OPEN
+    reason = decision.reason
+    if not re.fullmatch(r"[a-z0-9-]+", reason or ""):
+        reason = "unreported"
+    out(f"converge: repo={repo} decision={value} reason={reason}")
+    if value == DECISION_CLOSE:
+        out("next: close the pull request")
+    else:
+        out("next: commit the branch, then merge the pull request")
+    return EXIT_PASS
+
+
+def cmd_apply(
+    manifest,
+    run=run_command,
+    operator=operator,
+    out=print,
+    dry_run_only=False,
+    announce_pins=True,
+    repo=None,
+):
+    token = authenticate(run, operator, out)
+    guard = judge_manifest_pin(pin_text(), read_text(manifest))
+    if guard.exit_status:
+        out(guard.text)
+        return guard.exit_status
+    try:
+        absolute, _ = repo_relative(manifest)
+        pin = check_fleet_pin.read_pin(pin_text())
+        build = ensure_build(pin, run, out)
+    except (CannotRun, ValueError) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if probe_guard(build.revision, out):
+        return EXIT_FAIL
+    try:
+        dirty = manifest_dirty(manifest, run)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    verdict = judge_apply(dirty)
+    out(verdict.text)
+    if verdict.exit_status:
+        return verdict.exit_status
+    fullsend = os.path.join(build.destination, "fullsend")
+    env = dict(os.environ, GH_TOKEN=token)
+    dry_run, install = install_commands(fullsend, absolute, repo)
+    result = run(dry_run, env=env)
+    if result.stdout.strip():
+        out(result.stdout.strip())
+    if result.returncode != EXIT_PASS:
+        if result.stderr.strip():
+            out(result.stderr.strip())
+        return result.returncode
+    if dry_run_only:
+        out("dry run only; the real install was not run")
+        return EXIT_PASS
+    try:
+        if manifest_dirty(manifest, run):
+            out(
+                "refusing: the manifest changed during the dry run; run apply "
+                "again so the install sees what the dry run saw"
+            )
+            return EXIT_FAIL
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    result = run(install, env=env)
+    if result.stdout.strip():
+        out(result.stdout.strip())
+    if result.returncode != EXIT_PASS:
+        if result.stderr.strip():
+            out(result.stderr.strip())
+        return result.returncode
+    out("manifest after install:")
+    diff = git(run, "diff", "--", manifest).stdout.rstrip()
+    out(diff or "no change to the manifest")
+    if announce_pins:
+        out(
+            f"next: run `pins {manifest} OWNER/REPO CHECKOUT` on each branch "
+            "install opened; local apply stops before the pins install does "
+            "not write"
+        )
+    return EXIT_PASS
+
+
+def cmd_fixup(manifest, out=print):
+    out(
+        "fixup is not available yet: it depends on KFLUXDP-1479. When it lands, "
+        "it compares the kept render with the default branch; equal means "
+        '"nothing to deliver, close the pull request", with no write.'
+    )
+    return EXIT_CANNOT_CHECK
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Run the local fullsend operator loop."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    validate = commands.add_parser(
+        "validate", help="pin, overlap, expected drift, validator"
+    )
+    validate.add_argument(
+        "manifests", nargs="*", help="defaults to every manifests/**/repos.yaml"
+    )
+    status = commands.add_parser(
+        "status", help="repos status --json, rendered as drift"
+    )
+    status.add_argument("manifest")
+    plan = commands.add_parser("plan", help="what a branch would touch")
+    plan.add_argument("base")
+    plan.add_argument("head")
+    apply = commands.add_parser("apply", help="install --dry-run, then install")
+    apply.add_argument("manifest")
+    drift = commands.add_parser("drift", help="what the nightly report would do")
+    drift.add_argument("manifest")
+    drift.add_argument("--issues", help="JSON list of the existing drift issues")
+    drift.add_argument(
+        "--run-url", default="local", help="the run that observed the status"
+    )
+    bump_review = commands.add_parser(
+        "bump-review", help="gather the material for a fullsend bump review"
+    )
+    bump_review.add_argument("from_ref")
+    bump_review.add_argument("to_ref")
+    converge = commands.add_parser(
+        "converge", help="install, pins and kept-drift in order"
+    )
+    converge.add_argument("manifest")
+    converge.add_argument("repo")
+    converge.add_argument("checkout")
+    converge.add_argument(
+        "--dry-run", action="store_true", help="stop after the install dry run"
+    )
+    pins = commands.add_parser(
+        "pins", help="move the pins install does not manage (waits for 1482)"
+    )
+    pins.add_argument("manifest")
+    pins.add_argument("repo")
+    pins.add_argument("checkout")
+    fixup = commands.add_parser(
+        "fixup", help="kept-drift verdict (waits for KFLUXDP-1479)"
+    )
+    fixup.add_argument("manifest")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "validate":
+            return cmd_validate(args.manifests)
+        if args.command == "status":
+            return cmd_status(args.manifest)
+        if args.command == "plan":
+            return cmd_plan(args.base, args.head)
+        if args.command == "apply":
+            return cmd_apply(args.manifest)
+        if args.command == "drift":
+            return cmd_drift(args.manifest, args.issues, args.run_url)
+        if args.command == "pins":
+            return cmd_pins(args.manifest, args.repo, args.checkout)
+        if args.command == "bump-review":
+            return cmd_bump_review(args.from_ref, args.to_ref)
+        if args.command == "converge":
+            return cmd_converge(
+                args.manifest,
+                args.repo,
+                args.checkout,
+                dry_run=args.dry_run,
+            )
+        return cmd_fixup(args.manifest)
+    except CannotRun as exc:
+        print(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

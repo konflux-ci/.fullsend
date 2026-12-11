@@ -44,3 +44,13 @@ Determine:
 
 Use these criteria as checkpoints. If a checkpoint fails, fix the root
 cause — do not weaken the check.
+
+## 5. The local operator loop
+
+The loop ships in this repository as a skill:
+[`skills/fullsend-fleet/SKILL.md`](skills/fullsend-fleet/SKILL.md). The shared
+driver at `hack/fleet.py` provides `validate`, `status`, `plan`, `apply`,
+`drift`, `bump-review`, `pins`, `converge` and `fixup` on the operator's own
+token; `pins` is live, while `fixup` and `converge` wait for KFLUXDP-1479. It
+does not replace the pull-request gate or the nightly report. Read it before converging a manifest by hand; do not reimplement its
+guardrails in an ad-hoc command.

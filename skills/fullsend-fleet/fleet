@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# The driver lives in hack/fleet.py so CI workflows and the local loop run
+# the same code. This shim carries the skill name and nothing else.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+exec python3 "$root/hack/fleet.py" "$@"
