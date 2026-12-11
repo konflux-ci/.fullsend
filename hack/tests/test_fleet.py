@@ -24,7 +24,6 @@ _spec = importlib.util.spec_from_file_location(
 fleet = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fleet)
 
-PIN = "v0.57.1\n"
 NAME = "konflux-ci/x"
 RELATIVE = "manifests/konflux-ci/repos.yaml"
 
@@ -68,36 +67,43 @@ def payload(fields=(), installed=True, name=NAME):
 
 class ValidateTests(unittest.TestCase):
     def test_a_manifest_matching_the_pin_and_its_checks_passes(self):
-        verdict = fleet.judge_validate(PIN, {"repos.yaml": manifest()})
+        verdict = fleet.judge_validate({"repos.yaml": manifest()})
         self.assertEqual(verdict.exit_status, 0)
         self.assertIn("verdict: pass", verdict.text)
 
     def test_a_manifest_pinned_elsewhere_fails(self):
-        verdict = fleet.judge_validate(PIN, {"repos.yaml": manifest("v0.56.1")})
+        verdict = fleet.judge_validate(
+            {"a.yaml": manifest(), "repos.yaml": manifest("v0.56.1")}
+        )
         self.assertEqual(verdict.exit_status, 1)
-        self.assertIn("is not the fleet pin", verdict.text)
+        self.assertIn("pin-agreement", verdict.text)
+        self.assertIn("is not the agreed", verdict.text)
 
     def test_the_pin_rule_is_the_tools_not_the_wrappers(self):
         """Change the tool's rule and the wrapper's verdict changes with it."""
-        failing = fleet.judge_validate(PIN, {"repos.yaml": manifest("v0.56.1")})
+        failing = fleet.judge_validate(
+            {"a.yaml": manifest(), "repos.yaml": manifest("v0.56.1")}
+        )
         self.assertEqual(failing.exit_status, 1)
         with mock.patch.object(
-            fleet.check_fleet_pin, "check_manifest_text", return_value=[]
+            fleet.check_fleet_pin, "check_agreement", return_value=[]
         ):
-            passing = fleet.judge_validate(PIN, {"repos.yaml": manifest("v0.56.1")})
+            passing = fleet.judge_validate(
+                {"a.yaml": manifest(), "repos.yaml": manifest("v0.56.1")}
+            )
         self.assertEqual(passing.exit_status, 0)
 
     def test_a_failing_expected_drift_file_fails(self):
         text = "repos:\n  - name: konflux-ci/not-declared\n"
         verdict = fleet.judge_validate(
-            PIN, {"repos.yaml": manifest()}, {"repos.yaml": text}
+            {"repos.yaml": manifest()}, {"repos.yaml": text}
         )
         self.assertEqual(verdict.exit_status, 1)
         self.assertIn("not declared", verdict.text)
 
     def test_a_failing_cli_check_fails(self):
         verdict = fleet.judge_validate(
-            PIN, {"repos.yaml": manifest()}, cli_checks=[("overlap", 1, "FAIL x")]
+            {"repos.yaml": manifest()}, cli_checks=[("overlap", 1, "FAIL x")]
         )
         self.assertEqual(verdict.exit_status, 1)
         self.assertIn("FAIL x", verdict.text)
@@ -224,12 +230,6 @@ class ApplyGuardTests(unittest.TestCase):
     def test_a_matching_probe_build_is_allowed(self):
         self.assertEqual(fleet.judge_probe("abc", "abc").exit_status, 0)
 
-    def test_a_manifest_pin_that_disagrees_stops(self):
-        verdict = fleet.judge_manifest_pin(PIN, manifest("v0.56.1"))
-        self.assertEqual(verdict.exit_status, 2)
-        self.assertIn("v0.56.1", verdict.text)
-
-
 class Result:
     def __init__(self, code=0, out="", err=""):
         self.returncode = code
@@ -245,7 +245,6 @@ class LocalFixture(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.saved = (
             fleet.BUILD_ROOT,
-            fleet.PIN_FILE,
             fleet.TMP_PROBE_RECORD,
             fleet.ROOT,
             fleet.HACK,
@@ -264,9 +263,6 @@ class LocalFixture(unittest.TestCase):
         with open(self.probe, "w", encoding="utf-8") as handle:
             handle.write("abc\n")
         fleet.TMP_PROBE_RECORD = self.probe
-        fleet.PIN_FILE = os.path.join(self.tmp.name, "fullsend.pin")
-        with open(fleet.PIN_FILE, "w", encoding="utf-8") as handle:
-            handle.write(PIN)
         fleet.ROOT = self.tmp.name
         self.repo_manifest = os.path.join(
             self.tmp.name, "manifests", "konflux-ci", "repos.yaml"
@@ -305,7 +301,6 @@ class LocalFixture(unittest.TestCase):
     def restore(self):
         (
             fleet.BUILD_ROOT,
-            fleet.PIN_FILE,
             fleet.TMP_PROBE_RECORD,
             fleet.ROOT,
             fleet.HACK,
@@ -400,7 +395,7 @@ class BuildCacheTests(LocalFixture):
         fleet.BUILD_ROOT = bad
         with self.assertRaises(fleet.CannotRun):
             fleet.ensure_build(
-                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+                "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
     def test_a_symlinked_build_destination_is_refused(self):
@@ -411,7 +406,7 @@ class BuildCacheTests(LocalFixture):
         os.symlink(target, os.path.join(fleet.BUILD_ROOT, fleet.build_key("v0.57.1")))
         with self.assertRaises(fleet.CannotRun):
             fleet.ensure_build(
-                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+                "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
     def test_a_missing_source_checkout_triggers_a_rebuild_with_it(self):
@@ -433,9 +428,12 @@ class BuildCacheTests(LocalFixture):
                 handle.write("abc\n")
             return Result()
 
-        fleet.ensure_build("v0.57.1", run=run, out=lambda *a: None)
+        fleet.ensure_build("v0.57.1", "manifest.yaml", run=run, out=lambda *a: None)
         self.assertIn("--source-checkout", calls[0])
         self.assertIn(os.path.join(destination, "source"), calls[0])
+        self.assertIn("--ref", calls[0])
+        self.assertIn("v0.57.1", calls[0])
+        self.assertNotIn("--pin", calls[0])
 
     def test_ensure_build_publishes_the_checkout_to_the_workflow(self):
         github_env = os.path.join(self.tmp.name, "github-env")
@@ -443,7 +441,7 @@ class BuildCacheTests(LocalFixture):
             pass
         os.environ["GITHUB_ENV"] = github_env
         build = fleet.ensure_build(
-            "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+            "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
         )
         with open(github_env, encoding="utf-8") as handle:
             self.assertIn(f"FULLSEND_SRC={build.source}\n", handle.read())
@@ -452,13 +450,13 @@ class BuildCacheTests(LocalFixture):
         os.environ["GITHUB_ENV"] = self.tmp.name
         with self.assertRaises(fleet.CannotRun):
             fleet.ensure_build(
-                "v0.57.1", run=lambda *a, **k: Result(), out=lambda *a: None
+                "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
     def test_ensure_build_exports_the_pinned_checkout_for_managed_paths(self):
         lines = []
         build = fleet.ensure_build(
-            "v0.57.1", run=lambda *a, **k: Result(), out=lines.append
+            "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lines.append
         )
         self.assertEqual(os.environ.get("FULLSEND_SRC"), build.source)
         self.assertEqual(build.source, os.path.join(build.destination, "source"))
@@ -528,6 +526,26 @@ class EntryTests(LocalFixture):
             )
         self.assertEqual(code, 1)
         self.assertIn("bad manifest", out.getvalue())
+
+    def test_validate_reports_a_draft_that_disagrees_with_the_repository(self):
+        self.prebuild("v0.56.1", "abc")
+        draft = os.path.join(self.tmp.name, "drafts", "repos.yaml")
+        os.makedirs(os.path.dirname(draft))
+        with open(draft, "w", encoding="utf-8") as handle:
+            handle.write(manifest("v0.56.1"))
+        responses = [
+            ("check-manifest-overlap.sh", Result(0, "checked 2")),
+            ("validate-manifest", Result(0, "")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_validate(
+                [draft], run=self.run_fake(responses)
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("pin-agreement", out.getvalue())
+        self.assertIn("v0.56.1", out.getvalue())
+        self.assertIn("v0.57.1", out.getvalue())
 
     def test_validate_overlap_covers_fleet_and_the_named_draft(self):
         fleet_manifest = os.path.join(
@@ -1260,12 +1278,12 @@ class BumpReviewTests(LocalFixture):
         def run(command, **kwargs):
             calls.append(list(command))
             joined = " ".join(command)
-            if "main:fullsend.pin" in joined:
-                return Result(0, "v0.57.1\n")
-            if "bump:fullsend.pin" in joined:
-                return Result(0, "v0.58.0\n")
+            if "diff" in command and "--name-only" in command:
+                return Result(0, "manifests/konflux-ci/repos.yaml\n")
+            if "main:manifests/" in joined:
+                return Result(0, manifest("v0.57.1"))
             if "bump:manifests/" in joined:
-                return Result(0, manifest())
+                return Result(0, manifest("v0.58.0"))
             if "refs/tags/v0.58.0" in joined:
                 return Result(0, f"{tag_revision}\trefs/tags/v0.58.0\n")
             if "ls-remote" in command:
@@ -1440,6 +1458,23 @@ class ApplyEntryTests(LocalFixture):
         self.assertEqual(code, 1)
         self.assertIn("dirty", out.getvalue())
         self.assertFalse(any("install" in call for call in calls))
+
+    def test_apply_refuses_a_manifest_without_a_ref_before_building(self):
+        manifest_path = os.path.join(self.tmp.name, "repos.yaml")
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            handle.write("version: 1\ngithub:\n    repos: []\n")
+        calls = []
+        seen = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=self.run_fake([], calls, seen),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("fullsend_ref", out.getvalue())
+        self.assertEqual(calls, [])
 
     def test_apply_refuses_a_manifest_outside_the_checkout(self):
         calls = []

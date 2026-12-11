@@ -1,4 +1,4 @@
-"""Tests for the fleet-pin check: pin equality and rendered refs.
+"""Tests for the pin checks: manifest agreement and rendered refs.
 
 Both checks are pure text-in/verdict-out, so nothing here touches the network
 or the fullsend CLI.
@@ -45,36 +45,43 @@ def quoted_workflow(ref=COMMIT, comment=PIN, quote='"'):
     )
 
 
-class PinFileTests(unittest.TestCase):
-    def test_single_line_pin(self):
-        self.assertEqual(cfp.read_pin("v0.57.1\n"), PIN)
+class AgreementTests(unittest.TestCase):
+    def test_manifests_that_agree_pass(self):
+        self.assertEqual(
+            cfp.check_agreement(
+                {"a.yaml": manifest(PIN), "b.yaml": manifest(PIN)}
+            ),
+            [],
+        )
 
-    def test_surrounding_whitespace_is_ignored(self):
-        self.assertEqual(cfp.read_pin("  v0.57.1  \n\n"), PIN)
-
-    def test_invalid_characters_rejected(self):
-        with self.assertRaises(ValueError):
-            cfp.read_pin("v0.57.1 # not a pin\n")
-
-    def test_second_line_rejected(self):
-        with self.assertRaises(ValueError):
-            cfp.read_pin("v0.57.1\nv0.58.0\n")
-
-
-class ManifestPinTests(unittest.TestCase):
-    def test_manifest_matching_pin_passes(self):
-        self.assertEqual(cfp.check_manifest_text(manifest(PIN), PIN), [])
-
-    def test_manifest_that_differs_names_both_values(self):
-        problems = cfp.check_manifest_text(manifest("v0.56.1"), PIN)
+    def test_one_manifest_that_differs_names_it_and_both_values(self):
+        problems = cfp.check_agreement(
+            {"a.yaml": manifest(PIN), "b.yaml": manifest("v0.56.1")}
+        )
         self.assertEqual(len(problems), 1)
+        self.assertIn("b.yaml", problems[0])
         self.assertIn("v0.56.1", problems[0])
         self.assertIn(PIN, problems[0])
 
-    def test_missing_ref_fails(self):
-        problems = cfp.check_manifest_text(manifest(None), PIN)
+    def test_a_manifest_without_a_ref_is_named(self):
+        problems = cfp.check_agreement(
+            {"a.yaml": manifest(PIN), "b.yaml": manifest(None)}
+        )
         self.assertEqual(len(problems), 1)
+        self.assertIn("b.yaml", problems[0])
         self.assertIn("missing", problems[0])
+
+    def test_every_disagreeing_manifest_is_reported(self):
+        problems = cfp.check_agreement(
+            {
+                "a.yaml": manifest(PIN),
+                "b.yaml": manifest("v0.56.1"),
+                "c.yaml": manifest("v0.55.0"),
+            }
+        )
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(any("b.yaml" in problem for problem in problems))
+        self.assertTrue(any("c.yaml" in problem for problem in problems))
 
     def test_only_the_github_section_is_checked(self):
         text = (
@@ -82,7 +89,7 @@ class ManifestPinTests(unittest.TestCase):
             f"github:\n    fullsend_ref: {PIN}\n"
             "gitlab:\n    fullsend_ref: v0.56.1\n"
         )
-        self.assertEqual(cfp.check_manifest_text(text, PIN), [])
+        self.assertEqual(cfp.check_agreement({"a.yaml": text}), [])
 
 
 class RenderedRefTests(unittest.TestCase):
@@ -203,34 +210,34 @@ class CliTests(unittest.TestCase):
             text=True,
         )
 
-    def test_manifest_cli_exit_status_and_output(self):
+    def test_agreement_cli_exit_status_and_output(self):
         with tempfile.TemporaryDirectory() as tmp:
-            pin_file = os.path.join(tmp, "fullsend.pin")
+            good = os.path.join(tmp, "good.yaml")
             bad = os.path.join(tmp, "repos.yaml")
-            with open(pin_file, "w") as fh:
-                fh.write(PIN + "\n")
+            with open(good, "w") as fh:
+                fh.write(manifest(PIN))
             with open(bad, "w") as fh:
                 fh.write(manifest("v0.56.1"))
-            out = self.run_cli("manifest", pin_file, bad)
+            out = self.run_cli("agreement", good, bad)
             self.assertEqual(out.returncode, 1)
             self.assertIn("v0.56.1", out.stdout)
             self.assertIn(PIN, out.stdout)
 
-    def test_pin_cli_prints_the_pin(self):
+    def test_ref_cli_prints_the_manifest_ref(self):
         with tempfile.TemporaryDirectory() as tmp:
-            pin_file = os.path.join(tmp, "fullsend.pin")
-            with open(pin_file, "w") as fh:
-                fh.write(PIN + "\n")
-            out = self.run_cli("pin", pin_file)
+            path = os.path.join(tmp, "repos.yaml")
+            with open(path, "w") as fh:
+                fh.write(manifest(PIN))
+            out = self.run_cli("ref", path)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(out.stdout.strip(), PIN)
 
-    def test_pin_cli_rejects_a_malformed_file(self):
+    def test_ref_cli_rejects_a_manifest_without_one(self):
         with tempfile.TemporaryDirectory() as tmp:
-            pin_file = os.path.join(tmp, "fullsend.pin")
-            with open(pin_file, "w") as fh:
-                fh.write("v0.57.1\nv0.58.0\n")
-            out = self.run_cli("pin", pin_file)
+            path = os.path.join(tmp, "repos.yaml")
+            with open(path, "w") as fh:
+                fh.write(manifest(None))
+            out = self.run_cli("ref", path)
             self.assertEqual(out.returncode, 2)
 
     def test_refs_cli_fails_a_quoted_mismatch(self):

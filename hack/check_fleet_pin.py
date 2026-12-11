@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Check the fleet to its one pin.
+"""Check the fleet's pin agreement and its rendered refs.
 
 Two pure checks, both text in and verdict out:
 
-  manifest  every manifest's github.fullsend_ref equals the pin.
-  refs      every rendered reusable-workflow reference carries the pin tag
-            in its `# vX.Y.Z` comment, and (when the pin commit is known) the
-            ref is that tag's commit. A hand-edited ref that no longer matches
-            its tag fails.
+  agreement  every manifest's github.fullsend_ref equals every other's.
+  refs       every rendered reusable-workflow reference carries the tag in
+             its `# vX.Y.Z` comment, and (when the commit is known) the ref
+             is that tag's commit. A hand-edited ref that no longer matches
+             its tag fails.
+
+`ref` prints one manifest's own github.fullsend_ref, for a caller that has
+already proved agreement.
 
 usage:
-  check_fleet_pin.py pin PIN_FILE
-  check_fleet_pin.py manifest PIN_FILE MANIFEST...
+  check_fleet_pin.py agreement MANIFEST...
+  check_fleet_pin.py ref MANIFEST
   check_fleet_pin.py refs --tag TAG [--commit SHA] PATH...
 
 Exit status: 0 clean, 1 problems, 2 could not check.
 """
 
 import argparse
+from collections import Counter
 import os
 import re
 import sys
@@ -43,33 +47,43 @@ SHORT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,39}\Z")
 WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 
-def read_pin(text):
-    """The pin file is exactly one line holding the release tag."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        raise ValueError("pin file is empty")
-    if len(lines) > 1:
-        raise ValueError("pin file must hold exactly one line")
-    pin = lines[0]
-    if not PIN_RE.match(pin):
-        raise ValueError(f"pin contains invalid characters: {pin!r}")
-    return pin
-
-
-def check_manifest_text(text, pin):
+def manifest_ref(text):
+    """The manifest's github.fullsend_ref, or a ValueError naming why not."""
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        return [f"does not parse as YAML: {exc}"]
+        raise ValueError(f"does not parse as YAML: {exc}") from exc
     if not isinstance(doc, dict):
-        return ["does not parse as a manifest document"]
+        raise ValueError("does not parse as a manifest document")
     github = doc.get("github")
     ref = github.get("fullsend_ref") if isinstance(github, dict) else None
     if not isinstance(ref, str) or not ref:
-        return [f"github.fullsend_ref is missing (fleet pin {pin})"]
-    if ref != pin:
-        return [f"github.fullsend_ref {ref} is not the fleet pin {pin}"]
-    return []
+        raise ValueError("github.fullsend_ref is missing")
+    return ref
+
+
+def check_agreement(manifests):
+    """Every manifest declares the same github.fullsend_ref; report all problems."""
+    problems = []
+    values = {}
+    for path, text in manifests.items():
+        try:
+            values[path] = manifest_ref(text)
+        except ValueError as exc:
+            problems.append(f"{path}: {exc}")
+    counts = Counter(values.values())
+    if not counts:
+        return problems
+    # The most common value wins; a tie follows the first path in sorted order.
+    most = max(counts.values())
+    tied = {ref for ref, count in counts.items() if count == most}
+    agreed = next(values[path] for path in sorted(values) if values[path] in tied)
+    for path, ref in values.items():
+        if ref != agreed:
+            problems.append(
+                f"{path}: github.fullsend_ref {ref} is not the agreed {agreed}"
+            )
+    return problems
 
 
 def check_workflow_text(text, tag, commit, path="<text>"):
@@ -152,12 +166,13 @@ def main(argv):
     parser = argparse.ArgumentParser(add_help=True)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    pin_cmd = sub.add_parser("pin", help="print the fleet pin from its file")
-    pin_cmd.add_argument("pin_file")
+    ref_cmd = sub.add_parser("ref", help="print one manifest's fullsend_ref")
+    ref_cmd.add_argument("manifest")
 
-    manifest_cmd = sub.add_parser("manifest", help="check manifests against the pin")
-    manifest_cmd.add_argument("pin_file")
-    manifest_cmd.add_argument("manifests", nargs="+")
+    agreement_cmd = sub.add_parser(
+        "agreement", help="check that every manifest names the same ref"
+    )
+    agreement_cmd.add_argument("manifests", nargs="+")
 
     refs_cmd = sub.add_parser("refs", help="check rendered reusable-workflow refs")
     refs_cmd.add_argument("--tag", required=True)
@@ -166,36 +181,29 @@ def main(argv):
 
     args = parser.parse_args(argv)
 
-    if args.command == "pin":
+    if args.command == "ref":
         try:
-            with open(args.pin_file, encoding="utf-8") as fh:
-                print(read_pin(fh.read()))
+            with open(args.manifest, encoding="utf-8") as fh:
+                print(manifest_ref(fh.read()))
         except (OSError, ValueError) as exc:
-            print(f"error: {args.pin_file}: {exc}", file=sys.stderr)
+            print(f"error: {args.manifest}: {exc}", file=sys.stderr)
             return 2
         return 0
 
-    if args.command == "manifest":
-        try:
-            with open(args.pin_file, encoding="utf-8") as fh:
-                pin = read_pin(fh.read())
-        except (OSError, ValueError) as exc:
-            print(f"error: {args.pin_file}: {exc}", file=sys.stderr)
-            return 2
-        problems = []
+    if args.command == "agreement":
+        manifest_texts = {}
         for manifest in args.manifests:
             try:
                 with open(manifest, encoding="utf-8") as fh:
-                    text = fh.read()
+                    manifest_texts[manifest] = fh.read()
             except OSError as exc:
                 print(f"error: {manifest}: {exc}", file=sys.stderr)
                 return 2
-            for problem in check_manifest_text(text, pin):
-                problems.append(f"{manifest}: {problem}")
+        problems = check_agreement(manifest_texts)
         for problem in problems:
             print(f"  FAIL {problem}")
         print(
-            f"checked {len(args.manifests)} manifest(s) against the fleet pin {pin}, "
+            f"checked {len(args.manifests)} manifest(s) for pin agreement, "
             f"{len(problems)} problem(s)"
         )
         return 1 if problems else 0

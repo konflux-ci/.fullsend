@@ -5,11 +5,11 @@ Every verdict about a manifest comes from the tool in `hack/` that CI also
 runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
 `check_expected_drift.py`, `validate-manifest`, `check_status.py`,
 `plan_apply.py` and `drift_report.py`. The driver resolves the inputs those
-tools need (the pin's commit, the agents SHA, the sandbox image), sequences
-them, and enforces its own guardrails: the pin, the private build cache, the
-dirty manifest and the probe build. The `judge_*` functions take already-read
-inputs and return a verdict and an exit status without doing I/O; the `cmd_*`
-functions do the reading, git and subprocess work and print.
+tools need (the selected ref's commit, the agents SHA, the sandbox image),
+sequences them, and enforces its own guardrails: the ref, the private build
+cache, the dirty manifest and the probe build. The `judge_*` functions take
+already-read inputs and return a verdict and an exit status without doing
+I/O; the `cmd_*` functions do the reading, git and subprocess work and print.
 
 It does not replace the pull-request gate or the nightly report. Nothing here
 blocks a merge and nothing here runs on a schedule.
@@ -51,7 +51,6 @@ import yaml
 
 HACK = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HACK)
-PIN_FILE = os.path.join(ROOT, "fullsend.pin")
 sys.path.insert(0, HACK)
 
 import check_expected_drift  # noqa: E402
@@ -120,25 +119,21 @@ def _clean(problems):
     return Verdict("\n".join(lines), EXIT_FAIL if problems else EXIT_PASS)
 
 
-def judge_validate(pin_text, manifests, expected_drifts=None, cli_checks=()):
-    """Combine the pin, expected-drift, overlap and validator checks.
+def judge_validate(manifests, expected_drifts=None, cli_checks=()):
+    """Combine pin agreement, expected-drift, overlap and validator checks.
 
-    `manifests` maps a label to its text. `expected_drifts` maps the same
-    labels to the text of the `expected-drift.yaml` beside them, absent when
-    there is no such file. `cli_checks` is `(label, exit_status, output)` for
-    the checks that are only a command line (overlap, validate-manifest).
+    `manifests` maps a label to its text; agreement is a rule over all of
+    them. `expected_drifts` maps the labels to check to the text of the
+    `expected-drift.yaml` beside them, absent when there is no such file.
+    `cli_checks` is `(label, exit_status, output)` for the checks that are
+    only a command line (overlap, validate-manifest).
     """
-    try:
-        pin = check_fleet_pin.read_pin(pin_text)
-    except ValueError as exc:
-        return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
     problems = []
     try:
-        for label, text in manifests.items():
-            problems += [
-                f"pin: {label}: {problem}"
-                for problem in check_fleet_pin.check_manifest_text(text, pin)
-            ]
+        problems += [
+            f"pin-agreement: {problem}"
+            for problem in check_fleet_pin.check_agreement(manifests)
+        ]
         for label, text in manifests.items():
             expected = (expected_drifts or {}).get(label)
             if expected is not None:
@@ -152,22 +147,6 @@ def judge_validate(pin_text, manifests, expected_drifts=None, cli_checks=()):
         if status != EXIT_PASS:
             problems.append(f"{label}: exit {status}: {output.strip()}")
     return _clean(problems)
-
-
-def judge_manifest_pin(pin_text, manifest_text):
-    """Stop when one manifest's pin is not the fleet pin.
-
-    The other commands cannot proceed on a manifest off the pin, so this is
-    `cannot check` (2). `validate` reports the same mismatch as a failed
-    check (1) instead, because that is what CI does.
-    """
-    try:
-        pin = check_fleet_pin.read_pin(pin_text)
-    except ValueError as exc:
-        return Verdict(f"problem: {exc}", EXIT_CANNOT_CHECK)
-    problems = check_fleet_pin.check_manifest_text(manifest_text, pin)
-    text = "\n".join(f"problem: {problem}" for problem in problems)
-    return Verdict(text, EXIT_CANNOT_CHECK if problems else EXIT_PASS)
 
 
 def judge_status(head_text, base_text, payload_text, expected_drift=None):
@@ -305,8 +284,8 @@ def build_inputs_digest(root=HACK):
     return digest.hexdigest()[:16]
 
 
-def build_key(pin):
-    return f"{pin}-{build_inputs_digest()}"
+def build_key(ref):
+    return f"{ref}-{build_inputs_digest()}"
 
 
 def _require_private(path, directory):
@@ -346,8 +325,8 @@ def export_fullsend_src(source):
         raise CannotRun(f"cannot export FULLSEND_SRC to {github_env}: {exc}") from exc
 
 
-def ensure_build(pin, run=run_command, out=print, pin_file=PIN_FILE):
-    """Build the pinned CLI once, in a private cache keyed by its sources.
+def ensure_build(ref, manifest, run=run_command, out=print):
+    """Build the CLI once from `ref`, in a private cache keyed by its sources.
 
     The fetched release checkout is kept beside the binaries and exported as
     `FULLSEND_SRC`, so a managed-path lookup reads the release the CLI was
@@ -356,7 +335,7 @@ def ensure_build(pin, run=run_command, out=print, pin_file=PIN_FILE):
     already holds the managed set should pass it in and skip that lookup.
     """
     private_directory(BUILD_ROOT)
-    destination = os.path.join(BUILD_ROOT, build_key(pin))
+    destination = os.path.join(BUILD_ROOT, build_key(ref))
     private_directory(destination)
     source = os.path.join(destination, "source")
     artifacts = [
@@ -368,21 +347,22 @@ def ensure_build(pin, run=run_command, out=print, pin_file=PIN_FILE):
     if not current or not os.path.isdir(source):
         shutil.rmtree(destination)
         private_directory(destination)
-        out(f"building the CLI once from the pin: {pin}")
+        out(f"building the CLI once from the ref: {ref}")
         build = os.path.join(HACK, "build-fullsend.sh")
         result = run(
             [
                 build,
-                "--pin",
+                "--ref",
+                ref,
                 "--source-checkout",
                 source,
                 destination,
-                pin_file,
+                manifest,
             ]
         )
         if result.returncode != EXIT_PASS:
             raise CannotRun(
-                "hack/build-fullsend.sh --pin failed: "
+                f"hack/build-fullsend.sh --ref {ref} failed: "
                 + (result.stderr or "").strip()[-400:]
             )
     for path in artifacts:
@@ -508,8 +488,12 @@ def expected_drift_map(manifest):
     }
 
 
-def pin_text():
-    return read_text(PIN_FILE)
+def manifest_ref(manifest):
+    """The release ref this manifest pins, or CannotRun when it names none."""
+    try:
+        return check_fleet_pin.manifest_ref(read_text(manifest))
+    except ValueError as exc:
+        raise CannotRun(f"{manifest}: {exc}") from exc
 
 
 def default_base(run):
@@ -596,7 +580,7 @@ def read_git_revision(revision, run):
 
 def status_payload(manifest, run, out=print, token=None):
     """The pinned CLI's `repos status --json`; None when the probe guard stops."""
-    build = ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
+    build = ensure_build(manifest_ref(manifest), manifest, run, out)
     if probe_guard(build.revision, out):
         return None
     env = dict(os.environ, GH_TOKEN=token) if token else None
@@ -620,12 +604,13 @@ def status_payload(manifest, run, out=print, token=None):
 
 
 def live_status(manifest, run, operator, out):
-    """Authenticate, check the pin, and return `(exit_status, payload)`."""
+    """Authenticate, check the manifest's ref, and return `(status, payload)`."""
     token = authenticate(run, operator, out)
-    guard = judge_manifest_pin(pin_text(), read_text(manifest))
-    if guard.exit_status:
-        out(guard.text)
-        return guard.exit_status, None
+    try:
+        manifest_ref(manifest)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK, None
     try:
         payload = status_payload(manifest, run, out, token)
     except (CannotRun, ValueError) as exc:
@@ -641,15 +626,24 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         manifest_paths = all_manifests()
     if not manifest_paths:
         raise CannotRun("no manifest given and none found under manifests/")
-    try:
-        pin = check_fleet_pin.read_pin(pin_text())
-    except ValueError as exc:
-        out(f"problem: {exc}")
+    manifest_paths = [os.path.realpath(path) for path in manifest_paths]
+    paths = sorted(
+        {os.path.realpath(path) for path in all_manifests() + list(manifest_paths)}
+    )
+    texts = {path: read_text(path) for path in paths}
+    refs = []
+    for path in paths:
+        try:
+            refs.append((path, check_fleet_pin.manifest_ref(texts[path])))
+        except ValueError:
+            continue
+    if not refs:
+        out("problem: no manifest declares github.fullsend_ref")
         return EXIT_CANNOT_CHECK
-    build = ensure_build(pin, run, out)
+    build_path, ref = refs[0]
+    build = ensure_build(ref, build_path, run, out)
     if probe_guard(build.revision, out):
         return EXIT_FAIL
-    texts = {path: read_text(path) for path in manifest_paths}
     expected = {}
     for path in manifest_paths:
         if sidecar(path) is not None:
@@ -659,12 +653,9 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         result = run([os.path.join(build.destination, "validate-manifest"), path])
         output = result.stdout + result.stderr
         checks.append((f"validate-manifest {path}", result.returncode, output))
-    overlap_paths = sorted(
-        {os.path.realpath(path) for path in all_manifests() + list(manifest_paths)}
-    )
-    overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *overlap_paths])
+    overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *paths])
     checks.append(("overlap", overlap.returncode, overlap.stdout + overlap.stderr))
-    verdict = judge_validate(pin_text(), texts, expected, checks)
+    verdict = judge_validate(texts, expected, checks)
     out(verdict.text)
     return verdict.exit_status
 
@@ -839,10 +830,6 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
             "base ref and leave its digest stale, so the command refuses."
         )
         return EXIT_CANNOT_CHECK
-    guard = judge_manifest_pin(pin_text(), read_text(manifest))
-    if guard.exit_status:
-        out(guard.text)
-        return guard.exit_status
     try:
         doc = check_status.parse_manifest(read_text(manifest), "the manifest")
         entries = check_status.declared_entries(doc, "the manifest")
@@ -856,8 +843,8 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         out(f"problem: {checkout} is not a directory")
         return EXIT_CANNOT_CHECK
     try:
-        tag = check_fleet_pin.read_pin(pin_text())
-        build = ensure_build(tag, run, out)
+        tag = manifest_ref(manifest)
+        build = ensure_build(tag, manifest, run, out)
         image = resolve_sandbox_image(build.source)
         pairs = harnesses_with_base(checkout)
         agents_sha = resolve_agents_sha(tag, run) if pairs else None
@@ -1013,14 +1000,14 @@ def agents_tag_from_body(body):
     return match.group(1) if match else None
 
 
-def pin_at(ref, run=run_command):
-    result = git(run, "show", f"{ref}:fullsend.pin")
+def manifest_ref_at(ref, path, run=run_command):
+    result = git(run, "show", f"{ref}:{path}")
     if result.returncode != EXIT_PASS:
-        raise CannotRun(f"cannot read fullsend.pin at {ref}: {result.stderr.strip()}")
+        raise CannotRun(f"cannot read {path} at {ref}: {result.stderr.strip()}")
     try:
-        return check_fleet_pin.read_pin(result.stdout)
+        return check_fleet_pin.manifest_ref(result.stdout)
     except ValueError as exc:
-        raise CannotRun(f"fullsend.pin at {ref}: {exc}") from exc
+        raise CannotRun(f"{path} at {ref}: {exc}") from exc
 
 
 def resolve_tag(tag, run=run_command, remote=FULLSEND_REMOTE):
@@ -1170,8 +1157,19 @@ def cmd_bump_review(
 ):
     token = authenticate(run, operator, out)
     try:
-        from_pin = pin_at(from_ref, run)
-        to_pin = pin_at(to_ref, run)
+        changed = git(run, "diff", "--name-only", from_ref, to_ref, "--", "manifests")
+        if changed.returncode != EXIT_PASS:
+            raise CannotRun(f"cannot list the changed manifests: {changed.stderr.strip()}")
+        head_manifests = sorted(
+            path
+            for path in changed.stdout.splitlines()
+            if os.path.basename(path) == "repos.yaml"
+        )
+        if not head_manifests:
+            raise CannotRun(f"the diff {from_ref}..{to_ref} changes no manifest")
+        head_manifest = head_manifests[0]
+        from_pin = manifest_ref_at(from_ref, head_manifest, run)
+        to_pin = manifest_ref_at(to_ref, head_manifest, run)
         if from_pin == to_pin:
             raise CannotRun(f"{from_ref} and {to_ref} pin the same release")
         diff = git(run, "diff", from_ref, to_ref, "--", "manifests")
@@ -1183,17 +1181,7 @@ def cmd_bump_review(
         range_tags = tags_in_range(
             parse_remote_tags(tags_result.stdout), from_pin, to_pin
         )
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".pin", delete=False, encoding="utf-8"
-        ) as handle:
-            handle.write(to_pin + "\n")
-            pin_file = handle.name
-        try:
-            build = ensure_build(
-                to_pin, run, lambda *a: None, pin_file=pin_file
-            )
-        finally:
-            os.unlink(pin_file)
+        build = ensure_build(to_pin, head_manifest, run, lambda *a: None)
         to_commit = resolve_tag(to_pin, run)
         if build.revision == to_commit:
             staleness = f"fresh (built from {build.revision})"
@@ -1382,15 +1370,11 @@ def cmd_apply(
     repo=None,
 ):
     token = authenticate(run, operator, out)
-    guard = judge_manifest_pin(pin_text(), read_text(manifest))
-    if guard.exit_status:
-        out(guard.text)
-        return guard.exit_status
     try:
         absolute, _ = repo_relative(manifest)
-        pin = check_fleet_pin.read_pin(pin_text())
-        build = ensure_build(pin, run, out)
-    except (CannotRun, ValueError) as exc:
+        pin = manifest_ref(manifest)
+        build = ensure_build(pin, manifest, run, out)
+    except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
     if probe_guard(build.revision, out):
@@ -1461,7 +1445,7 @@ def main(argv):
     )
     commands = parser.add_subparsers(dest="command", required=True)
     validate = commands.add_parser(
-        "validate", help="pin, overlap, expected drift, validator"
+        "validate", help="pin-agreement, overlap, expected drift, validator"
     )
     validate.add_argument(
         "manifests", nargs="*", help="defaults to every manifests/**/repos.yaml"
