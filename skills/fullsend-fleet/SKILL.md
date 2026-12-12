@@ -29,7 +29,7 @@ skills/fullsend-fleet/fleet <command> ...
 
 | command | use | what does the work |
 |---|---|---|
-| `validate [MANIFEST ...]` | check manifests before you push | `hack/check_fleet_pin.py manifest`, `hack/check-manifest-overlap.sh`, `hack/check_expected_drift.py`, and the pinned `validate-manifest` |
+| `validate [MANIFEST ...]` | check manifests before you push | `hack/check_fleet_pin.py agreement`, `hack/check-manifest-overlap.sh`, `hack/check_expected_drift.py`, and the pinned `validate-manifest` |
 | `status MANIFEST` | one manifest's live drift, as the change-scoped check would report it | `fullsend repos status --json`, classified by `hack/check_status.py` |
 | `plan BASE HEAD` | what a branch would touch, before merging it | `hack/plan_apply.py` over the two git revisions |
 | `apply MANIFEST` | converge the fleet by hand | `fullsend repos install --dry-run`, then `install` |
@@ -42,9 +42,10 @@ skills/fullsend-fleet/fleet <command> ...
 Command notes:
 
 - `validate` checks every `manifests/**/repos.yaml` when given no arguments.
-  When you name one manifest, its pin, declarations and validator are checked,
-  and overlap still runs over everything in the repository plus the manifests
-  you named, so a draft outside `manifests/` cannot hide a duplicate.
+  Pin agreement and overlap always run over everything in the repository plus
+  the manifests you named, so a draft outside `manifests/` cannot hide a
+  duplicate or a different ref; when you name one manifest, its declarations
+  and validator are checked.
 - `status` judges the manifest as a change. The base is the manifest at
   `git merge-base HEAD origin/main`, so the verdict is the one the
   pull-request gate would give your branch. A manifest new against
@@ -68,18 +69,19 @@ is authenticated, and it stops if it cannot confirm a login. That same token is
 passed to the pinned CLI, which does not read the git credential store itself.
 
 `plan` is offline and uses no token. `validate` uses no token either, but its
-first run fetches the pin's release from GitHub to build `validate-manifest`;
-after that the build is cached by pin and by the local sources it compiles.
+first run fetches the selected ref's release from GitHub to build
+`validate-manifest`; after that the build is cached by ref and by the local
+sources it compiles.
 
 ## Guardrails the driver enforces
 
 These are not advice; the driver refuses without them:
 
 - **The pinned CLI is built once, in a private cache.** The first command that
-  needs the binary runs `hack/build-fullsend.sh --pin`, which proves the pin is
+  needs the binary runs `hack/build-fullsend.sh --ref`, which proves the ref is
   a release tag and builds `fullsend` and `validate-manifest` from that commit.
   The result is cached under `~/.cache/fullsend-fleet/` (or
-  `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the pin and a digest of the
+  `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the ref and a digest of the
   local validator sources and build script. The cache directory must be owned
   by you and private; a symlinked, foreign-owned, group- or world-writable
   path is refused. Nothing is reused from the old shared `/tmp` location.
@@ -95,8 +97,10 @@ These are not advice; the driver refuses without them:
   pin's commit, or the driver stops and tells you to rebuild; an empty record
   stops too. A checkout with no record has nothing stale to compare; the
   preview that renders bytes still refuses to run without one.
-- **A manifest off the pin stops the run.** Every command that reads a manifest
-  checks its `github.fullsend_ref` against `fullsend.pin` first.
+- **A manifest without a ref stops the run.** Every command that reads a
+  manifest requires its `github.fullsend_ref` first; that manifest's own ref
+  selects the CLI, and `validate`'s `pin-agreement` rule is what keeps every
+  manifest on the same release.
 - **`apply` refuses a dirty or untracked manifest.** The path must be a tracked
   file inside this checkout, and `git status` must succeed and be empty.
   `fullsend repos install` rewrites the file it is given while recording
@@ -196,8 +200,8 @@ Output discipline: no padding, no `@`-mentions, references written in full
 ## pins
 
 `pins` is the local counterpart of what CI runs after install. It resolves the
-tag and commit from `fullsend.pin`, the agents SHA from the same tag in
-`fullsend-ai/agents`, and the sandbox image from the pinned checkout. It runs
+tag and commit from the manifest's `fullsend_ref`, the agents SHA from the same
+tag in `fullsend-ai/agents`, and the sandbox image from the pinned checkout. It runs
 `fullsend agent update` for every `.fullsend/harness/*.yaml` that carries a
 `base:`, so the agents ref and its `#sha256=` digest move together, then runs
 `hack/rewrite_pins.py` for workflow `uses:` refs, action `version:` and the

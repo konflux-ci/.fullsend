@@ -15,10 +15,10 @@ sane. Nothing here is part of the shipped scaffold.
 | `update-harness-pins` (not written) | refresh `base: agents@<sha>#sha256=` in repo-owned harness files | **Deferred** — see `KFLUXDP-1448`; may not be needed at all if those files move into the manifest. |
 
 `build-fullsend.sh` and `manifest-validator/` live one level up and are
-permanent: the fleet repo's `manifest-check` workflow builds both once from the
-fleet pin (`fullsend.pin`, `--pin` mode) and shares the binaries with every job.
-The manifest mode is kept for these probes, which still render one manifest
-before a PR exists.
+permanent: the fleet repo's `manifest-check` workflow proves every manifest
+names the same ref, then builds both once from it (`--ref`) and shares the
+binaries with every job. The manifest mode is kept for these probes, which
+still render one manifest before a PR exists.
 
 ## Renderers (`main.go`, `build.sh`)
 

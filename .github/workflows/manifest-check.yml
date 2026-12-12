@@ -35,9 +35,10 @@ jobs:
           cat manifests.json
           echo "manifests=$(cat manifests.json)" >> "$GITHUB_OUTPUT"
 
-  # The fleet runs one Fullsend release, so the pipeline builds one CLI from the
-  # pin and the validate jobs download this artifact. A pin that does not
-  # resolve to a release commit fails here, before any manifest is judged.
+  # The fleet runs one Fullsend release, so this job proves every manifest
+  # names the same fullsend_ref, then builds one CLI from it. The validate jobs
+  # download that artifact; a ref that does not resolve to a release commit
+  # fails here, before any manifest is judged.
   pin:
     name: fleet-pin
     runs-on: ubuntu-24.04
@@ -50,11 +51,28 @@ jobs:
       - name: Test the pin checks
         run: python3 -B -m unittest discover -s hack/tests
 
-      - name: Build installer and validator once from the fleet pin
+      - name: Prove every manifest names the same fullsend_ref
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          manifests=(manifests/*/repos.yaml manifests/*/*/repos.yaml)
+          python3 hack/check_fleet_pin.py agreement "${manifests[@]}"
+
+      - name: Build installer and validator once from the agreed ref
         id: build
         run: |
           set -euo pipefail
-          bash hack/build-fullsend.sh --pin "$RUNNER_TEMP/fullsend-bin" fullsend.pin
+          shopt -s nullglob
+          # Agreement proved every manifest names the same ref, so any one
+          # names it. Take the first in sorted order: directory order is not a
+          # contract, and building two CLIs in one pipeline is the failure
+          # this single-binary job exists to prevent.
+          mapfile -t manifests < <(
+            printf '%s\n' manifests/*/repos.yaml manifests/*/*/repos.yaml | sort
+          )
+          agreed_ref=$(python3 hack/check_fleet_pin.py ref "${manifests[0]}")
+          bash hack/build-fullsend.sh --ref "$agreed_ref" \
+            "$RUNNER_TEMP/fullsend-bin" "${manifests[0]}"
           echo "tag=$(cat "$RUNNER_TEMP/fullsend-bin/fullsend-source-ref")" >> "$GITHUB_OUTPUT"
           echo "commit=$(cat "$RUNNER_TEMP/fullsend-bin/fullsend-source-revision")" >> "$GITHUB_OUTPUT"
 
@@ -110,11 +128,6 @@ jobs:
           chmod +x "$RUNNER_TEMP"/fullsend-bin/fullsend \
             "$RUNNER_TEMP"/fullsend-bin/validate-manifest
           echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
-
-      - name: Fail a manifest whose pin differs from the fleet pin
-        run: |
-          set -euo pipefail
-          python3 hack/check_fleet_pin.py manifest fullsend.pin "${{ matrix.manifest }}"
 
       - name: Validate manifest
         run: |
