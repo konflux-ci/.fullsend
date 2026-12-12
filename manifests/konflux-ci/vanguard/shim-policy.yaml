@@ -1,0 +1,8 @@
+# Differences this team's repositories keep from the render that fullsend
+# cannot express yet: the runner image is compiled in. Read only by
+# hack/keep_drift.py after install; every entry needs a matching
+# expected-drift.yaml declaration for the shim.
+version: 1
+repos:
+    - name: konflux-ci/konflux-ci
+      runs_on: ubuntu-26.04

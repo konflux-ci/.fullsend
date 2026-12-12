@@ -17,10 +17,12 @@ things those files carry cannot be expressed in a manifest today:
   manifest field for it.
 
 Renovate's `github-runner` datasource bumped `runs-on` to `ubuntu-26.04` in
-five repositories — `build-service`, `release-service`, `image-rbac-proxy`,
-`integration-service`, `konflux-clamav` — and the decision is to keep it: it
-works, and we do not go back. Separately, `build-service`, `image-controller`
-and `konflux-build-cli` narrowed the shim's `on:` block to `issue_comment` only,
+five repositories — `image-rbac-proxy`, `integration-service`,
+`konflux-clamav`, `release-service` and `konflux-ci/konflux-ci` — and the
+decision is to keep it: it works, and we do not go back. `build-service` is
+declared at 26.04 by the same decision even though its shim currently shows
+24.04. Separately, `build-service`, `image-controller` and
+`konflux-build-cli` narrowed the shim's `on:` block to `issue_comment` only,
 by hand ("disable fullsend automatic actions"). `build-service` is in both
 lists.
 
@@ -123,11 +125,11 @@ Failure modes this table exists to prevent:
 
 ## Consequences
 
-- Six repositories need one command per converge: five runner, three events,
-  `build-service` in both. It is visible: the fix-up runs on the install branch,
-  in the same pull request. The declarations live beside their team manifests:
-  `build/` (three), `integration/` (three) and `release-team/` (one) at the time
-  of this decision.
+- Eight repositories need one command per converge: six runner entries, three
+  events, `build-service` in both. It is visible: the fix-up runs on the
+  install branch, in the same pull request. The declarations live beside their
+  team manifests: `build/` (three), `integration/` (three), `release-team/`
+  (one) and `vanguard/` (one) at the time of this decision.
 - The fix-up is not literally one file. It writes whichever managed files the
   policy changed — the shim always; the Jira poller too, when polling is on;
   the prioritize caller too, because it renders its own `runner_image:` slot.
@@ -154,13 +156,18 @@ Failure modes this table exists to prevent:
 - `hack/check_shim_policy.py` runs in the `validate-manifest` matrix beside
   `hack/check_expected_drift.py --manifest` for every manifest, and the local
   driver's `validate` runs the same check.
-- Applying the policies to the v0.57.1 render was compared with the six
-  repositories' default branches (seven row entries; `build-service` is in both
-  lists). `konflux-clamav` matched byte-for-byte;
-  `image-rbac-proxy` and `integration-service` differed only in
-  `runner_image:`; `release-service` also differed in its `uses:` ref because
-  it currently carries v0.58.0; the three comment-only repositories differed in
-  the release's dispatch expression, not in their `on:` block.
+- Applying the policies to the v0.57.1 render was compared with the eight
+  repositories' default branches (one row entry each; `build-service` carries
+  both kinds of difference). `konflux-clamav` and `konflux-ci/konflux-ci` matched byte-for-byte
+  (the latter including its `prioritize.yml`); `image-rbac-proxy` and
+  `integration-service` differed only in `runner_image:`; `release-service`
+  also differed in its `uses:` ref because it currently carries v0.58.0; the
+  three comment-only repositories differed in the release's dispatch
+  expression, not in their `on:` block.
+- Scanning every declared repository found no other managed runner or event
+  difference. `qe-tools` carries `ubuntu-latest` in an unmanaged legacy shim,
+  which install never rewrites; `konflux-operator-tasks` is ahead of the pin
+  (v0.58.0, with `workflow_run`), which the v0.57.1 fix-up cannot map.
 - The release's normalized dispatch expression is the v0.57.1 shim's: the
   `pull_request_target` test becomes `pull_request`, the same-repo clause
   `github.event.pull_request.head.repo.id == github.repository_id` is added,

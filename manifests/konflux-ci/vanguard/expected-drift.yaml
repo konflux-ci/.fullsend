@@ -1,0 +1,13 @@
+# Expected drift: fields a reviewer has declared structural for a repository,
+# each with the reason. Checked against repos.yaml beside it; a drift field not
+# named here is reported normally.
+version: 1
+repos:
+    - name: konflux-ci/konflux-ci
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: >-
+              Runner is ubuntu-26.04 (the shim and the prioritize caller);
+              declared in shim-policy.yaml and enforced after install. The field
+              covers the whole shim, so it also forgives a stale uses: ref
+              there.
