@@ -5,7 +5,7 @@
       "customType": "regex",
       "description": "The fleet pin: every manifest's fullsend_ref",
       "managerFilePatterns": [
-        "/(^|/)manifests/(?:[^/]+/)*repos\\.yaml$/"
+        "manifests/**/repos.yaml"
       ],
       "matchStrings": [
         "(?m)^[ \\t]*fullsend_ref:[ \\t]*(?<currentValue>v\\d+\\.\\d+\\.\\d+)$"
