@@ -509,10 +509,14 @@ class ProbeArtifactTests(unittest.TestCase):
     def probe_dir(self, root):
         path = os.path.join(root, "bin")
         os.makedirs(path, mode=0o700)
+        binary = os.path.join(path, "probes")
+        with open(binary, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(binary, 0o700)
         for name in self.WRAPPERS:
             target = os.path.join(path, name)
             with open(target, "w", encoding="utf-8") as handle:
-                handle.write("#!/bin/sh\n")
+                handle.write(f'#!/bin/sh\nexec {binary} render "$@"\n')
             os.chmod(target, 0o700)
         record = os.path.join(path, "fullsend-source-revision")
         with open(record, "w", encoding="utf-8") as handle:
@@ -539,6 +543,39 @@ class ProbeArtifactTests(unittest.TestCase):
             os.symlink(os.path.join(path, "renderprobe"), target)
             with self.assertRaises(keep_drift.CannotKeep):
                 keep_drift._verify_probe_dir(path)
+
+    def test_a_binary_writable_by_others_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            os.chmod(os.path.join(path, "probes"), 0o666)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift._verify_probe_dir(path)
+
+    def test_a_symlinked_binary_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            binary = os.path.join(path, "probes")
+            os.unlink(binary)
+            os.symlink(os.path.join(path, "renderprobe"), binary)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift._verify_probe_dir(path)
+
+    def test_a_wrapper_that_execs_another_binary_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            wrapper = os.path.join(path, "shimprobe")
+            with open(wrapper, "w", encoding="utf-8") as handle:
+                handle.write('#!/bin/sh\nexec /bin/sh render "$@"\n')
+            os.chmod(wrapper, 0o700)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift._verify_probe_dir(path)
+
+    def test_probe_install_binds_every_wrapper_to_one_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            fake = type("Preview", (), {"PROBES": path})()
+            keep_drift._probe_install(fake)
+            self.assertEqual(fake.PROBES, path)
 
     def test_a_directory_writable_by_others_is_refused(self):
         with tempfile.TemporaryDirectory() as root:

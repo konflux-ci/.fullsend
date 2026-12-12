@@ -172,7 +172,7 @@ def _pin_inputs(manifest):
     if not isinstance(tag, str) or not tag:
         raise CannotKeep(f"{manifest} names no github.fullsend_ref")
     preview = _preview()
-    _verify_probe_dir(os.path.dirname(preview.probe_bin("renderprobe")))
+    _probe_install(preview)
     try:
         commit = preview.resolve_ref(tag)
         preview.require_probe_revision(commit)
@@ -227,9 +227,23 @@ def _render_from_pin(manifest, repo, checkout, run, out):
     return rendered
 
 
+def _probe_install(preview):
+    """Bind every render subprocess to one verified probe installation."""
+    for directory in (preview.PROBES, "/tmp/bin"):
+        binary = os.path.join(directory, "probes")
+        if not os.path.exists(binary):
+            continue
+        _verify_probe_dir(directory)
+        preview.PROBES = directory
+        return directory
+    raise CannotKeep("no probe binary; run hack/probes/build.sh <pin>")
+
+
 def _verify_probe_dir(directory):
     """Refuse probe artifacts another user could modify."""
     _require_operator_file(directory, directory=True)
+    binary = os.path.join(directory, "probes")
+    _require_operator_file(binary)
     for name in (
         "renderprobe",
         "shimprobe",
@@ -237,8 +251,22 @@ def _verify_probe_dir(directory):
         "templateprobe",
         "pollprobe",
     ):
-        _require_operator_file(os.path.join(directory, name))
+        wrapper = os.path.join(directory, name)
+        _require_operator_file(wrapper)
+        _verify_wrapper(wrapper, binary)
     _require_operator_file(os.path.join(directory, "fullsend-source-revision"))
+
+
+def _verify_wrapper(wrapper, binary):
+    """Refuse a wrapper that does not exec the verified probe binary."""
+    with open(wrapper, encoding="utf-8") as handle:
+        text = handle.read()
+    marker = "exec "
+    if marker not in text:
+        raise CannotKeep(f"{wrapper} does not exec a probe binary")
+    target = text.split(marker, 1)[1].split()[0]
+    if not os.path.isabs(target) or os.path.realpath(target) != os.path.realpath(binary):
+        raise CannotKeep(f"{wrapper} execs {target}, not {binary}")
 
 
 def _require_operator_file(path, directory=False):
