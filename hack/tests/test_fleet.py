@@ -540,11 +540,11 @@ class EntryTests(LocalFixture):
         self.assertIn("bad manifest", out.getvalue())
 
     def test_validate_reports_a_draft_that_disagrees_with_the_repository(self):
-        self.prebuild("v0.56.1", "abc")
         draft = os.path.join(self.tmp.name, "drafts", "repos.yaml")
         os.makedirs(os.path.dirname(draft))
         with open(draft, "w", encoding="utf-8") as handle:
             handle.write(manifest("v0.56.1"))
+        calls = []
         responses = [
             ("check-manifest-overlap.sh", Result(0, "checked 2")),
             ("validate-manifest", Result(0, "")),
@@ -552,12 +552,66 @@ class EntryTests(LocalFixture):
         out = io.StringIO()
         with redirect_stdout(out):
             code = fleet.cmd_validate(
-                [draft], run=self.run_fake(responses)
+                [draft], run=self.run_fake(responses, calls)
             )
         self.assertEqual(code, 1)
         self.assertIn("pin-agreement", out.getvalue())
         self.assertIn("v0.56.1", out.getvalue())
         self.assertIn("v0.57.1", out.getvalue())
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
+
+    def test_validate_reports_every_manifest_that_names_no_ref(self):
+        with open(self.repo_manifest, "w", encoding="utf-8") as handle:
+            handle.write("version: 1\ngithub:\n    repos: []\n")
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_validate(
+                [self.repo_manifest], run=self.run_fake([], calls)
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("pin-agreement", out.getvalue())
+        self.assertIn("github.fullsend_ref is missing", out.getvalue())
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
+
+    def test_validate_keeps_the_drafts_sidecar_when_the_draft_is_a_symlink(self):
+        target = os.path.join(self.tmp.name, "targets", "repos.yaml")
+        os.makedirs(os.path.dirname(target))
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        draft = os.path.join(self.tmp.name, "drafts", "repos.yaml")
+        os.makedirs(os.path.dirname(draft))
+        os.symlink(target, draft)
+        with open(
+            os.path.join(os.path.dirname(draft), "expected-drift.yaml"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write("repos:\n  - name: konflux-ci/not-declared\n")
+        responses = [
+            ("check-manifest-overlap.sh", Result(0, "checked 2")),
+            ("validate-manifest", Result(0, "")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_validate([draft], run=self.run_fake(responses))
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("not declared", out.getvalue())
+
+    def test_validate_reports_a_repository_manifest_that_is_not_utf8(self):
+        bad = os.path.join(
+            self.tmp.name, "manifests", "konflux-ci", "bad", "repos.yaml"
+        )
+        os.makedirs(os.path.dirname(bad))
+        with open(bad, "wb") as handle:
+            handle.write(b"github:\n    fullsend_ref: \xff\n")
+        with self.assertRaises(fleet.CannotRun) as caught:
+            fleet.cmd_validate([self.repo_manifest], run=self.run_fake([]))
+        self.assertIn(bad, str(caught.exception))
 
     def test_validate_overlap_covers_fleet_and_the_named_draft(self):
         fleet_manifest = os.path.join(
@@ -1344,6 +1398,33 @@ class BumpReviewTests(LocalFixture):
         ):
             self.assertIn(needle, text)
 
+    def test_bump_review_survives_a_manifest_added_at_head(self):
+        base = self.run_fake([])
+
+        def run(command, **kwargs):
+            joined = " ".join(command)
+            if "diff" in command and "--name-only" in command:
+                return Result(0, "manifests/konflux-ci/new/repos.yaml\n")
+            if "main:manifests/konflux-ci/new/repos.yaml" in joined:
+                return Result(1, "", "missing")
+            return base(command, **kwargs)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_bump_review(
+                "main",
+                "bump",
+                run=run,
+                operator=lambda run: ("tester", "token"),
+                get_json=self.fetch_json,
+                get_text=self.fetch_text,
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn(
+            "Bump review material: main (v0.57.1) -> bump (v0.58.0)",
+            out.getvalue(),
+        )
+
     def test_a_missing_schema_stops_the_material(self):
         def fetch_text(url, token):
             if "/v0.58.0/internal/config/config.go" in url:
@@ -1486,7 +1567,30 @@ class ApplyEntryTests(LocalFixture):
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("fullsend_ref", out.getvalue())
-        self.assertEqual(calls, [])
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
+
+    def test_apply_refuses_a_dirty_ref_change_before_building(self):
+        manifest_path = self.manifest_file()
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            handle.write(manifest("v0.56.1"))
+        calls = []
+        seen = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_apply(
+                manifest_path,
+                run=self.run_fake(
+                    self.responses(Result(0, " M repos.yaml")), calls, seen
+                ),
+                operator=self.whoami(seen),
+            )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("dirty", out.getvalue())
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
 
     def test_apply_refuses_a_manifest_outside_the_checkout(self):
         calls = []

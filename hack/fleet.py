@@ -245,7 +245,7 @@ def read_text(path):
     try:
         with open(path, encoding="utf-8") as handle:
             return handle.read()
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise CannotRun(f"cannot read {path}: {exc}") from exc
 
 
@@ -621,35 +621,34 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         manifest_paths = all_manifests()
     if not manifest_paths:
         raise CannotRun("no manifest given and none found under manifests/")
-    named = {os.path.realpath(path) for path in manifest_paths}
-    paths = sorted(named | {os.path.realpath(path) for path in all_manifests()})
-    manifest_paths = sorted(named)
+    named = list(manifest_paths)
+    named_canonical = {os.path.realpath(path) for path in named}
+    paths = sorted(
+        named_canonical | {os.path.realpath(path) for path in all_manifests()}
+    )
     texts = {path: read_text(path) for path in paths}
-    refs = []
-    for path in paths:
-        try:
-            refs.append((path, check_fleet_pin.manifest_ref(texts[path])))
-        except ValueError:
-            continue
-    if not refs:
-        out("problem: no manifest declares github.fullsend_ref")
-        return EXIT_CANNOT_CHECK
-    build_path, ref = refs[0]
+    agreement = judge_validate(texts)
+    if agreement.exit_status:
+        out(agreement.text)
+        return agreement.exit_status
+    build_path = paths[0]
+    ref = check_fleet_pin.manifest_ref(texts[build_path])
     build = ensure_build(ref, build_path, run, out)
     if probe_guard(build.revision, out):
         return EXIT_FAIL
+    named_texts = {path: texts[os.path.realpath(path)] for path in named}
     expected = {}
-    for path in manifest_paths:
+    for path in named:
         if sidecar(path) is not None:
             expected[path] = read_text(sidecar(path))
     checks = []
-    for path in manifest_paths:
+    for path in named:
         result = run([os.path.join(build.destination, "validate-manifest"), path])
         output = result.stdout + result.stderr
         checks.append((f"validate-manifest {path}", result.returncode, output))
     overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *paths])
     checks.append(("overlap", overlap.returncode, overlap.stdout + overlap.stderr))
-    verdict = judge_validate(texts, expected, checks)
+    verdict = judge_validate(named_texts, expected, checks)
     out(verdict.text)
     return verdict.exit_status
 
@@ -1004,6 +1003,21 @@ def manifest_ref_at(ref, path, run=run_command):
         raise CannotRun(f"{path} at {ref}: {exc}") from exc
 
 
+def first_manifest_ref(ref, run=run_command):
+    """The ref named by the first manifest at `ref`, in sorted path order."""
+    listed = git(run, "ls-tree", "-z", "-r", "--name-only", ref, "--", "manifests")
+    if listed.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot list manifests at {ref}: {listed.stderr.strip()}")
+    paths = sorted(
+        path
+        for path in listed.stdout.split("\0")
+        if path and os.path.basename(path) == "repos.yaml"
+    )
+    if not paths:
+        raise CannotRun(f"{ref} holds no manifests/repos.yaml")
+    return manifest_ref_at(ref, paths[0], run)
+
+
 def resolve_tag(tag, run=run_command, remote=FULLSEND_REMOTE):
     result = run(
         [
@@ -1171,7 +1185,7 @@ def cmd_bump_review(
         if not head_manifests:
             raise CannotRun(f"the diff {from_ref}..{to_ref} changes no manifest")
         head_manifest = head_manifests[0]
-        from_pin = manifest_ref_at(from_ref, head_manifest, run)
+        from_pin = first_manifest_ref(from_ref, run)
         to_pin = manifest_ref_at(to_ref, head_manifest, run)
         if from_pin == to_pin:
             raise CannotRun(f"{from_ref} and {to_ref} pin the same release")
@@ -1374,15 +1388,6 @@ def cmd_apply(
 ):
     token = authenticate(run, operator, out)
     try:
-        absolute, _ = repo_relative(manifest)
-        pin = read_manifest_ref(manifest)
-        build = ensure_build(pin, manifest, run, out)
-    except CannotRun as exc:
-        out(f"problem: {exc}")
-        return EXIT_CANNOT_CHECK
-    if probe_guard(build.revision, out):
-        return EXIT_FAIL
-    try:
         dirty = manifest_dirty(manifest, run)
     except CannotRun as exc:
         out(f"problem: {exc}")
@@ -1391,6 +1396,15 @@ def cmd_apply(
     out(verdict.text)
     if verdict.exit_status:
         return verdict.exit_status
+    try:
+        absolute, _ = repo_relative(manifest)
+        pin = read_manifest_ref(manifest)
+        build = ensure_build(pin, manifest, run, out)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    if probe_guard(build.revision, out):
+        return EXIT_FAIL
     fullsend = os.path.join(build.destination, "fullsend")
     env = dict(os.environ, GH_TOKEN=token)
     dry_run, install = install_commands(fullsend, absolute, repo)

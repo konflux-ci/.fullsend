@@ -263,6 +263,18 @@ class CliTests(unittest.TestCase):
             out = self.run_cli("ref", path)
             self.assertEqual(out.returncode, 2)
 
+    def test_agreement_cli_reports_a_manifest_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = os.path.join(tmp, "good.yaml")
+            bad = os.path.join(tmp, "bad.yaml")
+            with open(good, "w") as fh:
+                fh.write(manifest(PIN))
+            with open(bad, "wb") as fh:
+                fh.write(b"github:\n    fullsend_ref: \xff\n")
+            out = self.run_cli("agreement", good, bad)
+            self.assertEqual(out.returncode, 2)
+            self.assertIn(bad, out.stderr)
+
     def test_refs_cli_fails_a_quoted_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad = os.path.join(tmp, "fullsend.yaml")

@@ -205,7 +205,7 @@ def main(argv):
             try:
                 with open(manifest, encoding="utf-8") as fh:
                     manifest_texts[manifest] = fh.read()
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 print(f"error: {manifest}: {exc}", file=sys.stderr)
                 return 2
         problems = check_agreement(manifest_texts)
