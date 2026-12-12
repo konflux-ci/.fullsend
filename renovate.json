@@ -1,0 +1,35 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The fleet pin: every manifest's fullsend_ref",
+      "managerFilePatterns": [
+        "manifests/**/repos.yaml"
+      ],
+      "matchStrings": [
+        "(?m)^[ \\t]*fullsend_ref:[ \\t]*(?<currentValue>v\\d+\\.\\d+\\.\\d+)$"
+      ],
+      "depNameTemplate": "fullsend-ai/fullsend",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "The fleet bump edits every manifest; never automerge it",
+      "matchDepNames": [
+        "fullsend-ai/fullsend"
+      ],
+      "groupName": "fullsend fleet pin",
+      "automerge": false
+    },
+    {
+      "description": "Pin this repository's GitHub Actions to commit SHAs",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "pinDigests": true
+    }
+  ]
+}
