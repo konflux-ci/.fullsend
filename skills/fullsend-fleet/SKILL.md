@@ -108,6 +108,10 @@ These are not advice; the driver refuses without them:
   Changes arrive as pull requests in the managed repositories.
 - **`apply` is a dry run first.** The real install runs only after
   `install --dry-run` succeeds.
+- **Probe artifacts must be operator-owned.** Before it executes a preview
+  wrapper, `fixup`/`converge` checks the probe directory, every wrapper and the
+  revision record: owned by you, not a symlink, not group- or world-writable.
+  A shared or foreign-owned `/tmp/bin` is refused.
 
 ## Known limitations
 

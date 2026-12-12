@@ -497,6 +497,57 @@ class KeepDriftTests(unittest.TestCase):
                 keep_drift.load_entry(manifest, "konflux-ci/build-service")
 
 
+class ProbeArtifactTests(unittest.TestCase):
+    WRAPPERS = (
+        "renderprobe",
+        "shimprobe",
+        "scaffoldprobe",
+        "templateprobe",
+        "pollprobe",
+    )
+
+    def probe_dir(self, root):
+        path = os.path.join(root, "bin")
+        os.makedirs(path, mode=0o700)
+        for name in self.WRAPPERS:
+            target = os.path.join(path, name)
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n")
+            os.chmod(target, 0o700)
+        record = os.path.join(path, "fullsend-source-revision")
+        with open(record, "w", encoding="utf-8") as handle:
+            handle.write("a" * 40 + "\n")
+        os.chmod(record, 0o600)
+        return path
+
+    def test_a_private_probe_dir_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            keep_drift._verify_probe_dir(self.probe_dir(root))
+
+    def test_a_wrapper_writable_by_others_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            os.chmod(os.path.join(path, "shimprobe"), 0o666)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift._verify_probe_dir(path)
+
+    def test_a_symlinked_wrapper_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            target = os.path.join(path, "shimprobe")
+            os.unlink(target)
+            os.symlink(os.path.join(path, "renderprobe"), target)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift._verify_probe_dir(path)
+
+    def test_a_directory_writable_by_others_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self.probe_dir(root)
+            os.chmod(path, 0o777)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift._verify_probe_dir(path)
+
+
 class WriteUpdatesTests(unittest.TestCase):
     def test_only_changed_files_are_written_and_nothing_is_deleted(self):
         with tempfile.TemporaryDirectory() as checkout:

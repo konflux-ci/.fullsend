@@ -165,6 +165,9 @@ Failure modes this table exists to prevent:
   also differed in its `uses:` ref because it currently carries v0.58.0; the
   three comment-only repositories differed in the release's dispatch
   expression, not in their `on:` block.
+- The fix-up refuses probe wrappers, a revision record, or a directory that is
+  foreign-owned, symlinked, or writable by another user, so a shared `/tmp/bin`
+  cannot run another user's code on the converge path.
 - The close verdict resolves the remote default commit and refuses when that
   commit is not fetched, so a stale local tracking ref cannot close a request.
   Restored default bytes are not a change: the verdict compares the tree, not

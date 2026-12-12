@@ -25,6 +25,7 @@ import argparse
 import importlib.util
 import os
 import re
+import stat
 import subprocess
 import sys
 from typing import NamedTuple
@@ -171,6 +172,7 @@ def _pin_inputs(manifest):
     if not isinstance(tag, str) or not tag:
         raise CannotKeep(f"{manifest} names no github.fullsend_ref")
     preview = _preview()
+    _verify_probe_dir(os.path.dirname(preview.probe_bin("renderprobe")))
     try:
         commit = preview.resolve_ref(tag)
         preview.require_probe_revision(commit)
@@ -223,6 +225,37 @@ def _render_from_pin(manifest, repo, checkout, run, out):
             path, rendered_config, present.get(path), manifest, repo, commit, tag
         )
     return rendered
+
+
+def _verify_probe_dir(directory):
+    """Refuse probe artifacts another user could modify."""
+    _require_operator_file(directory, directory=True)
+    for name in (
+        "renderprobe",
+        "shimprobe",
+        "scaffoldprobe",
+        "templateprobe",
+        "pollprobe",
+    ):
+        _require_operator_file(os.path.join(directory, name))
+    _require_operator_file(os.path.join(directory, "fullsend-source-revision"))
+
+
+def _require_operator_file(path, directory=False):
+    if os.path.islink(path):
+        raise CannotKeep(f"{path} is a symlink; build the probes in a private directory")
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        raise CannotKeep(f"cannot read {path}: {exc}") from exc
+    if info.st_uid != os.getuid():
+        raise CannotKeep(f"{path} is not owned by this user")
+    if directory and not stat.S_ISDIR(info.st_mode):
+        raise CannotKeep(f"{path} is not a directory")
+    if not directory and not stat.S_ISREG(info.st_mode):
+        raise CannotKeep(f"{path} is not a regular file")
+    if info.st_mode & 0o022:
+        raise CannotKeep(f"{path} is writable by other users")
 
 
 def _read_or_none(path):
