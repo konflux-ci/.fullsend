@@ -3,13 +3,11 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "The fleet pin: fullsend.pin and every manifest's fullsend_ref",
+      "description": "The fleet pin: every manifest's fullsend_ref",
       "managerFilePatterns": [
-        "/(^|/)fullsend\\.pin$/",
         "/(^|/)manifests/(?:[^/]+/)*repos\\.yaml$/"
       ],
       "matchStrings": [
-        "(?m)^(?<currentValue>v\\d+\\.\\d+\\.\\d+)$",
         "(?m)^[ \\t]*fullsend_ref:[ \\t]*(?<currentValue>v\\d+\\.\\d+\\.\\d+)$"
       ],
       "depNameTemplate": "fullsend-ai/fullsend",
@@ -20,7 +18,7 @@
   ],
   "packageRules": [
     {
-      "description": "The fleet bump edits the pin and every manifest; never automerge it",
+      "description": "The fleet bump edits every manifest; never automerge it",
       "matchDepNames": ["fullsend-ai/fullsend"],
       "groupName": "fullsend fleet pin",
       "automerge": false
