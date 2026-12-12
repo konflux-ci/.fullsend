@@ -132,6 +132,7 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
     `("leave-open", "kept-differences")` when anything remains to merge. Only
     files the policy changed are written, and nothing is deleted.
     """
+    require_checkout(checkout, repo, run)
     try:
         entry = load_entry(manifest, repo)
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
@@ -152,7 +153,7 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
             out(f"{SHIM_PATH}: release event {event} is not declared; dropped")
     files, changed = apply_policy(rendered, entry)
     write_updates(checkout, files, changed, out=out)
-    if _tree_matches_default(checkout, repo, run):
+    if _tree_matches_default(checkout, run):
         out(f"{repo}: the kept tree equals the default branch")
         return "close", "nothing-to-deliver"
     return "leave-open", "kept-differences"
@@ -231,10 +232,9 @@ def _read_or_none(path):
         return handle.read()
 
 
-def _tree_matches_default(checkout, repo, run):
-    """True when the checkout has no change against its default branch."""
-    _require_origin(checkout, repo, run)
-    ref = _default_ref(checkout, run)
+def _tree_matches_default(checkout, run):
+    """True when the checkout's tree equals the remote default's current commit."""
+    ref = _default_commit(checkout, run)
     diff = run(["git", "-C", checkout, "diff", "--quiet", ref, "--"])
     if diff.returncode not in (0, 1):
         raise CannotKeep(
@@ -242,13 +242,21 @@ def _tree_matches_default(checkout, repo, run):
         )
     if diff.returncode:
         return False
-    status = run(["git", "-C", checkout, "status", "--porcelain"])
-    if status.returncode != 0:
-        raise CannotKeep(f"cannot inspect {checkout}: {status.stderr.strip()}")
-    return not status.stdout.strip()
+    untracked = run(
+        ["git", "-C", checkout, "ls-files", "--others", "--exclude-standard"]
+    )
+    if untracked.returncode != 0:
+        raise CannotKeep(f"cannot inspect {checkout}: {untracked.stderr.strip()}")
+    if untracked.stdout.strip():
+        return False
+    unmerged = run(["git", "-C", checkout, "ls-files", "--unmerged"])
+    if unmerged.returncode != 0:
+        raise CannotKeep(f"cannot inspect {checkout}: {unmerged.stderr.strip()}")
+    return not unmerged.stdout.strip()
 
 
-def _require_origin(checkout, repo, run):
+def require_checkout(checkout, repo, run=run_command):
+    """Refuse a checkout whose origin does not name `repo`."""
     result = run(["git", "-C", checkout, "remote", "get-url", "origin"])
     url = result.stdout.strip()
     if result.returncode != 0 or not url:
@@ -258,22 +266,27 @@ def _require_origin(checkout, repo, run):
         raise CannotKeep(f"{checkout}'s origin is {url}, not {repo}")
 
 
-def _default_ref(checkout, run):
-    result = run(
-        ["git", "-C", checkout, "rev-parse", "--verify", "--quiet", "origin/HEAD"]
-    )
-    if result.returncode == 0 and result.stdout.strip():
-        return "origin/HEAD"
+def _default_commit(checkout, run):
+    """The commit the remote's default branch currently points at."""
     remote = run(["git", "-C", checkout, "ls-remote", "--symref", "origin", "HEAD"])
-    if remote.returncode == 0:
-        for line in remote.stdout.splitlines():
-            if line.startswith("ref: ") and line.endswith("\tHEAD"):
-                branch = line[len("ref: "):].split("\t")[0]
-                if branch.startswith("refs/heads/"):
-                    return "origin/" + branch[len("refs/heads/"):]
-    raise CannotKeep(
-        f"cannot establish {checkout}'s default branch from origin"
-    )
+    if remote.returncode != 0:
+        raise CannotKeep(
+            f"cannot read {checkout}'s remote default: {remote.stderr.strip()}"
+        )
+    commit = None
+    for line in remote.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[1] == "HEAD" and not line.startswith("ref: "):
+            commit = parts[0]
+    if commit is None or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise CannotKeep(f"cannot establish {checkout}'s remote default commit")
+    present = run(["git", "-C", checkout, "cat-file", "-e", f"{commit}^{{commit}}"])
+    if present.returncode != 0:
+        raise CannotKeep(
+            f"the remote default commit {commit[:12]} is not in {checkout}; "
+            "fetch it and rerun so the close verdict compares with the current base"
+        )
+    return commit
 
 
 def write_updates(checkout, files, changed, out=print):

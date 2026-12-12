@@ -113,8 +113,9 @@ Failure modes this table exists to prevent:
 - **Declaring without fixing up** is a silent revert: the report goes quiet,
   `install` rewrites the file, nothing says so.
 - **Fixing up after the merge** preserves the revert: the fix-up compares the
-  install checkout's tree with the default branch, so a fix-up run against a
-  merged branch keeps the wrong value and reports success.
+  install checkout's tree with the remote default branch's current commit, so
+  a fix-up run against a merged branch keeps the wrong value and reports
+  success.
 - **Rewriting anything a declaration does not name** is a fork of upstream, not
   a fix-up: the fork stub's `ubuntu-latest` stays because no declaration names
   it, and neither does anything else we did not ask for.
@@ -164,6 +165,10 @@ Failure modes this table exists to prevent:
   also differed in its `uses:` ref because it currently carries v0.58.0; the
   three comment-only repositories differed in the release's dispatch
   expression, not in their `on:` block.
+- The close verdict resolves the remote default commit and refuses when that
+  commit is not fetched, so a stale local tracking ref cannot close a request.
+  Restored default bytes are not a change: the verdict compares the tree, not
+  the install commit, and only untracked or unmerged files keep it open.
 - Scanning every declared repository found no other managed runner or event
   difference. `qe-tools` carries `ubuntu-latest` in an unmanaged legacy shim,
   which install never rewrites; `konflux-operator-tasks` is ahead of the pin

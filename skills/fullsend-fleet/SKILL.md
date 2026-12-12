@@ -239,10 +239,11 @@ declared `events` with the release's `types:`. It renders from the pin, writes
 only the files the policy changed, prints them, and deletes nothing. A release
 event the declaration excludes is named before it is dropped.
 
-Its verdict compares the install checkout's tree with the default branch.
-Equal means **"nothing to deliver, close the pull request"**. A pin change or
-an install deletion on the branch keeps it open, so closing never drops a
-change. The checkout must carry an `origin` naming the same repository. A
+Its verdict compares the install checkout's tree with the remote default
+branch's current commit. Equal means **"nothing to deliver, close the pull
+request"**. A pin change or an install deletion on the branch keeps it open,
+so closing never drops a change. The checkout must carry an `origin` naming
+the same repository, and `converge` checks that before install and pins. A
 repository with no policy entry is left untouched. A slot or event the render
 cannot map is exit 2. The same function is `converge`'s last step; the shell
 wrapper is `hack/probes/keep-drift.sh`.

@@ -1336,6 +1336,12 @@ def cmd_converge(
         out("converge is not available yet: it depends on " + ", ".join(pending))
         return EXIT_CANNOT_CHECK
     try:
+        keep_drift.require_checkout(checkout, repo, run)
+    except keep_drift.CannotKeep as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=checkout-mismatch")
+        return EXIT_CANNOT_CHECK
+    try:
         ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
         keep_drift.require_renderer(manifest)
     except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:

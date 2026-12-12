@@ -248,7 +248,7 @@ class KeepDriftTests(unittest.TestCase):
                 handle.write(expected)
         return path
 
-    def checkout(self, root, files, repo="konflux-ci/build-service"):
+    def checkout(self, root, files, origin=None):
         path = os.path.join(root, "checkout")
         os.makedirs(path)
         subprocess.run(["git", "init", "-q", "-b", "main", path], check=True)
@@ -261,24 +261,23 @@ class KeepDriftTests(unittest.TestCase):
             ],
             check=True,
         )
-        subprocess.run(
-            ["git", "-C", path, "remote", "add", "origin",
-             f"https://github.com/{repo}.git"],
-            check=True,
-        )
-        self.point_origin(path)
+        if origin is None:
+            origin = os.path.join(root, "remotes", "konflux-ci", "build-service.git")
+            os.makedirs(os.path.dirname(origin), exist_ok=True)
+            subprocess.run(
+                ["git", "init", "--bare", "-q", "-b", "main", origin], check=True
+            )
+            subprocess.run(
+                ["git", "-C", path, "remote", "add", "origin", origin], check=True
+            )
+            subprocess.run(
+                ["git", "-C", path, "push", "-q", "origin", "main"], check=True
+            )
+        else:
+            subprocess.run(
+                ["git", "-C", path, "remote", "add", "origin", origin], check=True
+            )
         return path
-
-    def point_origin(self, path):
-        subprocess.run(
-            ["git", "-C", path, "update-ref", "refs/remotes/origin/main", "HEAD"],
-            check=True,
-        )
-        subprocess.run(
-            ["git", "-C", path, "symbolic-ref",
-             "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
-            check=True,
-        )
 
     def write(self, path, files):
         for name, text in files.items():
@@ -406,12 +405,15 @@ class KeepDriftTests(unittest.TestCase):
             self.assertEqual(decision, ("leave-open", "kept-differences"))
             self.assertFalse(os.path.exists(os.path.join(checkout, POLLER)))
 
-    def test_a_checkout_for_another_repository_is_refused(self):
+    def test_a_checkout_for_another_repository_is_refused_before_writing(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root)
             checkout = self.checkout(
-                root, self.policy_applied(), repo="konflux-ci/other"
+                root,
+                self.installed(),
+                origin="https://github.com/konflux-ci/other.git",
             )
+            before = self.read(os.path.join(checkout, SHIM))
             with self.assertRaises(keep_drift.CannotKeep):
                 keep_drift.keep_drift(
                     manifest,
@@ -420,6 +422,50 @@ class KeepDriftTests(unittest.TestCase):
                     render=lambda manifest, repo, checkout: rendered(),
                     out=lambda text: None,
                 )
+            self.assertEqual(self.read(os.path.join(checkout, SHIM)), before)
+
+    def test_an_install_revert_restored_by_policy_delivers_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            checkout = self.checkout(root, self.policy_applied())
+            self.write(checkout, rendered())
+            self.commit(checkout, "install revert")
+            out = io.StringIO()
+            decision = keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                checkout,
+                render=lambda manifest, repo, checkout: rendered(),
+                out=out.write,
+            )
+            self.assertEqual(decision, ("close", "nothing-to-deliver"))
+            self.assertEqual(
+                self.read(os.path.join(checkout, SHIM)),
+                self.policy_applied()[SHIM],
+            )
+
+    def test_a_stale_local_base_is_not_used_to_close(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            checkout = self.checkout(root, self.policy_applied())
+            self.write(checkout, {".fullsend/harness/review.yaml": "upstream\n"})
+            self.commit(checkout, "upstream moves")
+            subprocess.run(
+                ["git", "-C", checkout, "push", "-q", "origin", "main"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", checkout, "reset", "--hard", "-q", "HEAD~1"],
+                check=True,
+            )
+            out = io.StringIO()
+            decision = keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                checkout,
+                render=lambda manifest, repo, checkout: rendered(),
+                out=out.write,
+            )
+            self.assertEqual(decision, ("leave-open", "kept-differences"))
 
     def test_a_repository_with_no_policy_entry_is_untouched(self):
         with tempfile.TemporaryDirectory() as root:

@@ -934,6 +934,9 @@ class ConvergeTests(LocalFixture):
         original = fleet.keep_drift.require_renderer
         self.addCleanup(setattr, fleet.keep_drift, "require_renderer", original)
         fleet.keep_drift.require_renderer = lambda manifest: None
+        original = fleet.keep_drift.require_checkout
+        self.addCleanup(setattr, fleet.keep_drift, "require_checkout", original)
+        fleet.keep_drift.require_checkout = lambda checkout, repo, run: None
         decision = decision or fleet.Decision(
             fleet.DECISION_CLOSE, "nothing-to-deliver"
         )
@@ -976,6 +979,27 @@ class ConvergeTests(LocalFixture):
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("keep-drift.sh missing", out.getvalue())
         self.assertNotIn("KFLUXDP-1479", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_converge_refuses_before_install_when_the_checkout_is_wrong(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "require_checkout",
+            side_effect=fleet.keep_drift.CannotKeep("origin names another repo"),
+        ):
+            with redirect_stdout(out):
+                code = fleet.cmd_converge(
+                    manifest_path,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake([], calls),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("reason=checkout-mismatch", out.getvalue())
         self.assertEqual(calls, [])
 
     def test_converge_refuses_before_install_when_the_renderer_is_missing(self):
