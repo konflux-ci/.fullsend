@@ -50,6 +50,14 @@ import urllib.request
 import yaml
 
 PROBES = os.path.dirname(os.path.abspath(__file__))
+PROBE_BINARY = None
+SUBCOMMANDS = {
+    "renderprobe": "render",
+    "shimprobe": "shim",
+    "scaffoldprobe": "scaffold",
+    "templateprobe": "template",
+    "pollprobe": "poll",
+}
 sys.path.insert(0, os.path.dirname(PROBES))
 import fullsend_ownership  # noqa: E402
 
@@ -104,11 +112,19 @@ def probe_bin(name: str) -> str:
     return local if os.path.exists(local) else os.path.join("/tmp/bin", name)
 
 
+def probe_command(name: str, args: list[str]) -> list[str]:
+    """The command for a probe, direct when a verified binary is set."""
+    if PROBE_BINARY is not None:
+        return [PROBE_BINARY, SUBCOMMANDS[name], *args]
+    return [probe_bin(name), *args]
+
+
 def built_revision() -> str | None:
-    """The release commit recorded beside the probe wrappers, if any."""
-    path = os.path.join(
-        os.path.dirname(probe_bin("renderprobe")), "fullsend-source-revision"
+    """The release commit recorded beside the probe binary or wrappers, if any."""
+    directory = (
+        os.path.dirname(PROBE_BINARY) if PROBE_BINARY is not None else os.path.dirname(probe_bin("renderprobe"))
     )
+    path = os.path.join(directory, "fullsend-source-revision")
     try:
         with open(path, encoding="utf-8") as fh:
             return fh.read().strip() or None
@@ -160,16 +176,14 @@ def probe(
     kind: str, manifest: str, repo: str, ref: str, tag: str, path: str | None = None
 ) -> str:
     if kind == "render":
-        cmd = [probe_bin("renderprobe"), manifest, repo]
-    elif kind == "shim":
-        cmd = [probe_bin("shimprobe"), ref, tag]
-    elif kind == "scaffold":
+        return run(probe_command("renderprobe", [manifest, repo]))
+    if kind == "shim":
+        return run(probe_command("shimprobe", [ref, tag]))
+    if kind == "scaffold":
         if path is None:
             raise SystemExit("scaffold probe needs a path")
-        cmd = [probe_bin("scaffoldprobe"), path, ref, tag]
-    else:
-        raise SystemExit(f"unknown probe {kind}")
-    return run(cmd)
+        return run(probe_command("scaffoldprobe", [path, ref, tag]))
+    raise SystemExit(f"unknown probe {kind}")
 
 
 def poller_inputs(current: str | None) -> tuple[bool, bool, list[str]]:
@@ -222,13 +236,23 @@ def render_file(
     elif path == SHIM_PATH:
         text = probe("shim", manifest, repo, ref, tag)
     elif path == FORK_PATH:
-        text = run([probe_bin("templateprobe"), path, FORK_TEMPLATE, ref, tag])
+        text = run(
+            probe_command("templateprobe", [path, FORK_TEMPLATE, ref, tag])
+        )
     elif path == POLLER_PATH:
         email, oauth, authorization = poller_inputs(current)
-        text = run([
-            probe_bin("pollprobe"), ref, tag,
-            "1" if email else "0", "1" if oauth else "0", *authorization,
-        ])
+        text = run(
+            probe_command(
+                "pollprobe",
+                [
+                    ref,
+                    tag,
+                    "1" if email else "0",
+                    "1" if oauth else "0",
+                    *authorization,
+                ],
+            )
+        )
     elif path.startswith(fullsend_ownership.WORKFLOW_DIR):
         text = probe("scaffold", manifest, repo, ref, tag, path)
     else:

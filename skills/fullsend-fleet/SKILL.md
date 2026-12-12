@@ -109,11 +109,13 @@ These are not advice; the driver refuses without them:
 - **`apply` is a dry run first.** The real install runs only after
   `install --dry-run` succeeds.
 - **Probe artifacts must be operator-owned.** Before it executes anything,
-  `fixup`/`converge` resolves one probe installation and checks the directory,
-  the `probes` binary, every wrapper and the revision record: owned by you, not
-  a symlink, not group- or world-writable, and every wrapper must exec that
-  binary. All render calls bind to that directory. A shared or foreign-owned
-  `/tmp/bin` is refused.
+  `fixup`/`converge` resolves one complete probe installation: the directory
+  must be private (`0700`) and owned by you; the `probes` binary and the
+  revision record must be owned by you, not symlinks, not group- or
+  world-writable, and the binary must be executable. Render calls run that
+  binary directly, never a wrapper script. A shared or foreign-owned
+  `/tmp/bin` is refused; `hack/probes/build.sh` creates its output directory
+  private.
 
 ## Known limitations
 

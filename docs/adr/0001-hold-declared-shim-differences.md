@@ -165,11 +165,12 @@ Failure modes this table exists to prevent:
   also differed in its `uses:` ref because it currently carries v0.58.0; the
   three comment-only repositories differed in the release's dispatch
   expression, not in their `on:` block.
-- The fix-up resolves one probe installation and refuses a directory, `probes`
-  binary, wrapper or revision record that is foreign-owned, symlinked, or
-  writable by another user; every wrapper must exec that binary and every
-  render call binds to that directory, so a shared `/tmp/bin` cannot run
-  another user's code on the converge path.
+- The fix-up resolves one complete probe installation and refuses a directory
+  that is not private (`0700`), or a `probes` binary or revision record that is
+  foreign-owned, symlinked, or writable by another user; the binary must be
+  executable. Every render call runs that binary directly, never a wrapper
+  script, so a shared `/tmp/bin` cannot run another user's code on the converge
+  path.
 - The close verdict resolves the remote default commit and refuses when that
   commit is not fetched, so a stale local tracking ref cannot close a request.
   Restored default bytes are not a change: the verdict compares the tree, not

@@ -28,6 +28,7 @@ else
 fi
 
 mkdir -p "$WT/cmd/probes" "$(dirname "$OUT")"
+chmod 700 "$(dirname "$OUT")"
 cp "$(dirname "$0")/main.go" "$WT/cmd/probes/main.go"
 (cd "$WT" && go build -o "$OUT" ./cmd/probes)
 # Record the built release beside the wrappers so the preview can refuse a
@@ -42,7 +43,7 @@ mk_wrapper() {
 #!/bin/sh
 exec "$OUT" $sub "\$@"
 WRAP
-  chmod +x "$(dirname "$OUT")/$name"
+  chmod 700 "$(dirname "$OUT")/$name"
 }
 mk_wrapper renderprobe render
 mk_wrapper shimprobe shim

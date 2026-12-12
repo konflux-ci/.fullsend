@@ -227,49 +227,35 @@ def _render_from_pin(manifest, repo, checkout, run, out):
     return rendered
 
 
-def _probe_install(preview):
-    """Bind every render subprocess to one verified probe installation."""
-    for directory in (preview.PROBES, "/tmp/bin"):
+def _probe_install(preview, directories=None):
+    """Bind every render subprocess to one complete, verified installation."""
+    problems = []
+    for directory in directories or (preview.PROBES, "/tmp/bin"):
         binary = os.path.join(directory, "probes")
-        if not os.path.exists(binary):
+        record = os.path.join(directory, "fullsend-source-revision")
+        if not os.path.exists(binary) or not os.path.exists(record):
             continue
-        _verify_probe_dir(directory)
+        try:
+            _verify_probe_dir(directory)
+        except CannotKeep as exc:
+            problems.append(str(exc))
+            continue
         preview.PROBES = directory
+        preview.PROBE_BINARY = binary
         return directory
+    if problems:
+        raise CannotKeep("no usable probe installation: " + "; ".join(problems))
     raise CannotKeep("no probe binary; run hack/probes/build.sh <pin>")
 
 
 def _verify_probe_dir(directory):
-    """Refuse probe artifacts another user could modify."""
+    """Refuse a probe installation another user could read or modify."""
     _require_operator_file(directory, directory=True)
-    binary = os.path.join(directory, "probes")
-    _require_operator_file(binary)
-    for name in (
-        "renderprobe",
-        "shimprobe",
-        "scaffoldprobe",
-        "templateprobe",
-        "pollprobe",
-    ):
-        wrapper = os.path.join(directory, name)
-        _require_operator_file(wrapper)
-        _verify_wrapper(wrapper, binary)
+    _require_operator_file(os.path.join(directory, "probes"), execute=True)
     _require_operator_file(os.path.join(directory, "fullsend-source-revision"))
 
 
-def _verify_wrapper(wrapper, binary):
-    """Refuse a wrapper that does not exec the verified probe binary."""
-    with open(wrapper, encoding="utf-8") as handle:
-        text = handle.read()
-    marker = "exec "
-    if marker not in text:
-        raise CannotKeep(f"{wrapper} does not exec a probe binary")
-    target = text.split(marker, 1)[1].split()[0]
-    if not os.path.isabs(target) or os.path.realpath(target) != os.path.realpath(binary):
-        raise CannotKeep(f"{wrapper} execs {target}, not {binary}")
-
-
-def _require_operator_file(path, directory=False):
+def _require_operator_file(path, directory=False, execute=False):
     if os.path.islink(path):
         raise CannotKeep(f"{path} is a symlink; build the probes in a private directory")
     try:
@@ -282,8 +268,12 @@ def _require_operator_file(path, directory=False):
         raise CannotKeep(f"{path} is not a directory")
     if not directory and not stat.S_ISREG(info.st_mode):
         raise CannotKeep(f"{path} is not a regular file")
-    if info.st_mode & 0o022:
+    if info.st_mode & (0o077 if directory else 0o022):
+        if directory:
+            raise CannotKeep(f"{path} is not private to this user")
         raise CannotKeep(f"{path} is writable by other users")
+    if execute and not os.access(path, os.X_OK):
+        raise CannotKeep(f"{path} is not executable")
 
 
 def _read_or_none(path):
