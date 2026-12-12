@@ -151,11 +151,10 @@ def judge_validate(
                     for problem in check_expected_drift.check(expected, text)
                 ]
             policy = (policies or {}).get(label)
-            if policy is not None:
-                problems += [
-                    f"shim-policy: {label}: {problem}"
-                    for problem in check_shim_policy.check(text, policy, expected)
-                ]
+            problems += [
+                f"shim-policy: {label}: {problem}"
+                for problem in check_shim_policy.check(text, policy, expected)
+            ]
     except check_status.CannotCheck as exc:
         return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
     for label, status, output in cli_checks:
@@ -1335,6 +1334,13 @@ def cmd_converge(
         pending.append("the kept-drift fix-up (hack/probes/keep-drift.sh missing)")
     if pending:
         out("converge is not available yet: it depends on " + ", ".join(pending))
+        return EXIT_CANNOT_CHECK
+    try:
+        ensure_build(check_fleet_pin.read_pin(pin_text()), run, out)
+        keep_drift.require_renderer(manifest)
+    except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=renderer-missing")
         return EXIT_CANNOT_CHECK
     try:
         code = cmd_apply(

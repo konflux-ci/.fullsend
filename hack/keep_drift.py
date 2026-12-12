@@ -40,6 +40,7 @@ def run_command(command, **kwargs):
 
 SHIM_PATH = check_shim_policy.SHIM_PATH
 POLICY_FILE = check_shim_policy.POLICY_FILE
+EXPECTED_FILE = "expected-drift.yaml"
 
 RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
 RUNNER_BLOCK = re.compile(r"^\s*(?:runner_image|runs-on):\s*$")
@@ -96,26 +97,24 @@ def apply_policy(rendered, entry):
 
 def load_entry(manifest, repo):
     """The policy entry for `repo`, or None; refuses an unpaired policy."""
-    policy_path = os.path.join(os.path.dirname(manifest), POLICY_FILE)
-    if not os.path.exists(policy_path):
+    directory = os.path.dirname(manifest)
+    policy_path = os.path.join(directory, POLICY_FILE)
+    policy_text = _read_or_none(policy_path)
+    expected_text = _read_or_none(os.path.join(directory, EXPECTED_FILE))
+    if policy_text is None and expected_text is None:
         return None
-    expected_path = os.path.join(os.path.dirname(manifest), "expected-drift.yaml")
     with open(manifest, encoding="utf-8") as handle:
         manifest_text = handle.read()
-    with open(policy_path, encoding="utf-8") as handle:
-        policy_text = handle.read()
-    expected_text = None
-    if os.path.exists(expected_path):
-        with open(expected_path, encoding="utf-8") as handle:
-            expected_text = handle.read()
     problems = check_shim_policy.check(manifest_text, policy_text, expected_text)
     if problems:
         raise CannotKeep(f"{policy_path}: " + "; ".join(problems))
+    if policy_text is None:
+        return None
     doc, _ = check_shim_policy.parse_policy(policy_text)
     if doc is None:
         raise CannotKeep(f"{policy_path}: is not a policy document")
     for entry in doc.get("repos") or []:
-        if entry.get("name") == repo:
+        if (entry.get("name") or "").lower() == repo.lower():
             events = entry.get("events")
             return PolicyEntry(
                 repo,
@@ -125,19 +124,17 @@ def load_entry(manifest, repo):
     return None
 
 
-def keep_drift(
-    manifest, repo, checkout, run=run_command, out=print, render=None, defaults=None
-):
+def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None):
     """Enforce the policy on one checkout; return the converge decision.
 
-    The decision is `("close", "nothing-to-deliver")` when the policy-applied
-    render equals the checkout's default branch, and `("leave-open",
-    "kept-differences")` when anything remains to merge. Only files the policy
-    changed are written, and nothing is deleted.
+    The decision is `("close", "nothing-to-deliver")` when the checkout's tree
+    matches the default branch after the declaration is applied, and
+    `("leave-open", "kept-differences")` when anything remains to merge. Only
+    files the policy changed are written, and nothing is deleted.
     """
     try:
         entry = load_entry(manifest, repo)
-    except (OSError, check_shim_policy.CannotCheck) as exc:
+    except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
     if entry is None:
         out(f"{repo}: no shim-policy entry; left untouched")
@@ -148,25 +145,37 @@ def keep_drift(
         rendered = render(manifest, repo, checkout)
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
-    except (OSError, check_shim_policy.CannotCheck) as exc:
+    except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(str(exc)) from exc
     if entry is not None and entry.events and SHIM_PATH in rendered:
         for event in undeclared_events(rendered[SHIM_PATH], entry.events):
             out(f"{SHIM_PATH}: release event {event} is not declared; dropped")
     files, changed = apply_policy(rendered, entry)
+    write_updates(checkout, files, changed, out=out)
+    if _tree_matches_default(checkout, repo, run):
+        out(f"{repo}: the kept tree equals the default branch")
+        return "close", "nothing-to-deliver"
+    return "leave-open", "kept-differences"
+
+
+def require_renderer(manifest):
+    """Refuse when the preview probes are not built from the manifest's pin."""
+    _pin_inputs(manifest)
+
+
+def _pin_inputs(manifest):
+    with open(manifest, encoding="utf-8") as handle:
+        doc = parse_manifest(handle.read(), "the manifest")
+    tag = (doc.get("github") or {}).get("fullsend_ref")
+    if not isinstance(tag, str) or not tag:
+        raise CannotKeep(f"{manifest} names no github.fullsend_ref")
+    preview = _preview()
     try:
-        default = (
-            defaults(checkout, files)
-            if defaults
-            else _default_files(checkout, files, run)
-        )
+        commit = preview.resolve_ref(tag)
+        preview.require_probe_revision(commit)
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
-    if files == default:
-        out(f"{repo}: the kept render equals the default branch")
-        return "close", "nothing-to-deliver"
-    write_updates(checkout, files, changed, out=out)
-    return "leave-open", "kept-differences"
+    return preview, tag, commit
 
 
 _PREVIEW = None
@@ -188,14 +197,7 @@ def _preview():
 
 def _render_from_pin(manifest, repo, checkout, run, out):
     """Render the managed set from the pinned release, as install would."""
-    with open(manifest, encoding="utf-8") as handle:
-        doc = parse_manifest(handle.read(), "the manifest")
-    tag = (doc.get("github") or {}).get("fullsend_ref")
-    if not isinstance(tag, str) or not tag:
-        raise CannotKeep(f"{manifest} names no github.fullsend_ref")
-    preview = _preview()
-    commit = preview.resolve_ref(tag)
-    preview.require_probe_revision(commit)
+    preview, tag, commit = _pin_inputs(manifest)
     try:
         managed = fullsend_ownership.managed_paths(commit)
     except ValueError as exc:
@@ -203,9 +205,8 @@ def _render_from_pin(manifest, repo, checkout, run, out):
     rendered_config = preview.probe("render", manifest, repo, commit, tag)
     present = {}
     for path in managed:
-        target = os.path.join(checkout, path)
         try:
-            with open(target, encoding="utf-8") as handle:
+            with open(os.path.join(checkout, path), encoding="utf-8") as handle:
                 present[path] = handle.read()
         except FileNotFoundError:
             present[path] = None
@@ -223,41 +224,77 @@ def _render_from_pin(manifest, repo, checkout, run, out):
     return rendered
 
 
-def _default_files(checkout, files, run):
-    """The default branch's bytes at each rendered path, None when absent."""
+def _read_or_none(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _tree_matches_default(checkout, repo, run):
+    """True when the checkout has no change against its default branch."""
+    _require_origin(checkout, repo, run)
     ref = _default_ref(checkout, run)
-    default = {}
-    for path in files:
-        result = run(["git", "-C", checkout, "show", f"{ref}:{path}"])
-        default[path] = result.stdout if result.returncode == 0 else None
-    return default
+    diff = run(["git", "-C", checkout, "diff", "--quiet", ref, "--"])
+    if diff.returncode not in (0, 1):
+        raise CannotKeep(
+            f"cannot diff {checkout} against {ref}: {diff.stderr.strip()}"
+        )
+    if diff.returncode:
+        return False
+    status = run(["git", "-C", checkout, "status", "--porcelain"])
+    if status.returncode != 0:
+        raise CannotKeep(f"cannot inspect {checkout}: {status.stderr.strip()}")
+    return not status.stdout.strip()
+
+
+def _require_origin(checkout, repo, run):
+    result = run(["git", "-C", checkout, "remote", "get-url", "origin"])
+    url = result.stdout.strip()
+    if result.returncode != 0 or not url:
+        raise CannotKeep(f"{checkout} has no origin remote naming {repo}")
+    tail = "/".join(re.split(r"[:/]", url.rstrip("/").removesuffix(".git"))[-2:])
+    if tail.lower() != repo.lower():
+        raise CannotKeep(f"{checkout}'s origin is {url}, not {repo}")
 
 
 def _default_ref(checkout, run):
-    for candidate in ("origin/HEAD", "origin/main", "main"):
-        result = run(
-            ["git", "-C", checkout, "rev-parse", "--verify", "--quiet", candidate]
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return candidate
+    result = run(
+        ["git", "-C", checkout, "rev-parse", "--verify", "--quiet", "origin/HEAD"]
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return "origin/HEAD"
+    remote = run(["git", "-C", checkout, "ls-remote", "--symref", "origin", "HEAD"])
+    if remote.returncode == 0:
+        for line in remote.stdout.splitlines():
+            if line.startswith("ref: ") and line.endswith("\tHEAD"):
+                branch = line[len("ref: "):].split("\t")[0]
+                if branch.startswith("refs/heads/"):
+                    return "origin/" + branch[len("refs/heads/"):]
     raise CannotKeep(
-        f"{checkout} has no origin/HEAD, origin/main or main to compare with"
+        f"cannot establish {checkout}'s default branch from origin"
     )
 
 
 def write_updates(checkout, files, changed, out=print):
     """Write the changed rendered files into the checkout; delete nothing."""
+    root = os.path.realpath(checkout)
     written = []
     for path in changed:
-        target = os.path.join(checkout, path)
-        try:
-            with open(target, encoding="utf-8") as handle:
+        target = os.path.join(root, path)
+        real = os.path.realpath(target)
+        if os.path.commonpath([real, root]) != root:
+            raise CannotKeep(f"{path}: resolves outside {checkout}")
+        if os.path.islink(target):
+            raise CannotKeep(f"{path}: is a symlink")
+        if os.path.exists(target) and not os.path.isfile(target):
+            raise CannotKeep(f"{path}: is not a regular file")
+        if os.path.exists(real):
+            with open(real, encoding="utf-8") as handle:
                 if handle.read() == files[path]:
                     continue
-        except FileNotFoundError:
-            pass
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(target, "w", encoding="utf-8") as handle:
+        os.makedirs(os.path.dirname(real), exist_ok=True)
+        with open(real, "w", encoding="utf-8") as handle:
             handle.write(files[path])
         out(f"{path}: applied the policy")
         written.append(path)
@@ -287,7 +324,7 @@ def _default_runner(files):
 
 
 def _rewrite_runners(text, runner, default):
-    """Set every parameterised runner slot to `runner`; return the count."""
+    """Set every runner slot the release filled from its default; count them."""
     lines = []
     slots = 0
     for line in text.splitlines(keepends=True):
@@ -318,7 +355,7 @@ def _on_segments(text):
         raise CannotKeep(f"cannot map {SHIM_PATH}: no top-level on: mapping")
     end = start + 1
     while end < len(lines) and (
-        not lines[end].strip() or lines[end].startswith((" ", "\t"))
+        not lines[end].strip() or lines[end].startswith((" ", "\t", "#"))
     ):
         end += 1
     segments = {}
@@ -375,7 +412,7 @@ def main(argv):
     args = parser.parse_args(argv)
     try:
         decision, reason = keep_drift(args.manifest, args.repo, args.checkout)
-    except (CannotKeep, OSError) as exc:
+    except (CannotKeep, OSError, UnicodeDecodeError) as exc:
         print(f"problem: {exc}", file=sys.stderr)
         return 2
     print(f"keep-drift: repo={args.repo} decision={decision} reason={reason}")

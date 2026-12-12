@@ -83,6 +83,39 @@ class CheckShimPolicyTests(unittest.TestCase):
             problems,
         )
 
+    def test_a_runner_label_that_is_yaml_syntax_is_rejected(self):
+        for value in ("#runner", "[self-hosted]"):
+            policy = POLICY.replace(
+                "runs_on: ubuntu-26.04", 'runs_on: "%s"' % value
+            )
+            problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+            self.assertTrue(
+                any("not one runner label" in problem for problem in problems),
+                (value, problems),
+            )
+
+    def test_an_entry_that_declares_nothing_is_a_problem(self):
+        policy = "version: 1\nrepos:\n    - name: konflux-ci/build-service\n"
+        problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+        self.assertTrue(
+            any(
+                "declares neither runs_on nor events" in problem
+                for problem in problems
+            ),
+            problems,
+        )
+
+    def test_a_non_string_drift_field_is_a_problem_not_a_traceback(self):
+        expected = EXPECTED.replace(
+            "field: .github/workflows/fullsend.yaml",
+            "field: [.github/workflows/fullsend.yaml]",
+        )
+        problems = check_shim_policy.check(MANIFEST, POLICY, expected)
+        self.assertTrue(
+            any("no expected-drift declaration" in problem for problem in problems),
+            problems,
+        )
+
     def test_runs_on_is_one_runner_label_not_a_list(self):
         policy = POLICY.replace("runs_on: ubuntu-26.04", "runs_on: [ubuntu-26.04]")
         problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)

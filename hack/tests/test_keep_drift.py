@@ -10,6 +10,7 @@ rewriter again: runner slots the release fills from its compiled default take
 
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -152,6 +153,17 @@ on:
             ("issues", "pull_request", "pull_request_review"),
         )
 
+    def test_a_column_zero_comment_does_not_end_the_on_block(self):
+        text = SHIM_TEXT.replace(
+            "  pull_request:\n", "# a release comment\n  pull_request:\n"
+        )
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/image-controller", events=("issue_comment",)
+        )
+        files, _ = keep_drift.apply_policy({SHIM: text}, entry)
+        self.assertNotIn("pull_request:", files[SHIM])
+        self.assertNotIn("pull_request_review:", files[SHIM])
+
     def test_events_keep_the_managed_preamble(self):
         entry = keep_drift.PolicyEntry(
             "konflux-ci/image-controller", events=("issue_comment",)
@@ -220,84 +232,223 @@ repos:
 
 
 class KeepDriftTests(unittest.TestCase):
-    def manifest(self, root, policy=POLICY):
+    def manifest(self, root, policy=POLICY, expected=EXPECTED):
         path = os.path.join(root, "repos.yaml")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(MANIFEST)
-        with open(os.path.join(root, "shim-policy.yaml"), "w", encoding="utf-8") as handle:
-            handle.write(policy)
-        with open(os.path.join(root, "expected-drift.yaml"), "w", encoding="utf-8") as handle:
-            handle.write(EXPECTED)
+        if policy is not None:
+            with open(
+                os.path.join(root, "shim-policy.yaml"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(policy)
+        if expected is not None:
+            with open(
+                os.path.join(root, "expected-drift.yaml"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(expected)
         return path
 
-    def checkout(self, root):
+    def checkout(self, root, files, repo="konflux-ci/build-service"):
         path = os.path.join(root, "checkout")
         os.makedirs(path)
-        for name in (SHIM, POLLER, FORK, PRIORITIZE):
+        subprocess.run(["git", "init", "-q", "-b", "main", path], check=True)
+        self.write(path, files)
+        subprocess.run(["git", "-C", path, "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git", "-C", path, "-c", "user.email=t@example.com",
+                "-c", "user.name=t", "commit", "-qm", "base",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", path, "remote", "add", "origin",
+             f"https://github.com/{repo}.git"],
+            check=True,
+        )
+        self.point_origin(path)
+        return path
+
+    def point_origin(self, path):
+        subprocess.run(
+            ["git", "-C", path, "update-ref", "refs/remotes/origin/main", "HEAD"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", path, "symbolic-ref",
+             "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+            check=True,
+        )
+
+    def write(self, path, files):
+        for name, text in files.items():
             target = os.path.join(path, name)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w", encoding="utf-8") as handle:
-                handle.write("install wrote " + name)
-        return path
+                handle.write(text)
+
+    def commit(self, path, message):
+        subprocess.run(["git", "-C", path, "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git", "-C", path, "-c", "user.email=t@example.com",
+                "-c", "user.name=t", "commit", "-qm", message,
+            ],
+            check=True,
+        )
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def installed(self):
+        return {path: "install wrote " + path for path in rendered()}
+
+    def policy_applied(self):
+        files, _ = keep_drift.apply_policy(
+            rendered(),
+            keep_drift.PolicyEntry(
+                "konflux-ci/build-service", "ubuntu-26.04", ("issue_comment",)
+            ),
+        )
+        return files
 
     def test_a_kept_difference_writes_only_what_the_policy_changed(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root)
-            checkout = self.checkout(root)
+            checkout = self.checkout(root, self.installed())
             out = io.StringIO()
             decision = keep_drift.keep_drift(
                 manifest,
                 "konflux-ci/build-service",
                 checkout,
                 render=lambda manifest, repo, checkout: rendered(),
-                defaults=lambda checkout, files: {path: "same" for path in files},
                 out=out.write,
             )
             self.assertEqual(decision, ("leave-open", "kept-differences"))
-            self.assertIn("runner_image: ubuntu-26.04", open(os.path.join(checkout, SHIM)).read())
-            self.assertEqual(
-                open(os.path.join(checkout, FORK)).read(), "install wrote " + FORK
+            self.assertIn(
+                "runner_image: ubuntu-26.04",
+                self.read(os.path.join(checkout, SHIM)),
             )
-            self.assertTrue(os.path.exists(os.path.join(checkout, FORK)))
+            self.assertEqual(
+                self.read(os.path.join(checkout, FORK)), "install wrote " + FORK
+            )
             self.assertIn(SHIM, out.getvalue())
 
     def test_a_release_event_the_policy_excludes_is_reported(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root)
+            checkout = self.checkout(root, {SHIM: "install wrote " + SHIM})
             out = io.StringIO()
             keep_drift.keep_drift(
                 manifest,
                 "konflux-ci/build-service",
-                self.checkout(root),
+                checkout,
                 render=lambda manifest, repo, checkout: {SHIM: SHIM_TEXT},
-                defaults=lambda checkout, files: dict(files),
                 out=out.write,
             )
             self.assertIn("release event issues is not declared", out.getvalue())
 
-    def test_an_equal_kept_render_delivers_nothing(self):
+    def test_an_equal_kept_tree_delivers_nothing(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root)
-            checkout = self.checkout(root)
-            files, _ = keep_drift.apply_policy(
-                rendered(),
-                keep_drift.PolicyEntry(
-                    "konflux-ci/build-service", "ubuntu-26.04", ("issue_comment",)
-                ),
-            )
+            checkout = self.checkout(root, self.policy_applied())
             out = io.StringIO()
             decision = keep_drift.keep_drift(
                 manifest,
                 "konflux-ci/build-service",
                 checkout,
                 render=lambda manifest, repo, checkout: rendered(),
-                defaults=lambda checkout, default_files: dict(files),
                 out=out.write,
             )
             self.assertEqual(decision, ("close", "nothing-to-deliver"))
             self.assertEqual(
-                open(os.path.join(checkout, SHIM)).read(), "install wrote " + SHIM
+                self.read(os.path.join(checkout, SHIM)),
+                self.policy_applied()[SHIM],
             )
+
+    def test_a_pin_only_change_keeps_the_pull_request_open(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            checkout = self.checkout(root, self.policy_applied())
+            self.write(checkout, {".fullsend/harness/review.yaml": "new pin\n"})
+            self.commit(checkout, "move a pin")
+            out = io.StringIO()
+            decision = keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                checkout,
+                render=lambda manifest, repo, checkout: rendered(),
+                out=out.write,
+            )
+            self.assertEqual(decision, ("leave-open", "kept-differences"))
+            self.assertNotIn("applied the policy", out.getvalue())
+
+    def test_an_install_deletion_keeps_the_pull_request_open(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            checkout = self.checkout(root, self.policy_applied())
+            subprocess.run(
+                ["git", "-C", checkout, "rm", "-q", POLLER], check=True
+            )
+            self.commit(checkout, "remove the poller")
+            without_poller = {
+                path: text for path, text in rendered().items() if path != POLLER
+            }
+            out = io.StringIO()
+            decision = keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                checkout,
+                render=lambda manifest, repo, checkout: without_poller,
+                out=out.write,
+            )
+            self.assertEqual(decision, ("leave-open", "kept-differences"))
+            self.assertFalse(os.path.exists(os.path.join(checkout, POLLER)))
+
+    def test_a_checkout_for_another_repository_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            checkout = self.checkout(
+                root, self.policy_applied(), repo="konflux-ci/other"
+            )
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift.keep_drift(
+                    manifest,
+                    "konflux-ci/build-service",
+                    checkout,
+                    render=lambda manifest, repo, checkout: rendered(),
+                    out=lambda text: None,
+                )
+
+    def test_a_repository_with_no_policy_entry_is_untouched(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root, policy=None, expected=None)
+            checkout = self.checkout(root, self.policy_applied())
+            out = io.StringIO()
+            decision = keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                checkout,
+                render=lambda manifest, repo, checkout: rendered(),
+                out=out.write,
+            )
+            self.assertEqual(decision, ("close", "nothing-to-deliver"))
+            self.assertIn("no shim-policy entry", out.getvalue())
+
+    def test_a_policy_lookup_ignores_repository_casing(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root)
+            entry = keep_drift.load_entry(
+                manifest, "konflux-ci/BUILD-SERVICE"
+            )
+            self.assertEqual(entry.name, "konflux-ci/BUILD-SERVICE")
+
+    def test_a_shim_declaration_without_a_policy_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root, policy=None)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift.load_entry(manifest, "konflux-ci/build-service")
 
 
 class WriteUpdatesTests(unittest.TestCase):
@@ -319,6 +470,36 @@ class WriteUpdatesTests(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(checkout, FORK)))
             self.assertEqual(written, [SHIM])
             self.assertIn(SHIM, out.getvalue())
+
+    def test_a_symlinked_destination_is_refused(self):
+        with tempfile.TemporaryDirectory() as checkout:
+            outside = tempfile.TemporaryDirectory()
+            self.addCleanup(outside.cleanup)
+            target = os.path.join(checkout, SHIM)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            victim = os.path.join(outside.name, "victim")
+            with open(victim, "w", encoding="utf-8") as handle:
+                handle.write("keep")
+            os.symlink(victim, target)
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift.write_updates(
+                    checkout, {SHIM: "new"}, [SHIM], out=lambda text: None
+                )
+            with open(victim, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "keep")
+
+    def test_a_parent_directory_symlink_outside_is_refused(self):
+        with tempfile.TemporaryDirectory() as checkout:
+            outside = tempfile.TemporaryDirectory()
+            self.addCleanup(outside.cleanup)
+            os.symlink(outside.name, os.path.join(checkout, ".github"))
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift.write_updates(
+                    checkout, {SHIM: "new"}, [SHIM], out=lambda text: None
+                )
+            self.assertFalse(
+                os.path.exists(os.path.join(outside.name, "workflows"))
+            )
 
     def test_a_file_already_carrying_the_declared_bytes_is_not_written(self):
         with tempfile.TemporaryDirectory() as checkout:

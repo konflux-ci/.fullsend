@@ -113,8 +113,8 @@ Failure modes this table exists to prevent:
 - **Declaring without fixing up** is a silent revert: the report goes quiet,
   `install` rewrites the file, nothing says so.
 - **Fixing up after the merge** preserves the revert: the fix-up compares the
-  kept render with the default branch, so a fix-up run against a merged branch
-  keeps the wrong value and reports success.
+  install checkout's tree with the default branch, so a fix-up run against a
+  merged branch keeps the wrong value and reports success.
 - **Rewriting anything a declaration does not name** is a fork of upstream, not
   a fix-up: the fork stub's `ubuntu-latest` stays because no declaration names
   it, and neither does anything else we did not ask for.

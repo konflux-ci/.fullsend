@@ -79,10 +79,13 @@ Until apply lands (KFLUXDP-1462), convergence is manual:
 1. Merge the manifest pull request. Only shape and uniqueness are checked, so a
    merge does not mean the fleet matches the manifest.
 2. Run `fullsend repos install -f <the manifest that declares the repositories
-   you changed>` locally, with a token that can write the targets, then
-   `repos status -f <the same manifest>` to confirm.
-3. Scaffold changes arrive as pull requests in each managed repository and take
-   effect when those merge.
+   you changed>` locally, with a token that can write the targets.
+3. Scaffold changes arrive as pull requests in each managed repository. On
+   each branch install opened, run
+   `hack/probes/keep-drift.sh <manifest> <owner/repo> <checkout>` before
+   merging, so a declared runner or event difference is applied instead of
+   reverted. Then `repos status -f <the same manifest>` to confirm.
+4. The pull requests take effect when they merge.
 
 The fleet pin lives in `fullsend.pin`, and every manifest's
 `github.fullsend_ref` must equal it. Bumping the fleet is one line in

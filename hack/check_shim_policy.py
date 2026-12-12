@@ -19,6 +19,7 @@ expected-drift file is no declarations. Exit status: 0 clean, 1 problems,
 
 import argparse
 import os
+import re
 import sys
 
 import yaml
@@ -35,6 +36,7 @@ SHIM_PATH = ".github/workflows/fullsend.yaml"
 POLICY_FILE = "shim-policy.yaml"
 EXPECTED_FILE = "expected-drift.yaml"
 POLICY_KEYS = ("name", "runs_on", "events")
+RUNNER_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WORKFLOW_EVENTS = frozenset(
     """    branch_protection_rule check_run check_suite create delete deployment
     deployment_status discussion discussion_comment fork gollum issue_comment
@@ -139,13 +141,11 @@ def _entry_problems(entry, name):
         for key in entry
         if key not in POLICY_KEYS
     ]
+    if "runs_on" not in entry and "events" not in entry:
+        problems.append(f"project {name} declares neither runs_on nor events")
     if "runs_on" in entry:
         runner = entry["runs_on"]
-        if (
-            not isinstance(runner, str)
-            or not runner
-            or any(char.isspace() for char in runner)
-        ):
+        if not isinstance(runner, str) or RUNNER_LABEL.fullmatch(runner) is None:
             problems.append(f"project {name} runs_on is not one runner label: {runner!r}")
     if "events" in entry:
         events = entry["events"]
@@ -186,7 +186,9 @@ def _declarations(text):
         if not isinstance(name, str) or not isinstance(fields, list):
             continue
         found[name] = {
-            item.get("field") for item in fields if isinstance(item, dict)
+            item["field"]
+            for item in fields
+            if isinstance(item, dict) and isinstance(item.get("field"), str)
         }
     return found, []
 
@@ -212,7 +214,7 @@ def main(argv):
         if args.expected_drift or os.path.exists(expected_path):
             expected_text = read_text(expected_path, "the expected-drift file")
         problems = check(manifest_text, policy_text, expected_text)
-    except CannotCheck as exc:
+    except (CannotCheck, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CANNOT_CHECK
 

@@ -103,6 +103,19 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(verdict.exit_status, 1)
         self.assertIn("not declared", verdict.text)
 
+    def test_a_shim_declaration_without_a_policy_fails_locally(self):
+        expected = (
+            "version: 1\nrepos:\n"
+            f"  - name: {NAME}\n    fields:\n"
+            "      - field: .github/workflows/fullsend.yaml\n"
+            "        reason: held\n"
+        )
+        verdict = fleet.judge_validate(
+            PIN, {"repos.yaml": manifest()}, {"repos.yaml": expected}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("has no policy entry", verdict.text)
+
     def test_a_shim_policy_without_a_declaration_fails(self):
         policy = (
             "version: 1\nrepos:\n"
@@ -918,6 +931,9 @@ class ConvergeTests(LocalFixture):
     def ready(self, calls, decision=None):
         rewriter = self.fake_rewriter()
         fleet.kept_drift_ready = lambda: True
+        original = fleet.keep_drift.require_renderer
+        self.addCleanup(setattr, fleet.keep_drift, "require_renderer", original)
+        fleet.keep_drift.require_renderer = lambda manifest: None
         decision = decision or fleet.Decision(
             fleet.DECISION_CLOSE, "nothing-to-deliver"
         )
@@ -960,6 +976,27 @@ class ConvergeTests(LocalFixture):
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("keep-drift.sh missing", out.getvalue())
         self.assertNotIn("KFLUXDP-1479", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_converge_refuses_before_install_when_the_renderer_is_missing(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "require_renderer",
+            side_effect=fleet.keep_drift.CannotKeep("no probe build"),
+        ):
+            with redirect_stdout(out):
+                code = fleet.cmd_converge(
+                    manifest_path,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake([], calls),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("reason=renderer-missing", out.getvalue())
         self.assertEqual(calls, [])
 
     def test_converge_orders_install_pins_and_the_decision(self):
