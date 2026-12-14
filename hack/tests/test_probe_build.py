@@ -38,6 +38,17 @@ class ProbeBuildTests(unittest.TestCase):
             self.assertIn("not private", result.stderr)
             self.assertEqual(stat.S_IMODE(os.stat(outdir).st_mode), 0o755)
 
+    def test_a_shared_non_sticky_parent_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            shared = os.path.join(root, "shared")
+            os.makedirs(shared)
+            os.chmod(shared, 0o777)
+            outdir = os.path.join(shared, "bin")
+            result = self.run_build(outdir, os.path.join(root, "missing"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("shared and not sticky", result.stderr)
+            self.assertFalse(os.path.exists(outdir))
+
     def test_a_new_output_directory_is_created_private(self):
         with tempfile.TemporaryDirectory() as root:
             outdir = os.path.join(root, "new", "bin")

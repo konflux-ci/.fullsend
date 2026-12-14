@@ -14,21 +14,36 @@ SRC="${FULLSEND_SRC:-$HOME/Projects/cve-rollout/sources/fullsend}"
 WT="${WORKTREE:-/tmp/fs-$TAG}"
 OUT="${OUT:-/tmp/bin/probes}"
 outdir=$(dirname "$OUT")
-if [ -e "$outdir" ] || [ -L "$outdir" ]; then
-  [ -L "$outdir" ] && { echo "refusing symlinked output directory $outdir" >&2; exit 1; }
-  [ -d "$outdir" ] || { echo "refusing $outdir: not a directory" >&2; exit 1; }
-  [ "$(stat -c %u "$outdir")" = "$(id -u)" ] || {
-    echo "refusing $outdir: not owned by you" >&2
+parent=$(dirname "$outdir")
+require_private_dir() {
+  dir=$1
+  [ -L "$dir" ] && { echo "refusing $dir: is a symlink" >&2; exit 1; }
+  [ -d "$dir" ] || { echo "refusing $dir: not a directory" >&2; exit 1; }
+  [ "$(stat -c %u "$dir")" = "$(id -u)" ] || {
+    echo "refusing $dir: not owned by you" >&2
     exit 1
   }
-  mode=$(stat -c %a "$outdir")
+  mode=$(stat -c %a "$dir")
   if [ $(( 8#$mode & 077 )) -ne 0 ]; then
-    echo "refusing $outdir: mode $mode is not private; chmod 700 $outdir, or build with OUT=$(cd "$(dirname "$0")" && pwd)/probes" >&2
+    echo "refusing $dir: mode $mode is not private; chmod 700 $dir" >&2
     exit 1
   fi
+}
+[ -d "$parent" ] || mkdir -p "$parent"
+[ -L "$parent" ] && { echo "refusing $parent: is a symlink" >&2; exit 1; }
+p_mode=$(stat -c %a "$parent")
+if [ $(( 8#$p_mode & 0022 )) -ne 0 ] && [ $(( 8#$p_mode & 01000 )) -eq 0 ]; then
+  echo "refusing $parent: shared and not sticky; use a private parent" >&2
+  exit 1
+fi
+if [ -e "$outdir" ] || [ -L "$outdir" ]; then
+  require_private_dir "$outdir"
 else
-  mkdir -p "$(dirname "$outdir")"
-  mkdir -m 700 "$outdir"
+  mkdir -m 700 "$outdir" || {
+    echo "refusing: cannot create private $outdir" >&2
+    exit 1
+  }
+  require_private_dir "$outdir"
 fi
 
 want=$(git -C "$SRC" rev-parse "$REF^{commit}")
