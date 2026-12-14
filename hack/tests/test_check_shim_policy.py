@@ -31,6 +31,7 @@ POLICY = """\
 version: 1
 repos:
     - name: konflux-ci/build-service
+      file: .github/workflows/fullsend.yaml
       runs_on: ubuntu-26.04
       events: [issue_comment]
 """
@@ -53,6 +54,7 @@ class CheckShimPolicyTests(unittest.TestCase):
 
     def test_a_repository_listed_twice_is_a_problem(self):
         policy = POLICY + """    - name: konflux-ci/build-service
+      file: .github/workflows/fullsend.yaml
       runs_on: ubuntu-26.04
 """
         problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
@@ -67,6 +69,32 @@ class CheckShimPolicyTests(unittest.TestCase):
             any("not declared in the manifest beside it" in problem for problem in problems),
             problems,
         )
+
+    def test_a_file_is_required(self):
+        policy = POLICY.replace("      file: .github/workflows/fullsend.yaml\n", "")
+        problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+        self.assertTrue(
+            any("file is not a managed runner file" in problem for problem in problems),
+            problems,
+        )
+
+    def test_runs_on_applies_only_to_the_shim(self):
+        policy = POLICY.replace(
+            "      file: .github/workflows/fullsend.yaml",
+            "      file: .github/workflows/prioritize.yml",
+        )
+        problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+        self.assertTrue(
+            any("runs_on applies only to" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_repository_can_declare_more_than_one_file(self):
+        policy = POLICY + """    - name: konflux-ci/build-service
+      file: .github/workflows/prioritize.yml
+      runner_image: ubuntu-24.04
+"""
+        self.assertEqual(check_shim_policy.check(MANIFEST, policy, EXPECTED), [])
 
     def test_an_unknown_key_is_a_problem(self):
         policy = POLICY.replace("runs_on:", "runner:")
@@ -95,7 +123,11 @@ class CheckShimPolicyTests(unittest.TestCase):
             )
 
     def test_an_entry_that_declares_nothing_is_a_problem(self):
-        policy = "version: 1\nrepos:\n    - name: konflux-ci/build-service\n"
+        policy = (
+            "version: 1\nrepos:\n"
+            "    - name: konflux-ci/build-service\n"
+            "      file: .github/workflows/fullsend.yaml\n"
+        )
         problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
         self.assertTrue(
             any(

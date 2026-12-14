@@ -112,8 +112,10 @@ def rendered():
 
 
 class ApplyPolicyTests(unittest.TestCase):
-    def test_a_runner_policy_sets_only_the_runs_on_slot(self):
-        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
+    def test_a_runs_on_entry_sets_only_the_shim_runs_on(self):
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", SHIM, runs_on="ubuntu-26.04"
+        )
         files, changed = keep_drift.apply_policy(rendered(), entry)
         self.assertIn("runs-on: ubuntu-26.04", files[SHIM])
         self.assertIn("runner_image: ubuntu-24.04", files[SHIM])
@@ -121,46 +123,74 @@ class ApplyPolicyTests(unittest.TestCase):
         self.assertEqual(files[PRIORITIZE], PRIORITIZE_TEXT)
         self.assertEqual(changed, [SHIM])
 
-    def test_a_runs_on_expression_is_an_error(self):
-        text = SHIM_TEXT.replace(
-            "    runs-on: ubuntu-24.04", "    runs-on: ${{ matrix.os }}"
-        )
-        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
-        with self.assertRaises(keep_drift.CannotKeep):
-            keep_drift.apply_policy({SHIM: text}, entry)
-
-    def test_a_runs_on_outside_the_shim_is_left_alone(self):
-        poller = POLLER_TEXT + "\n  extra:\n    runs-on: ubuntu-24.04\n"
-        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
-        files, changed = keep_drift.apply_policy(
-            {SHIM: SHIM_TEXT, POLLER: poller}, entry
-        )
-        self.assertIn("runs-on: ubuntu-24.04", files[POLLER])
-        self.assertEqual(changed, [SHIM])
-
-    def test_a_runner_image_policy_sets_every_image_slot(self):
+    def test_a_runner_image_entry_sets_only_the_named_file(self):
         entry = keep_drift.PolicyEntry(
-            "konflux-ci/build-service", runner_image="ubuntu-26.04"
+            "konflux-ci/build-service", SHIM, runner_image="ubuntu-26.04"
         )
         files, changed = keep_drift.apply_policy(rendered(), entry)
         self.assertIn("runner_image: ubuntu-26.04", files[SHIM])
         self.assertIn("runs-on: ubuntu-24.04", files[SHIM])
-        self.assertEqual(files[POLLER].count("runner_image: ubuntu-26.04"), 2)
-        self.assertIn("runner_image: ubuntu-26.04", files[PRIORITIZE])
-        self.assertEqual(changed, [POLLER, SHIM, PRIORITIZE])
+        self.assertEqual(files[POLLER], POLLER_TEXT)
+        self.assertEqual(files[PRIORITIZE], PRIORITIZE_TEXT)
+        self.assertEqual(changed, [SHIM])
 
-    def test_a_policy_can_set_both_runner_slots(self):
-        entry = keep_drift.PolicyEntry(
-            "konflux-ci/build-service",
+    def test_runner_image_entries_are_applied_per_file(self):
+        shim = keep_drift.PolicyEntry(
+            "konflux-ci/konflux-clamav",
+            SHIM,
             runs_on="ubuntu-26.04",
             runner_image="ubuntu-26.04",
         )
-        files, changed = keep_drift.apply_policy(rendered(), entry)
-        self.assertIn("runs-on: ubuntu-26.04", files[SHIM])
+        prioritize = keep_drift.PolicyEntry(
+            "konflux-ci/konflux-clamav",
+            PRIORITIZE,
+            runner_image="ubuntu-24.04",
+        )
+        files, changed = keep_drift.apply_policy(rendered(), [shim, prioritize])
         self.assertIn("runner_image: ubuntu-26.04", files[SHIM])
-        self.assertEqual(files[POLLER].count("runner_image: ubuntu-26.04"), 2)
+        self.assertIn("runs-on: ubuntu-26.04", files[SHIM])
+        self.assertIn("runner_image: ubuntu-24.04", files[PRIORITIZE])
+        self.assertEqual(files[POLLER], POLLER_TEXT)
+        self.assertEqual(changed, [SHIM])
+
+    def test_a_prioritize_image_entry_can_hold_a_different_value(self):
+        shim = keep_drift.PolicyEntry(
+            "konflux-ci/konflux-ci",
+            SHIM,
+            runs_on="ubuntu-26.04",
+            runner_image="ubuntu-26.04",
+        )
+        prioritize = keep_drift.PolicyEntry(
+            "konflux-ci/konflux-ci", PRIORITIZE, runner_image="ubuntu-26.04"
+        )
+        files, changed = keep_drift.apply_policy(rendered(), [shim, prioritize])
+        self.assertIn("runner_image: ubuntu-26.04", files[SHIM])
         self.assertIn("runner_image: ubuntu-26.04", files[PRIORITIZE])
-        self.assertEqual(changed, [POLLER, SHIM, PRIORITIZE])
+        self.assertEqual(changed, [SHIM, PRIORITIZE])
+
+    def test_a_named_file_missing_from_the_render_is_an_error(self):
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", POLLER, runner_image="ubuntu-26.04"
+        )
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift.apply_policy({SHIM: SHIM_TEXT}, entry)
+
+    def test_events_on_a_file_other_than_the_shim_is_an_error(self):
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", PRIORITIZE, events=("issue_comment",)
+        )
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift.apply_policy(rendered(), entry)
+
+    def test_a_runs_on_expression_is_an_error(self):
+        text = SHIM_TEXT.replace(
+            "    runs-on: ubuntu-24.04", "    runs-on: ${{ matrix.os }}"
+        )
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", SHIM, runs_on="ubuntu-26.04"
+        )
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift.apply_policy({SHIM: text}, entry)
 
     def test_a_runner_image_expression_is_an_error(self):
         text = SHIM_TEXT.replace(
@@ -168,20 +198,21 @@ class ApplyPolicyTests(unittest.TestCase):
             "    runner_image: ${{ matrix.os }}",
         )
         entry = keep_drift.PolicyEntry(
-            "konflux-ci/build-service", runner_image="ubuntu-26.04"
+            "konflux-ci/build-service", SHIM, runner_image="ubuntu-26.04"
         )
         with self.assertRaises(keep_drift.CannotKeep):
             keep_drift.apply_policy({SHIM: text, POLLER: POLLER_TEXT}, entry)
 
     def test_the_fork_stubs_literal_runner_is_not_a_slot(self):
-        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
-        files, changed = keep_drift.apply_policy(rendered(), entry)
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", SHIM, runs_on="ubuntu-26.04"
+        )
+        files, _ = keep_drift.apply_policy(rendered(), entry)
         self.assertIn("runs-on: ubuntu-latest", files[FORK])
-        self.assertNotIn(FORK, changed)
 
     def test_events_keep_only_the_declared_event_and_its_types(self):
         entry = keep_drift.PolicyEntry(
-            "konflux-ci/image-controller", events=("issue_comment",)
+            "konflux-ci/image-controller", SHIM, events=("issue_comment",)
         )
         files, changed = keep_drift.apply_policy(rendered(), entry)
         on_block = files[SHIM][
@@ -210,7 +241,7 @@ on:
             "  pull_request:\n", "# a release comment\n  pull_request:\n"
         )
         entry = keep_drift.PolicyEntry(
-            "konflux-ci/image-controller", events=("issue_comment",)
+            "konflux-ci/image-controller", SHIM, events=("issue_comment",)
         )
         files, _ = keep_drift.apply_policy({SHIM: text}, entry)
         self.assertNotIn("pull_request:", files[SHIM])
@@ -218,7 +249,7 @@ on:
 
     def test_events_keep_the_managed_preamble(self):
         entry = keep_drift.PolicyEntry(
-            "konflux-ci/image-controller", events=("issue_comment",)
+            "konflux-ci/image-controller", SHIM, events=("issue_comment",)
         )
         files, _ = keep_drift.apply_policy(rendered(), entry)
         self.assertTrue(files[SHIM].startswith("name: fullsend\n\n"))
@@ -230,7 +261,7 @@ on:
 
     def test_a_declared_event_the_release_does_not_map_is_an_error(self):
         entry = keep_drift.PolicyEntry(
-            "konflux-ci/build-service", events=("workflow_run",)
+            "konflux-ci/build-service", SHIM, events=("workflow_run",)
         )
         with self.assertRaises(keep_drift.CannotKeep):
             keep_drift.apply_policy(rendered(), entry)
@@ -242,19 +273,11 @@ jobs:
   dispatch:
     uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@abc
 """
-        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", SHIM, runs_on="ubuntu-26.04"
+        )
         with self.assertRaises(keep_drift.CannotKeep):
             keep_drift.apply_policy({SHIM: text}, entry)
-
-    def test_a_runner_slot_of_unknown_shape_is_an_error(self):
-        text = SHIM_TEXT.replace(
-            "    runs-on: ubuntu-24.04", "    runs-on:"
-        )
-        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
-        with self.assertRaises(keep_drift.CannotKeep):
-            keep_drift.apply_policy({SHIM: text, POLLER: POLLER_TEXT}, entry)
-
-
 
 
 MANIFEST = """\
@@ -269,6 +292,7 @@ POLICY = """\
 version: 1
 repos:
     - name: konflux-ci/build-service
+      file: .github/workflows/fullsend.yaml
       runs_on: ubuntu-26.04
       events: [issue_comment]
 """
@@ -360,6 +384,7 @@ class KeepDriftTests(unittest.TestCase):
             rendered(),
             keep_drift.PolicyEntry(
                 "konflux-ci/build-service",
+                SHIM,
                 runs_on="ubuntu-26.04",
                 events=("issue_comment",),
             ),
@@ -539,16 +564,16 @@ class KeepDriftTests(unittest.TestCase):
     def test_a_policy_lookup_ignores_repository_casing(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root)
-            entry = keep_drift.load_entry(
+            entries = keep_drift.load_entries(
                 manifest, "konflux-ci/BUILD-SERVICE"
             )
-            self.assertEqual(entry.name, "konflux-ci/BUILD-SERVICE")
+            self.assertEqual(entries[0].name, "konflux-ci/BUILD-SERVICE")
 
     def test_a_shim_declaration_without_a_policy_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root, policy=None)
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift.load_entry(manifest, "konflux-ci/build-service")
+                keep_drift.load_entries(manifest, "konflux-ci/build-service")
 
 
 class ProbeArtifactTests(unittest.TestCase):

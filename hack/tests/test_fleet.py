@@ -114,7 +114,11 @@ class ValidateTests(unittest.TestCase):
         self.assertIn("not declared", verdict.text)
 
     def test_a_failing_shim_policy_fails(self):
-        policy = "version: 1\nrepos:\n  - name: konflux-ci/not-declared\n"
+        policy = (
+            "version: 1\nrepos:\n"
+            "  - name: konflux-ci/not-declared\n"
+            "    file: .github/workflows/fullsend.yaml\n"
+        )
         verdict = fleet.judge_validate(
             {"repos.yaml": manifest()}, policies={"repos.yaml": policy}
         )
@@ -137,7 +141,9 @@ class ValidateTests(unittest.TestCase):
     def test_a_shim_policy_without_a_declaration_fails(self):
         policy = (
             "version: 1\nrepos:\n"
-            f"  - name: {NAME}\n    runs_on: ubuntu-26.04\n"
+            f"  - name: {NAME}\n"
+            "    file: .github/workflows/fullsend.yaml\n"
+            "    runs_on: ubuntu-26.04\n"
         )
         verdict = fleet.judge_validate(
             {"repos.yaml": manifest()}, policies={"repos.yaml": policy}

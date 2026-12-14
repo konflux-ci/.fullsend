@@ -121,7 +121,7 @@ config's triggers (ADR 0061, fullsend-ai/fullsend#2888).
 
 `keep-drift.sh <manifest> <owner/repo> <checkout>` is the converge path's
 fix-up. It renders the managed set from the manifest's ref, applies the
-repository's `shim-policy.yaml` entry — the shim's parameterised `runs-on:`
+repository's `shim-policy.yaml` entries (one per managed file) — the shim's parameterised `runs-on:`
 slot takes `runs_on`, the `runner_image:` slots take the optional
 `runner_image`, and the shim's `on:` keeps only the declared `events` with the
 release's `types:` — and writes back only the files that changed. A repository with no entry is

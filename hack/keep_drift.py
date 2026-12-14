@@ -18,8 +18,9 @@ left byte-identical, a template literal (the fork stub's `ubuntu-latest`) is
 not a parameterised slot and is never touched, and a slot or event the render
 cannot map stops the fix-up instead of passing silently.
 
-`apply_policy` is the pure seam: rendered files and one policy entry in, the
-files after the declaration plus the paths that changed out.
+Each policy entry names one managed file. `apply_policy` is the pure seam:
+rendered files and a repository's entries in, the files after the declarations
+plus the paths that changed out.
 """
 
 import argparse
@@ -56,88 +57,104 @@ class CannotKeep(Exception):
 
 
 class PolicyEntry(NamedTuple):
-    """One repository's declared differences."""
+    """One file's declared differences for a repository."""
 
     name: str
+    file: str
     runs_on: str | None = None
     runner_image: str | None = None
     events: tuple[str, ...] | None = None
 
 
-def apply_policy(rendered, entry):
-    """Apply one policy entry to the rendered managed files.
+def apply_policy(rendered, entries):
+    """Apply a repository's file entries to the rendered managed files.
 
-    Returns `(files, changed)`: every rendered path with the declaration
-    applied, and the sorted paths whose bytes changed. `entry` is None for a
-    repository with no policy declaration.
+    `entries` is one `PolicyEntry` or a list; None or empty means no policy.
+    Returns `(files, changed)`: every rendered path with the declarations
+    applied, and the sorted paths whose bytes changed. The release default is
+    read from the untouched render so per-file entries do not change it.
     """
     files = dict(rendered)
-    if entry is None:
+    if not entries:
         return files, []
-    default = _default_runner(files) if (entry.runs_on or entry.runner_image) else None
-    changed = []
-    run_slots = 0
-    image_slots = 0
-    for path, text in files.items():
-        rewritten = text
-        if entry.runner_image:
-            rewritten, found = _rewrite_runner_images(
-                rewritten, entry.runner_image, default
-            )
-            image_slots += found
-        if entry.runs_on and path == SHIM_PATH:
-            rewritten, found = _rewrite_runners(rewritten, entry.runs_on, default)
-            run_slots += found
-        if entry.events and path == SHIM_PATH:
-            rewritten = _narrow_events(rewritten, entry.events)
-        if rewritten != text:
-            files[path] = rewritten
-            changed.append(path)
-    if entry.runs_on and run_slots == 0:
-        raise CannotKeep(
-            f"{entry.name} declares runs_on {entry.runs_on!r} but {SHIM_PATH} "
-            "has no parameterised runs-on slot"
-        )
-    if entry.runner_image and image_slots == 0:
-        raise CannotKeep(
-            f"{entry.name} declares runner_image {entry.runner_image!r} but "
-            "the render has no parameterised runner_image slot"
-        )
-    if entry.events and SHIM_PATH not in files:
-        raise CannotKeep(
-            f"{entry.name} declares events but the render has no {SHIM_PATH}"
-        )
+    if isinstance(entries, PolicyEntry):
+        entries = [entries]
+    default = None
+    if any(entry.runs_on or entry.runner_image for entry in entries):
+        default = _default_runner(rendered)
+    changed = set()
+    for entry in entries:
+        files, touched = _apply_entry(files, entry, default)
+        changed.update(touched)
     return files, sorted(changed)
 
 
-def load_entry(manifest, repo):
-    """The policy entry for `repo`, or None; refuses an unpaired policy."""
+def _apply_entry(files, entry, default):
+    if entry.file not in files:
+        raise CannotKeep(
+            f"{entry.name} declares {entry.file}, which the render does not manage"
+        )
+    text = files[entry.file]
+    rewritten = text
+    if entry.runner_image:
+        rewritten, slots = _rewrite_runner_images(
+            rewritten, entry.runner_image, default
+        )
+        if slots == 0:
+            raise CannotKeep(
+                f"{entry.name} declares runner_image {entry.runner_image!r} but "
+                f"{entry.file} has no parameterised runner_image slot"
+            )
+    if entry.runs_on:
+        rewritten, slots = _rewrite_runners(rewritten, entry.runs_on, default)
+        if slots == 0:
+            raise CannotKeep(
+                f"{entry.name} declares runs_on {entry.runs_on!r} but "
+                f"{entry.file} has no parameterised runs-on slot"
+            )
+    if entry.events:
+        if entry.file != SHIM_PATH:
+            raise CannotKeep(f"events applies only to {SHIM_PATH}")
+        rewritten = _narrow_events(rewritten, entry.events)
+    if rewritten == text:
+        return files, []
+    files[entry.file] = rewritten
+    return files, [entry.file]
+
+
+def load_entries(manifest, repo):
+    """The policy entries for `repo`; refuses an unpaired policy."""
     directory = os.path.dirname(manifest)
     policy_path = os.path.join(directory, POLICY_FILE)
     policy_text = _read_or_none(policy_path)
     expected_text = _read_or_none(os.path.join(directory, EXPECTED_FILE))
     if policy_text is None and expected_text is None:
-        return None
+        return []
     with open(manifest, encoding="utf-8") as handle:
         manifest_text = handle.read()
     problems = check_shim_policy.check(manifest_text, policy_text, expected_text)
     if problems:
         raise CannotKeep(f"{policy_path}: " + "; ".join(problems))
     if policy_text is None:
-        return None
+        return []
     doc, _ = check_shim_policy.parse_policy(policy_text)
     if doc is None:
         raise CannotKeep(f"{policy_path}: is not a policy document")
+    entries = []
     for entry in doc.get("repos") or []:
-        if (entry.get("name") or "").lower() == repo.lower():
-            events = entry.get("events")
-            return PolicyEntry(
+        if (entry.get("name") or "").lower() != repo.lower():
+            continue
+        events = entry.get("events")
+        entries.append(
+            PolicyEntry(
                 repo,
+                entry.get("file"),
                 entry.get("runs_on"),
                 entry.get("runner_image"),
                 tuple(events) if events is not None else None,
             )
-    return None
+        )
+    return entries
 
 
 def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None):
@@ -150,10 +167,10 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
     """
     require_checkout(checkout, repo, run)
     try:
-        entry = load_entry(manifest, repo)
+        entries = load_entries(manifest, repo)
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
-    if entry is None:
+    if not entries:
         out(f"{repo}: no shim-policy entry; left untouched")
     render = render or (
         lambda path, name, branch: _render_from_release(
@@ -166,10 +183,11 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
         raise CannotKeep(str(exc.code)) from None
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(str(exc)) from exc
-    if entry is not None and entry.events and SHIM_PATH in rendered:
-        for event in undeclared_events(rendered[SHIM_PATH], entry.events):
-            out(f"{SHIM_PATH}: release event {event} is not declared; dropped")
-    files, changed = apply_policy(rendered, entry)
+    for entry in entries:
+        if entry.events and SHIM_PATH in rendered:
+            for event in undeclared_events(rendered[SHIM_PATH], entry.events):
+                out(f"{SHIM_PATH}: release event {event} is not declared; dropped")
+    files, changed = apply_policy(rendered, entries)
     write_updates(checkout, files, changed, out=out)
     if _tree_matches_default(checkout, run):
         out(f"{repo}: the kept tree equals the default branch")

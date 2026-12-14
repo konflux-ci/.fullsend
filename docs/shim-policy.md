@@ -27,6 +27,7 @@ For one repository:
 version: 1
 repos:
     - name: konflux-ci/image-rbac-proxy
+      file: .github/workflows/fullsend.yaml
       runs_on: ubuntu-26.04
 ```
 
@@ -63,10 +64,11 @@ forgiveness without a policy is a silent revert.
 `runs_on` sets the parameterised `runs-on:` slot the release fills from its
 compiled default — the shim's `stop-fix` job.
 
-`runner_image` sets every parameterised `runner_image:` slot: the shim's
-dispatch input, both Jira poller inputs and the prioritize caller. Declare only
-the keys the repository actually differs on; an omitted key is left as the
-release renders it.
+`runner_image` sets the parameterised `runner_image:` slot(s) in the entry's
+file. Each entry names exactly one managed file, and a repository may have one
+entry per file, so a repository can hold a different image in its shim and its
+prioritize caller. Declare only the keys the repository actually differs on; an
+omitted key is left as the release renders it.
 
 A template literal is not a parameterised slot: the fork stub's
 `runs-on: ubuntu-latest` is upstream's value and is never rewritten.
@@ -119,7 +121,8 @@ if: >-
 ## Adding a repository
 
 1. Add the repository to the **one** manifest that owns it.
-2. Add its values to `shim-policy.yaml` beside that manifest.
+2. Add its values to `shim-policy.yaml` beside that manifest, one entry per
+   managed file.
 3. Add the shim field to `expected-drift.yaml` beside it, with a reason.
 4. Run both validators for the manifest.
 5. Converge the repository; the fix-up runs on the install branch.
@@ -127,8 +130,9 @@ if: >-
 ```yaml
 # shim-policy.yaml
 - name: konflux-ci/example-repo
+  file: .github/workflows/fullsend.yaml
   runs_on: ubuntu-26.04
-  runner_image: ubuntu-26.04   # only when the agent callers differ
+  runner_image: ubuntu-26.04   # only when the agent caller differs
   events: [issue_comment]
 ```
 
@@ -220,23 +224,24 @@ The `validate-manifest` CI job runs this check and
 
 ## Current declarations
 
-| manifest | repository | runs_on | runner_image | events |
-|---|---|---|---|---|
-| `build/` | build-service | — | — | `issue_comment` |
-| `build/` | image-controller | — | — | `issue_comment` |
-| `build/` | konflux-build-cli | — | — | `issue_comment` |
-| `integration/` | image-rbac-proxy | 26.04 | — | — |
-| `integration/` | integration-service | 26.04 | — | — |
-| `integration/` | konflux-clamav | 26.04 | 26.04 | — |
-| `release-team/` | release-service | 26.04 | — | — |
-| `vanguard/` | konflux-ci/konflux-ci | 26.04 | 26.04 | — |
+| manifest | repository | file | runs_on | runner_image | events |
+|---|---|---|---|---|---|
+| `build/` | build-service | `fullsend.yaml` | — | — | `issue_comment` |
+| `build/` | image-controller | `fullsend.yaml` | — | — | `issue_comment` |
+| `build/` | konflux-build-cli | `fullsend.yaml` | — | — | `issue_comment` |
+| `integration/` | image-rbac-proxy | `fullsend.yaml` | 26.04 | — | — |
+| `integration/` | integration-service | `fullsend.yaml` | 26.04 | — | — |
+| `integration/` | konflux-clamav | `fullsend.yaml` | 26.04 | 26.04 | — |
+| `integration/` | konflux-clamav | `prioritize.yml` | — | 24.04 | — |
+| `release-team/` | release-service | `fullsend.yaml` | 26.04 | — | — |
+| `vanguard/` | konflux-ci/konflux-ci | `fullsend.yaml` | 26.04 | 26.04 | — |
+| `vanguard/` | konflux-ci/konflux-ci | `prioritize.yml` | — | 26.04 | — |
 
-Five repositories hold `ubuntu-26.04` on `runs-on:`; `konflux-clamav` and
+Five repositories hold `ubuntu-26.04` on `runs-on:`. `konflux-clamav` and
 `konflux-ci/konflux-ci` also run their agent callers on 26.04 and declare
-`runner_image`. Declaring it applies to every agent caller, so
-`konflux-clamav`'s prioritize caller moves from 24.04 to 26.04 on the next
-converge — the one unification in the first run. In every other repository
-`runner_image:` follows the release (24.04). `build-service`,
+`runner_image` for the shim; their prioritize callers declare their own values
+(24.04 for clamav, 26.04 for konflux-ci). Every other repository leaves
+`runner_image:` at the release default (24.04). `build-service`,
 `image-controller` and `konflux-build-cli` declare only the `issue_comment`
 narrowing; `build-service` stays at 24.04.
 

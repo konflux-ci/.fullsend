@@ -33,9 +33,12 @@ from check_status import (
 )
 
 SHIM_PATH = ".github/workflows/fullsend.yaml"
+POLLER_PATH = ".github/workflows/fullsend-poll-jira.yml"
+PRIORITIZE_PATH = ".github/workflows/prioritize.yml"
+MANAGED_RUNNER_FILES = (SHIM_PATH, POLLER_PATH, PRIORITIZE_PATH)
 POLICY_FILE = "shim-policy.yaml"
 EXPECTED_FILE = "expected-drift.yaml"
-POLICY_KEYS = ("name", "runs_on", "runner_image", "events")
+POLICY_KEYS = ("name", "file", "runs_on", "runner_image", "events")
 RUNNER_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WORKFLOW_EVENTS = frozenset(
     """    branch_protection_rule check_run check_suite create delete deployment
@@ -87,6 +90,7 @@ def check(manifest_text, policy_text, expected_text):
     problems = []
     names = []
     seen = set()
+    seen_names = set()
     if policy_text is not None:
         doc, problems = parse_policy(policy_text)
         if doc is not None:
@@ -107,11 +111,22 @@ def check(manifest_text, policy_text, expected_text):
                             f"project {name} is a pattern, not one repository"
                         )
                         continue
-                    if name.lower() in seen:
-                        problems.append(f"project {name} is listed twice")
+                    path = entry.get("file")
+                    if not isinstance(path, str) or path not in MANAGED_RUNNER_FILES:
+                        problems.append(
+                            f"project {name} file is not a managed runner file: "
+                            f"{path!r}"
+                        )
                         continue
-                    seen.add(name.lower())
-                    names.append(name)
+                    if (name.lower(), path) in seen:
+                        problems.append(
+                            f"project {name} is listed twice for {path}"
+                        )
+                        continue
+                    seen.add((name.lower(), path))
+                    if name.lower() not in seen_names:
+                        seen_names.add(name.lower())
+                        names.append(name)
                     if match_entry(name, declared, "the manifest") is None:
                         problems.append(
                             f"project {name} is not declared in the manifest beside it"
@@ -141,6 +156,12 @@ def _entry_problems(entry, name):
         for key in entry
         if key not in POLICY_KEYS
     ]
+    path = entry.get("file")
+    for key in ("runs_on", "events"):
+        if key in entry and path != SHIM_PATH:
+            problems.append(
+                f"project {name} {key} applies only to {SHIM_PATH}"
+            )
     if not any(key in entry for key in ("runs_on", "runner_image", "events")):
         problems.append(
             f"project {name} declares neither runs_on, runner_image nor events"
