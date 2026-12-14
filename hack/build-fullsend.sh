@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
 # Build the installer and validator from a Fullsend release.
 #
-#   build-fullsend.sh OUTPUT_DIRECTORY MANIFEST      # manifest mode
-#   build-fullsend.sh --pin OUTPUT_DIRECTORY PIN     # fleet pin mode
-#   build-fullsend.sh --pin --source-checkout DIR OUTPUT_DIRECTORY PIN
-#                                                    # keep the checkout at DIR
+#   build-fullsend.sh OUTPUT_DIRECTORY MANIFEST          # manifest mode
+#   build-fullsend.sh --ref TAG OUTPUT_DIRECTORY MANIFEST
+#   build-fullsend.sh --ref TAG --source-checkout DIR OUTPUT_DIRECTORY MANIFEST
+#                                                        # keep the checkout at DIR
 #
 # Manifest mode reads github.fullsend_ref from MANIFEST; the preview probes
-# still use it to render one manifest before a PR exists. Pin mode reads the
-# single-line fleet pin and additionally proves the pin is a release tag that
-# resolves to a commit before anything is built, so a pin that does not
-# resolve fails here instead of after 56 repos have been compared.
+# still use it to render one manifest before a PR exists. --ref builds TAG
+# instead, so a person can say "build me v0.58.0" and CI can build the ref
+# every manifest agreed on, without editing anything. It proves TAG is a
+# release tag that resolves to a commit before anything is built, so a ref
+# that does not resolve fails here instead of after 56 repos have been
+# compared.
 set -euo pipefail
 
-usage="usage: build-fullsend.sh [--pin] [--source-checkout DIR] OUTPUT_DIRECTORY MANIFEST|PIN_FILE"
+usage="usage: build-fullsend.sh [--ref TAG] [--source-checkout DIR] OUTPUT_DIRECTORY MANIFEST"
 
-pin_mode=false
-if [[ "${1:-}" == "--pin" ]]; then
-  pin_mode=true
-  shift
+requested_ref=
+if [[ "${1:-}" == "--ref" ]]; then
+  requested_ref=${2:?$usage}
+  shift 2
 fi
 
 keep_source=
@@ -39,20 +41,17 @@ fail() {
   exit 1
 }
 
-if [[ $pin_mode == true ]]; then
-  # One definition of the pin-file contract, shared with the pin checks.
-  if ! fullsend_ref=$(python3 "$root/hack/check_fleet_pin.py" pin "$source_file"); then
-    exit 1
-  fi
+if [[ -n $requested_ref ]]; then
+  fullsend_ref=$requested_ref
   [[ "$fullsend_ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]] ||
-    fail "fleet pin $fullsend_ref is not a release tag (expected vX.Y.Z)"
+    fail "ref $fullsend_ref is not a release tag (expected vX.Y.Z)"
   remote=$(git ls-remote --tags "$upstream" "refs/tags/$fullsend_ref" "refs/tags/$fullsend_ref^{}")
   # An annotated tag lists its tag object and the peeled commit; a lightweight
   # tag lists the commit directly. Either way this is the commit to build.
   release_commit=$(awk -v tag="refs/tags/$fullsend_ref" -v peeled="refs/tags/$fullsend_ref^{}" \
     '$2 == peeled { commit = $1 } $2 == tag { object = $1 } END { print commit ? commit : object }' <<<"$remote")
   [[ -n "$release_commit" ]] ||
-    fail "fleet pin $fullsend_ref does not resolve to a release tag on $upstream"
+    fail "ref $fullsend_ref does not resolve to a release tag on $upstream"
 else
   fullsend_ref=$(ruby -ryaml -e '
 manifest = YAML.safe_load_file(ARGV.fetch(0), aliases: true)
@@ -79,8 +78,8 @@ git -C "$source_dir" init --quiet
 git -C "$source_dir" fetch --quiet --depth 1 "$upstream" "$fullsend_ref"
 revision=$(git -C "$source_dir" rev-parse --verify 'FETCH_HEAD^{commit}')
 
-if [[ $pin_mode == true && "$revision" != "$release_commit" ]]; then
-  fail "fleet pin $fullsend_ref resolves to $release_commit, but fetched $revision"
+if [[ -n $requested_ref && "$revision" != "$release_commit" ]]; then
+  fail "ref $fullsend_ref resolves to $release_commit, but fetched $revision"
 fi
 
 git -C "$source_dir" checkout --quiet --detach "$revision"

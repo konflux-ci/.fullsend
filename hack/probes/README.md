@@ -16,10 +16,10 @@ sane. Nothing here is part of the shipped scaffold.
 | `update-harness-pins` (not written) | refresh `base: agents@<sha>#sha256=` in repo-owned harness files | **Deferred** — see `KFLUXDP-1448`; may not be needed at all if those files move into the manifest. |
 
 `build-fullsend.sh` and `manifest-validator/` live one level up and are
-permanent: the fleet repo's `manifest-check` workflow builds both once from the
-fleet pin (`fullsend.pin`, `--pin` mode) and shares the binaries with every job.
-The manifest mode is kept for these probes, which still render one manifest
-before a PR exists.
+permanent: the fleet repo's `manifest-check` workflow proves every manifest
+names the same ref, then builds both once from it (`--ref`) and shares the
+binaries with every job. The manifest mode is kept for these probes, which
+still render one manifest before a PR exists.
 
 ## Renderers (`main.go`, `build.sh`)
 
@@ -41,7 +41,7 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 ```
 
 The embedded workflow templates are baked in at build time, so **one binary
-per release** — rebuild when the pin changes. `/tmp` is volatile; rebuild after
+per release** — rebuild when the manifest's ref changes. `/tmp` is volatile; rebuild after
 a wipe. `build.sh` records the built commit beside the wrappers, and
 `preview-change.py` refuses to run when the requested ref names a different
 commit. Those revision files are generated, not committed: after changing the
@@ -120,7 +120,7 @@ config's triggers (ADR 0061, fullsend-ai/fullsend#2888).
 ## Holding a declared difference after install
 
 `keep-drift.sh <manifest> <owner/repo> <checkout>` is the converge path's
-fix-up. It renders the managed set from the pin, applies the repository's
+fix-up. It renders the managed set from the manifest's ref, applies the repository's
 `shim-policy.yaml` entry — the parameterised runner slots take `runs_on`, and
 the shim's `on:` keeps only the declared `events` with the release's `types:`
 — and writes back only the files that changed. A repository with no entry is
