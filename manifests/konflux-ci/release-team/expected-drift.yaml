@@ -2,4 +2,11 @@
 # each with the reason. Checked against repos.yaml beside it; a drift field not
 # named here is reported normally.
 version: 1
-repos: []
+repos:
+    - name: konflux-ci/release-service
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: >-
+              Runner is ubuntu-26.04; declared in shim-policy.yaml and enforced
+              after install. The field covers the whole shim, so it also
+              forgives a stale uses: ref there.

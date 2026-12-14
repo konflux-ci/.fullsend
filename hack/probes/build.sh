@@ -13,6 +13,47 @@ TAG="${2:-v0.56.1}"
 SRC="${FULLSEND_SRC:-$HOME/Projects/cve-rollout/sources/fullsend}"
 WT="${WORKTREE:-/tmp/fs-$TAG}"
 OUT="${OUT:-/tmp/bin/probes}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
+refuse() { echo "refusing $1" >&2; exit 1; }
+case "$OUT" in
+  *$'\n'*) refuse "OUT must not contain newlines" ;;
+  */) refuse "OUT must not end in /" ;;
+esac
+outdir=$(dirname "$OUT")
+[ "$(basename "$OUT")" = "probes" ] || refuse "OUT must end in /probes"
+require_private_dir() {
+  dir=$1
+  [ -L "$dir" ] && refuse "$dir: is a symlink"
+  [ -d "$dir" ] || refuse "$dir: not a directory"
+  [ "$(stat -c %u "$dir")" = "$(id -u)" ] || refuse "$dir: not owned by you"
+  mode=$(stat -c %a "$dir")
+  [ $(( 8#$mode & 077 )) -eq 0 ] || refuse "$dir: mode $mode is not private; move it aside and rerun"
+}
+prepare_output() {
+  current=""
+  IFS='/' read -r -a parts <<< "$1"
+  for part in "${parts[@]}"; do
+    [ -z "$part" ] && continue
+    current="$current/$part"
+    [ -L "$current" ] && refuse "$current: is a symlink"
+    if [ -e "$current" ]; then
+      [ -d "$current" ] || refuse "$current: not a directory"
+      owner=$(stat -c %u "$current")
+      [ "$owner" = "$(id -u)" ] || [ "$owner" = "0" ] || refuse "$current: not owned by you or root"
+      mode=$(stat -c %a "$current")
+      if [ "$current" != "$outdir" ] && [ $(( 8#$mode & 0022 )) -ne 0 ] && [ $(( 8#$mode & 01000 )) -eq 0 ]; then
+        refuse "$current: shared and not sticky"
+      fi
+    else
+      mkdir -m 700 "$current" || refuse "$current: cannot create private directory"
+    fi
+  done
+  require_private_dir "$outdir"
+}
+prepare_output "$outdir"
 
 want=$(git -C "$SRC" rev-parse "$REF^{commit}")
 if [ -d "$WT" ]; then
@@ -27,22 +68,24 @@ else
   git -C "$SRC" worktree add --detach "$WT" "$REF" >/dev/null
 fi
 
-mkdir -p "$WT/cmd/probes" "$(dirname "$OUT")"
+mkdir -p "$WT/cmd/probes"
 cp "$(dirname "$0")/main.go" "$WT/cmd/probes/main.go"
-(cd "$WT" && go build -o "$OUT" ./cmd/probes)
+stage=$(mktemp -d "$outdir/.stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+(cd "$WT" && go build -o "$stage/probes" ./cmd/probes)
 # Record the built release beside the wrappers so the preview can refuse a
-# binary built for a different pin.
+# binary built for a different pin. Stage and rename so an existing symlink is
+# replaced, never followed.
 revision=$(git -C "$WT" rev-parse HEAD)
-printf '%s\n' "$revision" > "$(dirname "$OUT")/fullsend-source-revision"
-printf '%s\n' "$TAG" > "$(dirname "$OUT")/fullsend-source-ref"
-# Compatibility wrappers: older handoff docs call these names directly.
+printf '%s\n' "$revision" > "$stage/fullsend-source-revision"
+printf '%s\n' "$TAG" > "$stage/fullsend-source-ref"
 mk_wrapper() {
   name="$1"; sub="$2"
-  cat > "$(dirname "$OUT")/$name" <<WRAP
+  cat > "$stage/$name" <<WRAP
 #!/bin/sh
 exec "$OUT" $sub "\$@"
 WRAP
-  chmod +x "$(dirname "$OUT")/$name"
+  chmod 700 "$stage/$name"
 }
 mk_wrapper renderprobe render
 mk_wrapper shimprobe shim
@@ -50,5 +93,9 @@ mk_wrapper scaffoldprobe scaffold
 mk_wrapper templateprobe template
 mk_wrapper pollprobe poll
 mk_wrapper validate-manifest validate
+for name in probes fullsend-source-revision fullsend-source-ref \
+  renderprobe shimprobe scaffoldprobe templateprobe pollprobe validate-manifest; do
+  mv -fT "$stage/$name" "$outdir/$name"
+done
 
 echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe/templateprobe/pollprobe wrappers)"

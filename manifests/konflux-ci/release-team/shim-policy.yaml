@@ -1,0 +1,9 @@
+# Differences this repository keeps from the render that fullsend cannot
+# express yet: the runner image is compiled in. The entry names the managed
+# file it applies to. Read only by hack/keep_drift.py after install; the
+# repository needs a matching expected-drift.yaml declaration for the shim.
+version: 1
+repos:
+    - name: konflux-ci/release-service
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04

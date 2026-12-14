@@ -23,7 +23,7 @@ usage:
   fleet.py pins MANIFEST OWNER/REPO CHECKOUT
   fleet.py converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]
   fleet.py bump-review FROM TO
-  fleet.py fixup MANIFEST
+  fleet.py fixup MANIFEST OWNER/REPO CHECKOUT
 
 Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
 2 could not check.
@@ -55,8 +55,10 @@ sys.path.insert(0, HACK)
 
 import check_expected_drift  # noqa: E402
 import check_fleet_pin  # noqa: E402
+import check_shim_policy  # noqa: E402
 import check_status  # noqa: E402
 import drift_report  # noqa: E402
+import keep_drift  # noqa: E402
 import plan_apply  # noqa: E402
 
 EXIT_PASS = 0
@@ -75,7 +77,6 @@ BUILD_ROOT = _default_build_root()
 TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
 KEEP_DRIFT = os.path.join(HACK, "probes", "keep-drift.sh")
-KEEP_DRIFT_IMPLEMENTED = False
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
 SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
 SANDBOX_IMAGE_RE = re.compile(
@@ -119,14 +120,14 @@ def _clean(problems):
     return Verdict("\n".join(lines), EXIT_FAIL if problems else EXIT_PASS)
 
 
-def judge_validate(manifests, expected_drifts=None, cli_checks=()):
-    """Combine pin agreement, expected-drift, overlap and validator checks.
+def judge_validate(manifests, expected_drifts=None, cli_checks=(), policies=None):
+    """Combine pin agreement, expected-drift, shim-policy and validator checks.
 
-    `manifests` maps a label to its text; agreement is a rule over all of
-    them. `expected_drifts` maps the labels to check to the text of the
-    `expected-drift.yaml` beside them, absent when there is no such file.
-    `cli_checks` is `(label, exit_status, output)` for the checks that are
-    only a command line (overlap, validate-manifest).
+    `manifests` maps a label to its text; agreement is a rule over all of them.
+    `expected_drifts` and `policies` map the labels to check to the text of the
+    `expected-drift.yaml` and `shim-policy.yaml` beside them, absent when there
+    is no such file. `cli_checks` is `(label, exit_status, output)` for the
+    checks that are only a command line (overlap, validate-manifest).
     """
     problems = []
     try:
@@ -141,6 +142,11 @@ def judge_validate(manifests, expected_drifts=None, cli_checks=()):
                     f"expected-drift: {label}: {problem}"
                     for problem in check_expected_drift.check(expected, text)
                 ]
+            policy = (policies or {}).get(label)
+            problems += [
+                f"shim-policy: {label}: {problem}"
+                for problem in check_shim_policy.check(text, policy, expected)
+            ]
     except check_status.CannotCheck as exc:
         return Verdict(f"problem: {exc}\nverdict: cannot check", EXIT_CANNOT_CHECK)
     for label, status, output in cli_checks:
@@ -381,27 +387,31 @@ def ensure_build(ref, manifest, run=run_command, out=print):
 
 
 def probe_record():
-    """The record beside the probe binary the preview would actually run."""
+    """The record beside the probe binary a standalone command would run."""
     local = os.path.join(HACK, "probes", "renderprobe")
     if os.path.exists(local):
         return os.path.join(HACK, "probes", "fullsend-source-revision")
     return TMP_PROBE_RECORD
 
 
-def probe_revision():
-    record = probe_record()
-    if not os.path.exists(record):
+def probe_revision(record=None):
+    path = record or probe_record()
+    if not os.path.exists(path):
+        if record is not None:
+            raise CannotRun(
+                f"{path} is missing; rebuild the probes for the pinned release"
+            )
         return None
-    revision = read_text(record).strip()
+    revision = read_text(path).strip()
     if not revision:
         raise CannotRun(
-            f"{record} records no revision; rerun hack/probes/build.sh <pin>"
+            f"{path} records no revision; rerun hack/probes/build.sh <ref>"
         )
     return revision
 
 
-def probe_guard(revision, out=print):
-    verdict = judge_probe(revision, probe_revision())
+def probe_guard(revision, out=print, record=None):
+    verdict = judge_probe(revision, probe_revision(record))
     if verdict.text:
         out(verdict.text)
     return verdict.exit_status
@@ -638,9 +648,13 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         return EXIT_FAIL
     named_texts = {path: texts[os.path.realpath(path)] for path in named}
     expected = {}
+    policies = {}
     for path in named:
         if sidecar(path) is not None:
             expected[path] = read_text(sidecar(path))
+        policy = os.path.join(os.path.dirname(path), check_shim_policy.POLICY_FILE)
+        if os.path.exists(policy):
+            policies[path] = read_text(policy)
     checks = []
     for path in named:
         result = run([os.path.join(build.destination, "validate-manifest"), path])
@@ -648,7 +662,7 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         checks.append((f"validate-manifest {path}", result.returncode, output))
     overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *paths])
     checks.append(("overlap", overlap.returncode, overlap.stdout + overlap.stderr))
-    verdict = judge_validate(named_texts, expected, checks)
+    verdict = judge_validate(named_texts, expected, checks, policies)
     out(verdict.text)
     return verdict.exit_status
 
@@ -1295,16 +1309,19 @@ def cmd_bump_review(
 
 
 def kept_drift_ready():
-    """True once KFLUXDP-1479 lands the script and implements kept_drift."""
-    return KEEP_DRIFT_IMPLEMENTED and os.path.isfile(KEEP_DRIFT)
+    """True when the fix-up's operator script is present."""
+    return os.path.isfile(KEEP_DRIFT)
 
 
 def kept_drift(manifest, repo, checkout, run=run_command, out=print):
-    """The kept-drift decision for one repository; waits for KFLUXDP-1479."""
-    raise CannotRun(
-        "the kept-drift decision depends on KFLUXDP-1479; converge stays "
-        "pending until it lands"
-    )
+    """The kept-drift decision for one repository, from `hack/keep_drift.py`."""
+    try:
+        value, reason = keep_drift.keep_drift(
+            manifest, repo, checkout, run=run, out=out
+        )
+    except keep_drift.CannotKeep as exc:
+        raise CannotRun(str(exc)) from exc
+    return Decision(value, reason)
 
 
 def cmd_converge(
@@ -1320,9 +1337,33 @@ def cmd_converge(
     if not os.path.isfile(REWRITER):
         pending.append("KFLUXDP-1482 (the pin rewriter)")
     if not kept_drift_ready():
-        pending.append("KFLUXDP-1479 (the kept-drift decision)")
+        pending.append("the kept-drift fix-up (hack/probes/keep-drift.sh missing)")
     if pending:
         out("converge is not available yet: it depends on " + ", ".join(pending))
+        return EXIT_CANNOT_CHECK
+    try:
+        keep_drift.require_checkout(checkout, repo, run)
+    except keep_drift.CannotKeep as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=checkout-mismatch")
+        return EXIT_CANNOT_CHECK
+    try:
+        dirty = manifest_dirty(manifest, run)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    verdict = judge_apply(dirty)
+    out(verdict.text)
+    if verdict.exit_status:
+        out(f"converge: repo={repo} decision=leave-open reason=manifest-refused")
+        return verdict.exit_status
+    try:
+        ensure_build(read_manifest_ref(manifest), manifest, run, out)
+        probe_directory = keep_drift.require_probes(manifest)
+        keep_drift.require_targets(manifest, repo, checkout, run, out)
+    except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
+        out(f"problem: {exc}")
+        out(f"converge: repo={repo} decision=leave-open reason=renderer-missing")
         return EXIT_CANNOT_CHECK
     try:
         code = cmd_apply(
@@ -1333,6 +1374,9 @@ def cmd_converge(
             dry_run_only=dry_run,
             announce_pins=False,
             repo=repo,
+            probe_record=os.path.join(
+                probe_directory, "fullsend-source-revision"
+            ),
         )
     except CannotRun as exc:
         out(f"problem: {exc}")
@@ -1385,6 +1429,7 @@ def cmd_apply(
     dry_run_only=False,
     announce_pins=True,
     repo=None,
+    probe_record=None,
 ):
     token = authenticate(run, operator, out)
     try:
@@ -1403,7 +1448,7 @@ def cmd_apply(
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
-    if probe_guard(build.revision, out):
+    if probe_guard(build.revision, out, probe_record):
         return EXIT_FAIL
     fullsend = os.path.join(build.destination, "fullsend")
     env = dict(os.environ, GH_TOKEN=token)
@@ -1447,13 +1492,15 @@ def cmd_apply(
     return EXIT_PASS
 
 
-def cmd_fixup(manifest, out=print):
-    out(
-        "fixup is not available yet: it depends on KFLUXDP-1479. When it lands, "
-        "it compares the kept render with the default branch; equal means "
-        '"nothing to deliver, close the pull request", with no write.'
-    )
-    return EXIT_CANNOT_CHECK
+def cmd_fixup(manifest, repo, checkout, run=run_command, out=print):
+    """Apply one repository's shim policy and report the converge decision."""
+    try:
+        decision = kept_drift(manifest, repo, checkout, run=run, out=out)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    out(f"fixup: repo={repo} decision={decision.decision} reason={decision.reason}")
+    return EXIT_PASS
 
 
 def main(argv):
@@ -1503,9 +1550,11 @@ def main(argv):
     pins.add_argument("repo")
     pins.add_argument("checkout")
     fixup = commands.add_parser(
-        "fixup", help="kept-drift verdict (waits for KFLUXDP-1479)"
+        "fixup", help="apply the shim policy and report the kept-drift verdict"
     )
     fixup.add_argument("manifest")
+    fixup.add_argument("repo")
+    fixup.add_argument("checkout")
     args = parser.parse_args(argv)
 
     try:
@@ -1530,7 +1579,7 @@ def main(argv):
                 args.checkout,
                 dry_run=args.dry_run,
             )
-        return cmd_fixup(args.manifest)
+        return cmd_fixup(args.manifest, args.repo, args.checkout)
     except CannotRun as exc:
         print(f"problem: {exc}")
         return EXIT_CANNOT_CHECK

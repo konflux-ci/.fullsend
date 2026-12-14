@@ -113,6 +113,44 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(verdict.exit_status, 1)
         self.assertIn("not declared", verdict.text)
 
+    def test_a_failing_shim_policy_fails(self):
+        policy = (
+            "version: 1\nrepos:\n"
+            "  - name: konflux-ci/not-declared\n"
+            "    file: .github/workflows/fullsend.yaml\n"
+        )
+        verdict = fleet.judge_validate(
+            {"repos.yaml": manifest()}, policies={"repos.yaml": policy}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("not declared", verdict.text)
+
+    def test_a_shim_declaration_without_a_policy_fails_locally(self):
+        expected = (
+            "version: 1\nrepos:\n"
+            f"  - name: {NAME}\n    fields:\n"
+            "      - field: .github/workflows/fullsend.yaml\n"
+            "        reason: held\n"
+        )
+        verdict = fleet.judge_validate(
+            {"repos.yaml": manifest()}, {"repos.yaml": expected}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("has no policy entry", verdict.text)
+
+    def test_a_shim_policy_without_a_declaration_fails(self):
+        policy = (
+            "version: 1\nrepos:\n"
+            f"  - name: {NAME}\n"
+            "    file: .github/workflows/fullsend.yaml\n"
+            "    runs_on: ubuntu-26.04\n"
+        )
+        verdict = fleet.judge_validate(
+            {"repos.yaml": manifest()}, policies={"repos.yaml": policy}
+        )
+        self.assertEqual(verdict.exit_status, 1)
+        self.assertIn("no expected-drift declaration", verdict.text)
+
     def test_a_failing_cli_check_fails(self):
         verdict = fleet.judge_validate(
             {"repos.yaml": manifest()}, cli_checks=[("overlap", 1, "FAIL x")]
@@ -265,7 +303,6 @@ class LocalFixture(unittest.TestCase):
             fleet.REWRITER,
             fleet.kept_drift_ready,
             fleet.kept_drift,
-            fleet.KEEP_DRIFT_IMPLEMENTED,
         )
         self.addCleanup(self.restore)
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
@@ -321,7 +358,6 @@ class LocalFixture(unittest.TestCase):
             rewriter,
             drift_ready,
             drift,
-            drift_implemented,
         ) = self.saved
         if fullsend_src is None:
             os.environ.pop("FULLSEND_SRC", None)
@@ -334,7 +370,6 @@ class LocalFixture(unittest.TestCase):
         fleet.REWRITER = rewriter
         fleet.kept_drift_ready = drift_ready
         fleet.kept_drift = drift
-        fleet.KEEP_DRIFT_IMPLEMENTED = drift_implemented
 
     def run_fake(self, responses, calls=None, identity_seen=None):
         calls = [] if calls is None else calls
@@ -985,8 +1020,25 @@ class ConvergeTests(LocalFixture):
 
     def ready(self, calls, decision=None):
         rewriter = self.fake_rewriter()
-        fleet.KEEP_DRIFT_IMPLEMENTED = True
         fleet.kept_drift_ready = lambda: True
+        original = fleet.keep_drift.require_probes
+        self.addCleanup(setattr, fleet.keep_drift, "require_probes", original)
+        probe_dir = os.path.join(self.tmp.name, "verified-probes")
+        os.makedirs(probe_dir, exist_ok=True)
+        with open(
+            os.path.join(probe_dir, "fullsend-source-revision"), "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write("abc\n")
+        fleet.keep_drift.require_probes = lambda manifest: probe_dir
+        original = fleet.keep_drift.require_targets
+        self.addCleanup(setattr, fleet.keep_drift, "require_targets", original)
+        fleet.keep_drift.require_targets = (
+            lambda manifest, repo, checkout, run, out: None
+        )
+        original = fleet.keep_drift.require_checkout
+        self.addCleanup(setattr, fleet.keep_drift, "require_checkout", original)
+        fleet.keep_drift.require_checkout = lambda checkout, repo, run: None
         decision = decision or fleet.Decision(
             fleet.DECISION_CLOSE, "nothing-to-deliver"
         )
@@ -998,7 +1050,7 @@ class ConvergeTests(LocalFixture):
         fleet.kept_drift = drift
         return rewriter
 
-    def test_converge_refuses_until_both_dependencies_land(self):
+    def test_converge_refuses_until_the_pin_rewriter_lands(self):
         fleet.REWRITER = os.path.join(self.tmp.name, "missing.py")
         calls = []
         out = io.StringIO()
@@ -1011,12 +1063,11 @@ class ConvergeTests(LocalFixture):
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("KFLUXDP-1482", out.getvalue())
-        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
 
-    def test_converge_refuses_until_the_kept_drift_decision_lands(self):
+    def test_converge_refuses_until_the_kept_drift_fix_up_is_present(self):
         self.fake_rewriter()
-        fleet.KEEP_DRIFT_IMPLEMENTED = False
         fleet.kept_drift_ready = lambda: False
         calls = []
         out = io.StringIO()
@@ -1028,8 +1079,105 @@ class ConvergeTests(LocalFixture):
                 run=self.run_fake([], calls),
             )
         self.assertEqual(code, 2, out.getvalue())
-        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertIn("keep-drift.sh missing", out.getvalue())
+        self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
+
+    def test_converge_refuses_a_policy_target_the_render_lacks(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "require_targets",
+            side_effect=fleet.keep_drift.CannotKeep(
+                "shim-policy names the poller, which the render lacks"
+            ),
+        ):
+            with redirect_stdout(out):
+                code = fleet.cmd_converge(
+                    manifest_path,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake(
+                        [
+                            ("ls-files", Result(0, "repos.yaml\n")),
+                            ("status", Result(0, "")),
+                        ],
+                        calls,
+                    ),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("reason=renderer-missing", out.getvalue())
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
+
+    def test_converge_refuses_a_dirty_manifest_before_building(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, " M repos.yaml\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake(responses, calls),
+            )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("reason=manifest-refused", out.getvalue())
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
+
+    def test_converge_refuses_before_install_when_the_checkout_is_wrong(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "require_checkout",
+            side_effect=fleet.keep_drift.CannotKeep("origin names another repo"),
+        ):
+            with redirect_stdout(out):
+                code = fleet.cmd_converge(
+                    manifest_path,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake([], calls),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("reason=checkout-mismatch", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_converge_refuses_before_install_when_the_renderer_is_missing(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "require_probes",
+            side_effect=fleet.keep_drift.CannotKeep("no probe build"),
+        ):
+            with redirect_stdout(out):
+                code = fleet.cmd_converge(
+                    manifest_path,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake([], calls),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("reason=renderer-missing", out.getvalue())
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
 
     def test_converge_orders_install_pins_and_the_decision(self):
         manifest_path = self.manifest_file()
@@ -1099,13 +1247,17 @@ class ConvergeTests(LocalFixture):
         def no_token(run):
             raise fleet.CannotRun("no GitHub token")
 
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+        ]
         out = io.StringIO()
         with redirect_stdout(out):
             code = fleet.cmd_converge(
                 manifest_path,
                 NAME,
                 self.pins_checkout(),
-                run=self.run_fake([], calls),
+                run=self.run_fake(responses, calls),
                 operator=no_token,
             )
         self.assertEqual(code, 2, out.getvalue())
@@ -1113,7 +1265,7 @@ class ConvergeTests(LocalFixture):
             f"converge: repo={NAME} decision=leave-open reason=install-failed",
             out.getvalue(),
         )
-        self.assertEqual(calls, [])
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
 
     def test_converge_reports_leave_open_when_install_fails(self):
         manifest_path = self.manifest_file()
@@ -1132,11 +1284,9 @@ class ConvergeTests(LocalFixture):
                 run=self.run_fake(responses, calls),
                 operator=lambda run: ("tester", "token"),
             )
-        self.assertEqual(code, 2, out.getvalue())
-        self.assertIn(
-            f"converge: repo={NAME} decision=leave-open reason=install-failed",
-            out.getvalue(),
-        )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("reason=manifest-refused", out.getvalue())
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
         self.assertFalse(
             any("agent update" in " ".join(call) for call in calls)
         )
@@ -1685,13 +1835,57 @@ class ApplyEntryTests(LocalFixture):
         self.assertEqual(caught.exception.code, 2)
 
 
+class KeptDriftTests(unittest.TestCase):
+    def test_the_driver_uses_the_modules_decision(self):
+        with mock.patch.object(
+            fleet.keep_drift,
+            "keep_drift",
+            return_value=("close", "nothing-to-deliver"),
+        ) as module:
+            decision = fleet.kept_drift("m.yaml", NAME, "/tmp/x")
+        self.assertEqual(
+            decision, fleet.Decision(fleet.DECISION_CLOSE, "nothing-to-deliver")
+        )
+        module.assert_called_once()
+
+
 class FixupTests(unittest.TestCase):
-    def test_fixup_says_it_waits_for_1479(self):
+    def manifest_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "repos.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(manifest())
+        return path
+
+    def test_fixup_reports_the_kept_drift_verdict(self):
         out = io.StringIO()
-        with redirect_stdout(out):
-            code = fleet.cmd_fixup("m.yaml")
+        with mock.patch.object(
+            fleet.keep_drift,
+            "keep_drift",
+            return_value=("leave-open", "kept-differences"),
+        ):
+            code = fleet.cmd_fixup(
+                self.manifest_file(), NAME, "/tmp/x", out=out.write
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn(
+            f"fixup: repo={NAME} decision=leave-open reason=kept-differences",
+            out.getvalue(),
+        )
+
+    def test_fixup_cannot_check_an_unmappable_policy(self):
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "keep_drift",
+            side_effect=fleet.keep_drift.CannotKeep("cannot map event"),
+        ):
+            code = fleet.cmd_fixup(
+                self.manifest_file(), NAME, "/tmp/x", out=out.write
+            )
         self.assertEqual(code, 2)
-        self.assertIn("KFLUXDP-1479", out.getvalue())
+        self.assertIn("cannot map event", out.getvalue())
 
 
 if __name__ == "__main__":

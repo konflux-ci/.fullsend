@@ -1,0 +1,20 @@
+# Differences these repositories keep from the render that fullsend cannot
+# express yet: the runner image is compiled in. Each entry names one managed
+# file, and a repository may have one entry per file. Read only by
+# hack/keep_drift.py after install; every repository needs a matching
+# expected-drift.yaml declaration for the shim.
+version: 1
+repos:
+    - name: konflux-ci/image-rbac-proxy
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04
+    - name: konflux-ci/integration-service
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04
+    - name: konflux-ci/konflux-clamav
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04
+      runner_image: ubuntu-26.04
+    - name: konflux-ci/konflux-clamav
+      file: .github/workflows/prioritize.yml
+      runner_image: ubuntu-24.04
