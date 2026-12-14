@@ -387,30 +387,27 @@ def ensure_build(ref, manifest, run=run_command, out=print):
 
 
 def probe_record():
-    """The record beside the verified probe binary, when one is selected."""
-    directory = os.environ.get("FULLSEND_PROBE_DIR")
-    if directory:
-        return os.path.join(directory, "fullsend-source-revision")
+    """The record beside the probe binary a standalone command would run."""
     local = os.path.join(HACK, "probes", "renderprobe")
     if os.path.exists(local):
         return os.path.join(HACK, "probes", "fullsend-source-revision")
     return TMP_PROBE_RECORD
 
 
-def probe_revision():
-    record = probe_record()
-    if not os.path.exists(record):
+def probe_revision(record=None):
+    path = record or probe_record()
+    if not os.path.exists(path):
         return None
-    revision = read_text(record).strip()
+    revision = read_text(path).strip()
     if not revision:
         raise CannotRun(
-            f"{record} records no revision; rerun hack/probes/build.sh <pin>"
+            f"{path} records no revision; rerun hack/probes/build.sh <ref>"
         )
     return revision
 
 
-def probe_guard(revision, out=print):
-    verdict = judge_probe(revision, probe_revision())
+def probe_guard(revision, out=print, record=None):
+    verdict = judge_probe(revision, probe_revision(record))
     if verdict.text:
         out(verdict.text)
     return verdict.exit_status
@@ -1358,7 +1355,7 @@ def cmd_converge(
         return verdict.exit_status
     try:
         ensure_build(read_manifest_ref(manifest), manifest, run, out)
-        keep_drift.require_probes(manifest)
+        probe_directory = keep_drift.require_probes(manifest)
         keep_drift.require_targets(manifest, repo, checkout, run, out)
     except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
         out(f"problem: {exc}")
@@ -1373,6 +1370,9 @@ def cmd_converge(
             dry_run_only=dry_run,
             announce_pins=False,
             repo=repo,
+            probe_record=os.path.join(
+                probe_directory, "fullsend-source-revision"
+            ),
         )
     except CannotRun as exc:
         out(f"problem: {exc}")
@@ -1425,6 +1425,7 @@ def cmd_apply(
     dry_run_only=False,
     announce_pins=True,
     repo=None,
+    probe_record=None,
 ):
     token = authenticate(run, operator, out)
     try:
@@ -1443,7 +1444,7 @@ def cmd_apply(
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
-    if probe_guard(build.revision, out):
+    if probe_guard(build.revision, out, probe_record):
         return EXIT_FAIL
     fullsend = os.path.join(build.destination, "fullsend")
     env = dict(os.environ, GH_TOKEN=token)

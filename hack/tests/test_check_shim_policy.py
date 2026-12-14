@@ -70,6 +70,49 @@ class CheckShimPolicyTests(unittest.TestCase):
             problems,
         )
 
+    def test_duplicate_case_variant_waivers_are_rejected(self):
+        expected = EXPECTED + """    - name: Konflux-CI/build-service
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: duplicate
+"""
+        problems = check_shim_policy.check(MANIFEST, POLICY, expected)
+        self.assertTrue(
+            any("lists" in problem and "twice" in problem for problem in problems),
+            problems,
+        )
+
+    def test_a_prioritize_waiver_needs_a_prioritize_policy_entry(self):
+        expected = """\
+version: 1
+repos:
+    - name: konflux-ci/build-service
+      fields:
+          - field: .github/workflows/fullsend.yaml
+            reason: events
+          - field: .github/workflows/prioritize.yml
+            reason: runner
+"""
+        problems = check_shim_policy.check(MANIFEST, POLICY, expected)
+        self.assertTrue(
+            any(
+                "declares drift on .github/workflows/prioritize.yml" in problem
+                and "has no policy entry" in problem
+                for problem in problems
+            ),
+            problems,
+        )
+
+    def test_a_date_like_label_is_a_problem(self):
+        policy = POLICY.replace(
+            "runs_on: ubuntu-26.04", 'runs_on: "1979-13-27"'
+        )
+        problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+        self.assertTrue(
+            any("not a string label" in problem for problem in problems),
+            problems,
+        )
+
     def test_a_caller_only_policy_does_not_cover_the_shim_waiver(self):
         policy = """\
 version: 1

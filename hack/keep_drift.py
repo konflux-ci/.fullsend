@@ -198,21 +198,31 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
 
 def require_probes(manifest, run=run_command):
     """Refuse when the preview probes are not built from the manifest's ref."""
-    _release_inputs(manifest, run)
+    _, _, _, directory = _release_inputs(manifest, run)
+    return directory
 
 
 def require_targets(manifest, repo, checkout, run=run_command, out=print):
-    """Refuse a policy that names a file the pinned render does not produce."""
-    entries = load_entries(manifest, repo)
+    """Refuse a policy the pinned render cannot satisfy, before install."""
+    try:
+        entries = load_entries(manifest, repo)
+    except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
+        raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
     if not entries:
         return
-    rendered = _render_from_release(manifest, repo, checkout, run, out)
+    try:
+        rendered = _render_from_release(manifest, repo, checkout, run, out)
+    except SystemExit as exc:
+        raise CannotKeep(str(exc.code)) from None
+    except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
+        raise CannotKeep(str(exc)) from exc
     missing = sorted({entry.file for entry in entries if entry.file not in rendered})
     if missing:
         raise CannotKeep(
             f"{repo}: shim-policy names {', '.join(missing)}, which the release "
             "render does not produce (is the Jira poller disabled?)"
         )
+    apply_policy(rendered, entries)
 
 
 def _release_inputs(manifest, run=run_command):
@@ -223,13 +233,13 @@ def _release_inputs(manifest, run=run_command):
     except ValueError as exc:
         raise CannotKeep(f"{manifest}: {exc}") from exc
     preview = _preview()
-    _probe_install(preview)
+    directory = _probe_install(preview)
     commit = _resolve_commit(preview, tag, run)
     try:
         preview.require_probe_revision(commit)
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
-    return preview, tag, commit
+    return preview, tag, commit, directory
 
 
 def _resolve_commit(preview, tag, run):
@@ -296,7 +306,7 @@ def _preview():
 
 def _render_from_release(manifest, repo, checkout, run, out):
     """Render the managed set from the manifest's release, as install would."""
-    preview, tag, commit = _release_inputs(manifest, run)
+    preview, tag, commit, _ = _release_inputs(manifest, run)
     try:
         managed = fullsend_ownership.managed_paths(commit)
     except ValueError as exc:
@@ -338,7 +348,6 @@ def _probe_install(preview, directories=None):
             continue
         preview.PROBES = directory
         preview.PROBE_BINARY = binary
-        os.environ["FULLSEND_PROBE_DIR"] = directory
         return directory
     if problems:
         raise CannotKeep("no usable probe installation: " + "; ".join(problems))

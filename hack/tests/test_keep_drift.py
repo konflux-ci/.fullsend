@@ -596,6 +596,18 @@ repos:
             )
             self.assertEqual(entries[0].name, "konflux-ci/BUILD-SERVICE")
 
+    def test_an_unreadable_policy_is_cannot_keep(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root, policy=None, expected=None)
+            with open(
+                os.path.join(root, "shim-policy.yaml"), "wb"
+            ) as handle:
+                handle.write(b"\xff")
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift.require_targets(
+                    manifest, "konflux-ci/build-service", root
+                )
+
     def test_a_shim_declaration_without_a_policy_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root, policy=None)

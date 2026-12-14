@@ -40,6 +40,11 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 ./build.sh d11de3ea0dde v0.57.1  # current pin (git accepts the short form here)
 ```
 
+The output directory must be private to you (`0700`). The default is
+`/tmp/bin`; if it already exists with broader permissions, `build.sh` refuses
+it. Either `chmod 700 /tmp/bin`, or build into the checkout with
+`OUT=hack/probes/probes`, which the fix-up searches first.
+
 The embedded workflow templates are baked in at build time, so **one binary
 per release** — rebuild when the manifest's ref changes. `/tmp` is volatile; rebuild after
 a wipe. `build.sh` records the built commit beside the wrappers, and

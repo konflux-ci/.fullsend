@@ -1023,7 +1023,7 @@ class ConvergeTests(LocalFixture):
         fleet.kept_drift_ready = lambda: True
         original = fleet.keep_drift.require_probes
         self.addCleanup(setattr, fleet.keep_drift, "require_probes", original)
-        fleet.keep_drift.require_probes = lambda manifest: None
+        fleet.keep_drift.require_probes = lambda manifest: "/tmp/verified-probes"
         original = fleet.keep_drift.require_targets
         self.addCleanup(setattr, fleet.keep_drift, "require_targets", original)
         fleet.keep_drift.require_targets = (

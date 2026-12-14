@@ -146,12 +146,29 @@ def check(manifest_text, policy_text, expected_text):
                 f"declaration for {SHIM_PATH}"
             )
     shim_seen = {name.lower() for name in shim_names}
+    policy_files = {}
+    if policy_text is not None:
+        doc, _ = parse_policy(policy_text)
+        for entry in (doc or {}).get("repos") or []:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            path = entry.get("file")
+            if isinstance(name, str) and isinstance(path, str):
+                policy_files.setdefault(name.lower(), set()).add(path)
     for name, fields in declarations.items():
         if SHIM_PATH in fields and name not in shim_seen:
             problems.append(
                 f"project {name} declares drift on {SHIM_PATH} but has no "
                 f"policy entry for {SHIM_PATH}"
             )
+        for field in fields:
+            if field in MANAGED_RUNNER_FILES and field != SHIM_PATH:
+                if field not in policy_files.get(name, set()):
+                    problems.append(
+                        f"project {name} declares drift on {field} but has no "
+                        f"policy entry for {field}"
+                    )
     return problems
 
 
@@ -183,7 +200,7 @@ def _entry_problems(entry, name):
             continue
         try:
             parsed = yaml.safe_load(f"value: {runner}")["value"]
-        except yaml.YAMLError:
+        except (yaml.YAMLError, ValueError):
             parsed = None
         if not isinstance(parsed, str):
             problems.append(
@@ -227,7 +244,10 @@ def _declarations(text):
         fields = entry.get("fields")
         if not isinstance(name, str) or not isinstance(fields, list):
             continue
-        found[name.lower()] = {
+        key = name.lower()
+        if key in found:
+            return {}, [f"the expected-drift file lists {name} twice"]
+        found[key] = {
             item["field"]
             for item in fields
             if isinstance(item, dict) and isinstance(item.get("field"), str)

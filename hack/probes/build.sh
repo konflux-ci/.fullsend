@@ -23,12 +23,12 @@ if [ -e "$outdir" ] || [ -L "$outdir" ]; then
   }
   mode=$(stat -c %a "$outdir")
   if [ $(( 8#$mode & 077 )) -ne 0 ]; then
-    echo "refusing $outdir: mode $mode is not private; use a dedicated 0700 output directory" >&2
+    echo "refusing $outdir: mode $mode is not private; chmod 700 $outdir, or build with OUT=$(cd "$(dirname "$0")" && pwd)/probes" >&2
     exit 1
   fi
 else
-  mkdir -p "$outdir"
-  chmod 700 "$outdir"
+  mkdir -p "$(dirname "$outdir")"
+  mkdir -m 700 "$outdir"
 fi
 
 want=$(git -C "$SRC" rev-parse "$REF^{commit}")
