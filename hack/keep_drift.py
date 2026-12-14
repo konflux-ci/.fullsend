@@ -30,9 +30,9 @@ import subprocess
 import sys
 from typing import NamedTuple
 
+import check_fleet_pin
 import check_shim_policy
 import fullsend_ownership
-from check_status import parse_manifest
 
 
 def run_command(command, **kwargs):
@@ -41,10 +41,10 @@ def run_command(command, **kwargs):
 
 SHIM_PATH = check_shim_policy.SHIM_PATH
 POLICY_FILE = check_shim_policy.POLICY_FILE
-EXPECTED_FILE = "expected-drift.yaml"
+EXPECTED_FILE = check_shim_policy.EXPECTED_FILE
 
 RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
-RUNNER_BLOCK = re.compile(r"^\s*runs-on:\s*$")
+RUNNER_KEY = re.compile(r"^\s*runs-on:")
 EVENT_LINE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):")
 ON_LINE = "on:"
 
@@ -76,7 +76,7 @@ def apply_policy(rendered, entry):
     slots = 0
     for path, text in files.items():
         rewritten = text
-        if entry.runs_on:
+        if entry.runs_on and path == SHIM_PATH:
             rewritten, found = _rewrite_runners(text, entry.runs_on, default)
             slots += found
         if entry.events and path == SHIM_PATH:
@@ -86,7 +86,7 @@ def apply_policy(rendered, entry):
             changed.append(path)
     if entry.runs_on and slots == 0:
         raise CannotKeep(
-            f"{entry.name} declares runs_on {entry.runs_on!r} but the render "
+            f"{entry.name} declares runs_on {entry.runs_on!r} but {SHIM_PATH} "
             "has no parameterised runs-on slot"
         )
     if entry.events and SHIM_PATH not in files:
@@ -141,7 +141,9 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
     if entry is None:
         out(f"{repo}: no shim-policy entry; left untouched")
     render = render or (
-        lambda path, name, branch: _render_from_pin(path, name, branch, run, out)
+        lambda path, name, branch: _render_from_release(
+            path, name, branch, run, out
+        )
     )
     try:
         rendered = render(manifest, repo, checkout)
@@ -160,17 +162,18 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
     return "leave-open", "kept-differences"
 
 
-def require_renderer(manifest):
-    """Refuse when the preview probes are not built from the manifest's pin."""
-    _pin_inputs(manifest)
+def require_probes(manifest):
+    """Refuse when the preview probes are not built from the manifest's ref."""
+    _release_inputs(manifest)
 
 
-def _pin_inputs(manifest):
+def _release_inputs(manifest):
     with open(manifest, encoding="utf-8") as handle:
-        doc = parse_manifest(handle.read(), "the manifest")
-    tag = (doc.get("github") or {}).get("fullsend_ref")
-    if not isinstance(tag, str) or not tag:
-        raise CannotKeep(f"{manifest} names no github.fullsend_ref")
+        text = handle.read()
+    try:
+        tag = check_fleet_pin.manifest_ref(text)
+    except ValueError as exc:
+        raise CannotKeep(f"{manifest}: {exc}") from exc
     preview = _preview()
     _probe_install(preview)
     try:
@@ -198,9 +201,9 @@ def _preview():
     return _PREVIEW
 
 
-def _render_from_pin(manifest, repo, checkout, run, out):
-    """Render the managed set from the pinned release, as install would."""
-    preview, tag, commit = _pin_inputs(manifest)
+def _render_from_release(manifest, repo, checkout, run, out):
+    """Render the managed set from the manifest's release, as install would."""
+    preview, tag, commit = _release_inputs(manifest)
     try:
         managed = fullsend_ownership.managed_paths(commit)
     except ValueError as exc:
@@ -388,10 +391,10 @@ def _default_runner(files):
 
 
 def _rewrite_runners(text, runner, default):
-    """Set every parameterised runs-on slot to `runner`; return the count.
+    """Set the shim's parameterised runs-on slot; return the count.
 
     `runner_image:` is a reusable-workflow input, not a job runner; it stays as
-    the release renders it.
+    the release renders it. A `runs-on:` this tool cannot parse is refused.
     """
     lines = []
     slots = 0
@@ -399,7 +402,7 @@ def _rewrite_runners(text, runner, default):
         body = line.rstrip("\n")
         match = RUNNER_LINE.match(body)
         if match is None:
-            if RUNNER_BLOCK.match(body):
+            if RUNNER_KEY.match(body):
                 raise CannotKeep(f"cannot map runner slot {body.strip()!r}")
             lines.append(line)
             continue

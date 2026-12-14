@@ -160,6 +160,12 @@ fixup: repo=OWNER/REPO decision=close reason=nothing-to-deliver
 fixup: repo=OWNER/REPO decision=leave-open reason=kept-differences
 ```
 
+`keep-drift.sh` also prints its own line before exiting:
+
+```
+keep-drift: repo=OWNER/REPO decision=close reason=nothing-to-deliver
+```
+
 ## The verdict
 
 `close` means the install checkout's tree equals the **remote default branch's

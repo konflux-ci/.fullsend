@@ -1345,7 +1345,7 @@ def cmd_converge(
         return EXIT_CANNOT_CHECK
     try:
         ensure_build(read_manifest_ref(manifest), manifest, run, out)
-        keep_drift.require_renderer(manifest)
+        keep_drift.require_probes(manifest)
     except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
         out(f"problem: {exc}")
         out(f"converge: repo={repo} decision=leave-open reason=renderer-missing")

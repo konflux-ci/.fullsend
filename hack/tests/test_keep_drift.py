@@ -121,6 +121,23 @@ class ApplyPolicyTests(unittest.TestCase):
         self.assertEqual(files[PRIORITIZE], PRIORITIZE_TEXT)
         self.assertEqual(changed, [SHIM])
 
+    def test_a_runs_on_expression_is_an_error(self):
+        text = SHIM_TEXT.replace(
+            "    runs-on: ubuntu-24.04", "    runs-on: ${{ matrix.os }}"
+        )
+        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift.apply_policy({SHIM: text}, entry)
+
+    def test_a_runs_on_outside_the_shim_is_left_alone(self):
+        poller = POLLER_TEXT + "\n  extra:\n    runs-on: ubuntu-24.04\n"
+        entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
+        files, changed = keep_drift.apply_policy(
+            {SHIM: SHIM_TEXT, POLLER: poller}, entry
+        )
+        self.assertIn("runs-on: ubuntu-24.04", files[POLLER])
+        self.assertEqual(changed, [SHIM])
+
     def test_the_fork_stubs_literal_runner_is_not_a_slot(self):
         entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
         files, changed = keep_drift.apply_policy(rendered(), entry)

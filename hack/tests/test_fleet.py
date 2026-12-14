@@ -1015,9 +1015,9 @@ class ConvergeTests(LocalFixture):
     def ready(self, calls, decision=None):
         rewriter = self.fake_rewriter()
         fleet.kept_drift_ready = lambda: True
-        original = fleet.keep_drift.require_renderer
-        self.addCleanup(setattr, fleet.keep_drift, "require_renderer", original)
-        fleet.keep_drift.require_renderer = lambda manifest: None
+        original = fleet.keep_drift.require_probes
+        self.addCleanup(setattr, fleet.keep_drift, "require_probes", original)
+        fleet.keep_drift.require_probes = lambda manifest: None
         original = fleet.keep_drift.require_checkout
         self.addCleanup(setattr, fleet.keep_drift, "require_checkout", original)
         fleet.keep_drift.require_checkout = lambda checkout, repo, run: None
@@ -1093,7 +1093,7 @@ class ConvergeTests(LocalFixture):
         out = io.StringIO()
         with mock.patch.object(
             fleet.keep_drift,
-            "require_renderer",
+            "require_probes",
             side_effect=fleet.keep_drift.CannotKeep("no probe build"),
         ):
             with redirect_stdout(out):
