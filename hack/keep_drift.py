@@ -8,7 +8,7 @@ shim's `on:` block (template-owned). A repository that deliberately differs
 declares it in `shim-policy.yaml` beside its manifest, and this fix-up applies
 the declaration after install:
 
-  runner slots the release parameterises  -> `runs_on`
+  the shim's parameterised runs-on slot   -> `runs_on`
   the shim's `on:` mapping                -> `events`, with the release's
                                              `types:` kept for each event
 
