@@ -90,6 +90,7 @@ def check(manifest_text, policy_text, expected_text):
     problems = []
     names = []
     shim_names = []
+    policy_files = {}
     seen = set()
     seen_names = set()
     seen_shim = set()
@@ -136,6 +137,7 @@ def check(manifest_text, policy_text, expected_text):
                         problems.append(
                             f"project {name} is not declared in the manifest beside it"
                         )
+                    policy_files.setdefault(name.lower(), set()).add(path)
                     problems.extend(_entry_problems(entry, name))
     declarations, declaration_problems = _declarations(expected_text)
     problems.extend(declaration_problems)
@@ -146,16 +148,6 @@ def check(manifest_text, policy_text, expected_text):
                 f"declaration for {SHIM_PATH}"
             )
     shim_seen = {name.lower() for name in shim_names}
-    policy_files = {}
-    if policy_text is not None:
-        doc, _ = parse_policy(policy_text)
-        for entry in (doc or {}).get("repos") or []:
-            if not isinstance(entry, dict):
-                continue
-            name = entry.get("name")
-            path = entry.get("file")
-            if isinstance(name, str) and isinstance(path, str):
-                policy_files.setdefault(name.lower(), set()).add(path)
     for name, fields in declarations.items():
         if SHIM_PATH in fields and name not in shim_seen:
             problems.append(

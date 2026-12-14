@@ -198,7 +198,10 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
 
 def require_probes(manifest, run=run_command):
     """Refuse when the preview probes are not built from the manifest's ref."""
-    _, _, _, directory = _release_inputs(manifest, run)
+    try:
+        _, _, _, directory = _release_inputs(manifest, run)
+    except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
+        raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
     return directory
 
 
@@ -239,6 +242,8 @@ def _release_inputs(manifest, run=run_command):
         preview.require_probe_revision(commit)
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
+    except OSError as exc:
+        raise CannotKeep(f"cannot read the probe revision: {exc}") from exc
     return preview, tag, commit, directory
 
 

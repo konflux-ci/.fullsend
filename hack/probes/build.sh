@@ -13,36 +13,49 @@ TAG="${2:-v0.56.1}"
 SRC="${FULLSEND_SRC:-$HOME/Projects/cve-rollout/sources/fullsend}"
 WT="${WORKTREE:-/tmp/fs-$TAG}"
 OUT="${OUT:-/tmp/bin/probes}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
 outdir=$(dirname "$OUT")
 parent=$(dirname "$outdir")
+refuse() { echo "refusing $1" >&2; exit 1; }
 require_private_dir() {
   dir=$1
-  [ -L "$dir" ] && { echo "refusing $dir: is a symlink" >&2; exit 1; }
-  [ -d "$dir" ] || { echo "refusing $dir: not a directory" >&2; exit 1; }
-  [ "$(stat -c %u "$dir")" = "$(id -u)" ] || {
-    echo "refusing $dir: not owned by you" >&2
-    exit 1
-  }
+  [ -L "$dir" ] && refuse "$dir: is a symlink"
+  [ -d "$dir" ] || refuse "$dir: not a directory"
+  [ "$(stat -c %u "$dir")" = "$(id -u)" ] || refuse "$dir: not owned by you"
   mode=$(stat -c %a "$dir")
-  if [ $(( 8#$mode & 077 )) -ne 0 ]; then
-    echo "refusing $dir: mode $mode is not private; chmod 700 $dir" >&2
-    exit 1
-  fi
+  [ $(( 8#$mode & 077 )) -eq 0 ] || refuse "$dir: mode $mode is not private; move it aside and rerun"
 }
+check_chain() {
+  current=""
+  IFS='/' read -r -a parts <<< "$1"
+  for part in "${parts[@]}"; do
+    [ -z "$part" ] && continue
+    current="$current/$part"
+    [ -L "$current" ] && refuse "$current: is a symlink"
+    [ -e "$current" ] || continue
+    owner=$(stat -c %u "$current")
+    mode=$(stat -c %a "$current")
+    if [ "$owner" != "$(id -u)" ] && [ "$owner" != "0" ]; then
+      if [ $(( 8#$mode & 01000 )) -eq 0 ] || [ $(( 8#$mode & 0002 )) -eq 0 ]; then
+        refuse "$current: not owned by you or root"
+      fi
+    fi
+    if [ "$current" != "$outdir" ]; then
+      if [ $(( 8#$mode & 0022 )) -ne 0 ] && [ $(( 8#$mode & 01000 )) -eq 0 ]; then
+        refuse "$current: shared and not sticky"
+      fi
+    fi
+  done
+}
+check_chain "$outdir"
 [ -d "$parent" ] || mkdir -p "$parent"
-[ -L "$parent" ] && { echo "refusing $parent: is a symlink" >&2; exit 1; }
-p_mode=$(stat -c %a "$parent")
-if [ $(( 8#$p_mode & 0022 )) -ne 0 ] && [ $(( 8#$p_mode & 01000 )) -eq 0 ]; then
-  echo "refusing $parent: shared and not sticky; use a private parent" >&2
-  exit 1
-fi
 if [ -e "$outdir" ] || [ -L "$outdir" ]; then
   require_private_dir "$outdir"
 else
-  mkdir -m 700 "$outdir" || {
-    echo "refusing: cannot create private $outdir" >&2
-    exit 1
-  }
+  mkdir -m 700 "$outdir" || refuse "$outdir: cannot create private directory"
   require_private_dir "$outdir"
 fi
 
@@ -61,20 +74,22 @@ fi
 
 mkdir -p "$WT/cmd/probes"
 cp "$(dirname "$0")/main.go" "$WT/cmd/probes/main.go"
-(cd "$WT" && go build -o "$OUT" ./cmd/probes)
+stage=$(mktemp -d "$outdir/.stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+(cd "$WT" && go build -o "$stage/probes" ./cmd/probes)
 # Record the built release beside the wrappers so the preview can refuse a
-# binary built for a different pin.
+# binary built for a different pin. Stage and rename so an existing symlink is
+# replaced, never followed.
 revision=$(git -C "$WT" rev-parse HEAD)
-printf '%s\n' "$revision" > "$(dirname "$OUT")/fullsend-source-revision"
-printf '%s\n' "$TAG" > "$(dirname "$OUT")/fullsend-source-ref"
-# Compatibility wrappers: older handoff docs call these names directly.
+printf '%s\n' "$revision" > "$stage/fullsend-source-revision"
+printf '%s\n' "$TAG" > "$stage/fullsend-source-ref"
 mk_wrapper() {
   name="$1"; sub="$2"
-  cat > "$(dirname "$OUT")/$name" <<WRAP
+  cat > "$stage/$name" <<WRAP
 #!/bin/sh
 exec "$OUT" $sub "\$@"
 WRAP
-  chmod 700 "$(dirname "$OUT")/$name"
+  chmod 700 "$stage/$name"
 }
 mk_wrapper renderprobe render
 mk_wrapper shimprobe shim
@@ -82,5 +97,9 @@ mk_wrapper scaffoldprobe scaffold
 mk_wrapper templateprobe template
 mk_wrapper pollprobe poll
 mk_wrapper validate-manifest validate
+for name in probes fullsend-source-revision fullsend-source-ref \
+  renderprobe shimprobe scaffoldprobe templateprobe pollprobe validate-manifest; do
+  mv -f "$stage/$name" "$outdir/$name"
+done
 
 echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe/templateprobe/pollprobe wrappers)"

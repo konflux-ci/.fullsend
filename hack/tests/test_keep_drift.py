@@ -596,6 +596,11 @@ repos:
             )
             self.assertEqual(entries[0].name, "konflux-ci/BUILD-SERVICE")
 
+    def test_an_unreadable_manifest_is_cannot_keep(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(keep_drift.CannotKeep):
+                keep_drift.require_probes(os.path.join(root, "missing.yaml"))
+
     def test_an_unreadable_policy_is_cannot_keep(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root, policy=None, expected=None)

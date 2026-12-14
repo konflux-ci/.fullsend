@@ -70,6 +70,12 @@ class CheckShimPolicyTests(unittest.TestCase):
             problems,
         )
 
+    def test_a_non_list_repos_is_a_problem_not_a_traceback(self):
+        problems = check_shim_policy.check(MANIFEST, "version: 1\nrepos: 1\n", EXPECTED)
+        self.assertTrue(
+            any("has no repos list" in problem for problem in problems), problems
+        )
+
     def test_duplicate_case_variant_waivers_are_rejected(self):
         expected = EXPECTED + """    - name: Konflux-CI/build-service
       fields:

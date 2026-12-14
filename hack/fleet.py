@@ -397,6 +397,10 @@ def probe_record():
 def probe_revision(record=None):
     path = record or probe_record()
     if not os.path.exists(path):
+        if record is not None:
+            raise CannotRun(
+                f"{path} is missing; rebuild the probes for the pinned release"
+            )
         return None
     revision = read_text(path).strip()
     if not revision:
