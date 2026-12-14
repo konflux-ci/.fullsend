@@ -42,6 +42,38 @@ class ProbeBuildTests(unittest.TestCase):
             self.assertIn("not private", result.stderr)
             self.assertEqual(stat.S_IMODE(os.stat(outdir).st_mode), 0o755)
 
+    def test_a_trailing_slash_is_refused(self):
+        with self.tempdir() as root:
+            env = dict(
+                os.environ,
+                OUT=os.path.join(root, "bin", "probes") + "/",
+                FULLSEND_SRC=os.path.join(root, "missing"),
+            )
+            result = subprocess.run(
+                ["bash", BUILD, "v0.57.1", "v0.57.1"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must not end in /", result.stderr)
+
+    def test_a_newline_in_the_output_path_is_refused(self):
+        with self.tempdir() as root:
+            env = dict(
+                os.environ,
+                OUT=os.path.join(root, "bin", "probes\n"),
+                FULLSEND_SRC=os.path.join(root, "missing"),
+            )
+            result = subprocess.run(
+                ["bash", BUILD, "v0.57.1", "v0.57.1"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must not contain newlines", result.stderr)
+
     def test_a_custom_output_basename_is_refused(self):
         with self.tempdir() as root:
             outdir = os.path.join(root, "bin")

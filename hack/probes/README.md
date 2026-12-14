@@ -40,8 +40,8 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 ./build.sh d11de3ea0dde v0.57.1  # current pin (git accepts the short form here)
 ```
 
-The output path must end in `/probes` and its directory must be private to you
-(`0700`). The default is `/tmp/bin`; if it already exists with broader
+The output path must end in exactly `/probes` (no trailing slash or newline)
+and its directory must be private to you (`0700`). The default is `/tmp/bin`; if it already exists with broader
 permissions, `build.sh` refuses it. Do not just `chmod` it: existing entries may
 be symlinks left by another user. Move it aside (`mv /tmp/bin /tmp/bin.old`)
 and rerun so `build.sh` creates a fresh private directory.

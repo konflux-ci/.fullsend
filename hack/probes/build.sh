@@ -17,8 +17,12 @@ case "$OUT" in
   /*) ;;
   *) OUT="$PWD/$OUT" ;;
 esac
-outdir=$(dirname "$OUT")
 refuse() { echo "refusing $1" >&2; exit 1; }
+case "$OUT" in
+  *$'\n'*) refuse "OUT must not contain newlines" ;;
+  */) refuse "OUT must not end in /" ;;
+esac
+outdir=$(dirname "$OUT")
 [ "$(basename "$OUT")" = "probes" ] || refuse "OUT must end in /probes"
 require_private_dir() {
   dir=$1
