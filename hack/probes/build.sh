@@ -18,8 +18,8 @@ case "$OUT" in
   *) OUT="$PWD/$OUT" ;;
 esac
 outdir=$(dirname "$OUT")
-parent=$(dirname "$outdir")
 refuse() { echo "refusing $1" >&2; exit 1; }
+[ "$(basename "$OUT")" = "probes" ] || refuse "OUT must end in /probes"
 require_private_dir() {
   dir=$1
   [ -L "$dir" ] && refuse "$dir: is a symlink"
@@ -28,36 +28,28 @@ require_private_dir() {
   mode=$(stat -c %a "$dir")
   [ $(( 8#$mode & 077 )) -eq 0 ] || refuse "$dir: mode $mode is not private; move it aside and rerun"
 }
-check_chain() {
+prepare_output() {
   current=""
   IFS='/' read -r -a parts <<< "$1"
   for part in "${parts[@]}"; do
     [ -z "$part" ] && continue
     current="$current/$part"
     [ -L "$current" ] && refuse "$current: is a symlink"
-    [ -e "$current" ] || continue
-    owner=$(stat -c %u "$current")
-    mode=$(stat -c %a "$current")
-    if [ "$owner" != "$(id -u)" ] && [ "$owner" != "0" ]; then
-      if [ $(( 8#$mode & 01000 )) -eq 0 ] || [ $(( 8#$mode & 0002 )) -eq 0 ]; then
-        refuse "$current: not owned by you or root"
-      fi
-    fi
-    if [ "$current" != "$outdir" ]; then
-      if [ $(( 8#$mode & 0022 )) -ne 0 ] && [ $(( 8#$mode & 01000 )) -eq 0 ]; then
+    if [ -e "$current" ]; then
+      [ -d "$current" ] || refuse "$current: not a directory"
+      owner=$(stat -c %u "$current")
+      [ "$owner" = "$(id -u)" ] || [ "$owner" = "0" ] || refuse "$current: not owned by you or root"
+      mode=$(stat -c %a "$current")
+      if [ "$current" != "$outdir" ] && [ $(( 8#$mode & 0022 )) -ne 0 ] && [ $(( 8#$mode & 01000 )) -eq 0 ]; then
         refuse "$current: shared and not sticky"
       fi
+    else
+      mkdir -m 700 "$current" || refuse "$current: cannot create private directory"
     fi
   done
+  require_private_dir "$outdir"
 }
-check_chain "$outdir"
-[ -d "$parent" ] || mkdir -p "$parent"
-if [ -e "$outdir" ] || [ -L "$outdir" ]; then
-  require_private_dir "$outdir"
-else
-  mkdir -m 700 "$outdir" || refuse "$outdir: cannot create private directory"
-  require_private_dir "$outdir"
-fi
+prepare_output "$outdir"
 
 want=$(git -C "$SRC" rev-parse "$REF^{commit}")
 if [ -d "$WT" ]; then
@@ -99,7 +91,7 @@ mk_wrapper pollprobe poll
 mk_wrapper validate-manifest validate
 for name in probes fullsend-source-revision fullsend-source-ref \
   renderprobe shimprobe scaffoldprobe templateprobe pollprobe validate-manifest; do
-  mv -f "$stage/$name" "$outdir/$name"
+  mv -fT "$stage/$name" "$outdir/$name"
 done
 
 echo "built $OUT from $(git -C "$WT" rev-parse --short HEAD) (plus renderprobe/shimprobe/scaffoldprobe/templateprobe/pollprobe wrappers)"

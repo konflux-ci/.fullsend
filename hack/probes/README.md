@@ -40,11 +40,17 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 ./build.sh d11de3ea0dde v0.57.1  # current pin (git accepts the short form here)
 ```
 
-The output directory must be private to you (`0700`). The default is
-`/tmp/bin`; if it already exists with broader permissions, `build.sh` refuses
-it. Do not just `chmod` it: existing entries may be symlinks left by another
-user. Move it aside (`mv /tmp/bin /tmp/bin.old`) and rerun so `build.sh`
-creates a fresh private directory. The fix-up searches `/tmp/bin` and a local
+The output path must end in `/probes` and its directory must be private to you
+(`0700`). The default is `/tmp/bin`; if it already exists with broader
+permissions, `build.sh` refuses it. Do not just `chmod` it: existing entries may
+be symlinks left by another user. Move it aside (`mv /tmp/bin /tmp/bin.old`)
+and rerun so `build.sh` creates a fresh private directory.
+
+Every component of the output path is checked: it must be owned by you or
+root, and a shared component must be sticky. Missing components are created
+`0700` one at a time, so a creation race fails instead of being followed.
+Artifacts are published with exact-target renames, so an existing symlink is
+replaced, never followed. The fix-up searches `/tmp/bin` and a local
 `hack/probes` build; use `/tmp/bin` unless you have made `hack/probes` private
 yourself.
 
