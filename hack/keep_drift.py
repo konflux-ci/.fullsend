@@ -44,7 +44,7 @@ POLICY_FILE = check_shim_policy.POLICY_FILE
 EXPECTED_FILE = "expected-drift.yaml"
 
 RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
-RUNNER_BLOCK = re.compile(r"^\s*(?:runner_image|runs-on):\s*$")
+RUNNER_BLOCK = re.compile(r"^\s*runs-on:\s*$")
 EVENT_LINE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):")
 ON_LINE = "on:"
 
@@ -87,7 +87,7 @@ def apply_policy(rendered, entry):
     if entry.runs_on and slots == 0:
         raise CannotKeep(
             f"{entry.name} declares runs_on {entry.runs_on!r} but the render "
-            "has no parameterised runner slot"
+            "has no parameterised runs-on slot"
         )
     if entry.events and SHIM_PATH not in files:
         raise CannotKeep(
@@ -388,7 +388,11 @@ def _default_runner(files):
 
 
 def _rewrite_runners(text, runner, default):
-    """Set every runner slot the release filled from its default; count them."""
+    """Set every parameterised runs-on slot to `runner`; return the count.
+
+    `runner_image:` is a reusable-workflow input, not a job runner; it stays as
+    the release renders it.
+    """
     lines = []
     slots = 0
     for line in text.splitlines(keepends=True):
@@ -400,7 +404,7 @@ def _rewrite_runners(text, runner, default):
             lines.append(line)
             continue
         indent, key, value = match.groups()
-        if value != default:
+        if key != "runs-on" or value != default:
             lines.append(line)
             continue
         lines.append(f"{indent}{key}: {runner}\n")

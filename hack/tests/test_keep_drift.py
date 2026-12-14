@@ -112,14 +112,14 @@ def rendered():
 
 
 class ApplyPolicyTests(unittest.TestCase):
-    def test_a_runner_policy_sets_every_parameterised_slot(self):
+    def test_a_runner_policy_sets_only_the_runs_on_slot(self):
         entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
         files, changed = keep_drift.apply_policy(rendered(), entry)
-        self.assertIn("runner_image: ubuntu-26.04", files[SHIM])
         self.assertIn("runs-on: ubuntu-26.04", files[SHIM])
-        self.assertEqual(files[POLLER].count("runner_image: ubuntu-26.04"), 2)
-        self.assertIn("runner_image: ubuntu-26.04", files[PRIORITIZE])
-        self.assertEqual(changed, [POLLER, SHIM, PRIORITIZE])
+        self.assertIn("runner_image: ubuntu-24.04", files[SHIM])
+        self.assertEqual(files[POLLER], POLLER_TEXT)
+        self.assertEqual(files[PRIORITIZE], PRIORITIZE_TEXT)
+        self.assertEqual(changed, [SHIM])
 
     def test_the_fork_stubs_literal_runner_is_not_a_slot(self):
         entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
@@ -326,7 +326,7 @@ class KeepDriftTests(unittest.TestCase):
             )
             self.assertEqual(decision, ("leave-open", "kept-differences"))
             self.assertIn(
-                "runner_image: ubuntu-26.04",
+                "runs-on: ubuntu-26.04",
                 self.read(os.path.join(checkout, SHIM)),
             )
             self.assertEqual(

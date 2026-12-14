@@ -60,13 +60,11 @@ forgiveness without a policy is a silent revert.
 
 ## What the fix-up changes
 
-`runs_on` sets every runner slot the pinned release parameterises:
-
-| file | slots |
-|---|---|
-| `.github/workflows/fullsend.yaml` | `runner_image:` on `dispatch`, `runs-on:` on `stop-fix` |
-| `.github/workflows/fullsend-poll-jira.yml` | `runner_image:` on `poll` and `dispatch` |
-| `.github/workflows/prioritize.yml` | `runner_image:` |
+`runs_on` sets the parameterised `runs-on:` slot the release fills from its
+compiled default — the shim's `stop-fix` job. It does **not** touch
+`runner_image:`: that is a reusable-workflow input, not a job runner, and stays
+as the release renders it in the shim, the Jira poller and the prioritize
+caller.
 
 A template literal is not a parameterised slot: the fork stub's
 `runs-on: ubuntu-latest` is upstream's value and is never rewritten.
@@ -224,11 +222,13 @@ The `validate-manifest` CI job runs this check and
 | `release-team/` | release-service | 26.04 | — |
 | `vanguard/` | konflux-ci/konflux-ci | 26.04 | — |
 
-Five repositories carry `ubuntu-26.04`: `image-rbac-proxy`,
-`integration-service`, `konflux-clamav`, `release-service` and
-`konflux-ci/konflux-ci`. `build-service`, `image-controller` and
-`konflux-build-cli` declare only the `issue_comment` narrowing; `build-service`
-stays at 24.04.
+The runner column is `runs-on:`. Five repositories hold `ubuntu-26.04` there:
+`image-rbac-proxy`, `integration-service`, `konflux-clamav`, `release-service`
+and `konflux-ci/konflux-ci`. `runner_image:` follows the release (24.04)
+everywhere; `konflux-clamav` and `konflux-ci/konflux-ci` currently carry 26.04
+there and will return to 24.04 on converge. `build-service`, `image-controller`
+and `konflux-build-cli` declare only the `issue_comment` narrowing;
+`build-service` stays at 24.04.
 
 ## Why declarations, not snapshots
 
@@ -236,7 +236,7 @@ A snapshot of "what the repository has today" cannot survive a release that
 adds a slot or a trigger. v0.58 adds `workflow_run` to the shim; preserving
 today's block would drop it. A declared `events` list means "only this,
 deliberately"; every other repository keeps whatever the release adds. The
-runner slots and the surviving `types:` likewise come from the release, never
+`runs-on` slot and the surviving `types:` likewise come from the release, never
 from the repository.
 
 ## Removing this mechanism
