@@ -5,7 +5,6 @@
 version: 1
 repos:
     - name: konflux-ci/build-service
-      runs_on: ubuntu-26.04
       events: [issue_comment]
     - name: konflux-ci/image-controller
       events: [issue_comment]

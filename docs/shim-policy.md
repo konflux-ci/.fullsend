@@ -126,14 +126,14 @@ if: >-
 
 ```yaml
 # shim-policy.yaml
-- name: konflux-ci/build-service
+- name: konflux-ci/example-repo
   runs_on: ubuntu-26.04
   events: [issue_comment]
 ```
 
 ```yaml
 # expected-drift.yaml
-- name: konflux-ci/build-service
+- name: konflux-ci/example-repo
   fields:
       - field: .github/workflows/fullsend.yaml
         reason: Runner is ubuntu-26.04 and events are narrowed to issue_comment.
@@ -215,7 +215,7 @@ The `validate-manifest` CI job runs this check and
 
 | manifest | repository | runner | events |
 |---|---|---|---|
-| `build/` | build-service | 26.04 | `issue_comment` |
+| `build/` | build-service | — | `issue_comment` |
 | `build/` | image-controller | — | `issue_comment` |
 | `build/` | konflux-build-cli | — | `issue_comment` |
 | `integration/` | image-rbac-proxy | 26.04 | — |
@@ -224,8 +224,11 @@ The `validate-manifest` CI job runs this check and
 | `release-team/` | release-service | 26.04 | — |
 | `vanguard/` | konflux-ci/konflux-ci | 26.04 | — |
 
-Five repositories carry `ubuntu-26.04` today; `build-service` is declared at
-26.04 by the same decision although its shim currently shows 24.04.
+Five repositories carry `ubuntu-26.04`: `image-rbac-proxy`,
+`integration-service`, `konflux-clamav`, `release-service` and
+`konflux-ci/konflux-ci`. `build-service`, `image-controller` and
+`konflux-build-cli` declare only the `issue_comment` narrowing; `build-service`
+stays at 24.04.
 
 ## Why declarations, not snapshots
 
