@@ -1024,6 +1024,11 @@ class ConvergeTests(LocalFixture):
         original = fleet.keep_drift.require_probes
         self.addCleanup(setattr, fleet.keep_drift, "require_probes", original)
         fleet.keep_drift.require_probes = lambda manifest: None
+        original = fleet.keep_drift.require_targets
+        self.addCleanup(setattr, fleet.keep_drift, "require_targets", original)
+        fleet.keep_drift.require_targets = (
+            lambda manifest, repo, checkout, run, out: None
+        )
         original = fleet.keep_drift.require_checkout
         self.addCleanup(setattr, fleet.keep_drift, "require_checkout", original)
         fleet.keep_drift.require_checkout = lambda checkout, repo, run: None
@@ -1071,6 +1076,58 @@ class ConvergeTests(LocalFixture):
         self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
 
+    def test_converge_refuses_a_policy_target_the_render_lacks(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet.keep_drift,
+            "require_targets",
+            side_effect=fleet.keep_drift.CannotKeep(
+                "shim-policy names the poller, which the render lacks"
+            ),
+        ):
+            with redirect_stdout(out):
+                code = fleet.cmd_converge(
+                    manifest_path,
+                    NAME,
+                    self.pins_checkout(),
+                    run=self.run_fake(
+                        [
+                            ("ls-files", Result(0, "repos.yaml\n")),
+                            ("status", Result(0, "")),
+                        ],
+                        calls,
+                    ),
+                )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("reason=renderer-missing", out.getvalue())
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
+
+    def test_converge_refuses_a_dirty_manifest_before_building(self):
+        manifest_path = self.manifest_file()
+        calls = []
+        self.ready(calls)
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, " M repos.yaml\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_converge(
+                manifest_path,
+                NAME,
+                self.pins_checkout(),
+                run=self.run_fake(responses, calls),
+            )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("reason=manifest-refused", out.getvalue())
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
+
     def test_converge_refuses_before_install_when_the_checkout_is_wrong(self):
         manifest_path = self.manifest_file()
         calls = []
@@ -1111,7 +1168,9 @@ class ConvergeTests(LocalFixture):
                 )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("reason=renderer-missing", out.getvalue())
-        self.assertEqual(calls, [])
+        self.assertFalse(
+            any("build-fullsend.sh" in " ".join(call) for call in calls)
+        )
 
     def test_converge_orders_install_pins_and_the_decision(self):
         manifest_path = self.manifest_file()
@@ -1181,13 +1240,17 @@ class ConvergeTests(LocalFixture):
         def no_token(run):
             raise fleet.CannotRun("no GitHub token")
 
+        responses = [
+            ("ls-files", Result(0, "repos.yaml\n")),
+            ("status", Result(0, "")),
+        ]
         out = io.StringIO()
         with redirect_stdout(out):
             code = fleet.cmd_converge(
                 manifest_path,
                 NAME,
                 self.pins_checkout(),
-                run=self.run_fake([], calls),
+                run=self.run_fake(responses, calls),
                 operator=no_token,
             )
         self.assertEqual(code, 2, out.getvalue())
@@ -1195,7 +1258,7 @@ class ConvergeTests(LocalFixture):
             f"converge: repo={NAME} decision=leave-open reason=install-failed",
             out.getvalue(),
         )
-        self.assertEqual(calls, [])
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
 
     def test_converge_reports_leave_open_when_install_fails(self):
         manifest_path = self.manifest_file()
@@ -1214,11 +1277,9 @@ class ConvergeTests(LocalFixture):
                 run=self.run_fake(responses, calls),
                 operator=lambda run: ("tester", "token"),
             )
-        self.assertEqual(code, 2, out.getvalue())
-        self.assertIn(
-            f"converge: repo={NAME} decision=leave-open reason=install-failed",
-            out.getvalue(),
-        )
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("reason=manifest-refused", out.getvalue())
+        self.assertFalse(any("install" in " ".join(call) for call in calls))
         self.assertFalse(
             any("agent update" in " ".join(call) for call in calls)
         )

@@ -249,7 +249,7 @@ or merges; the caller merges or closes.
 release parameterises take `runs_on`, and the shim's `on:` keeps only the
 declared `events` with the release's `types:`. It renders from the manifest's
 `fullsend_ref`, writes
-only the files the policy changed, prints them, and deletes nothing. A release
+only the declared files that differ, prints them, and deletes nothing. A release
 event the declaration excludes is named before it is dropped.
 
 Its verdict compares the install checkout's tree with the remote default

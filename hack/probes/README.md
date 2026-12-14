@@ -11,7 +11,7 @@ sane. Nothing here is part of the shipped scaffold.
 | `main.go`, `build.sh` | render the bytes `install` would write, for repos it refuses to touch | **Transitional** — retired once every repo is adopted; `repos status --json` and `install --dry-run` cover the same ground afterwards. `fullsend-ai/.fullsend` has no equivalent. |
 | `config-drift.py` | renders each manifest entry and compares it with the repo's live config; also flags configs that fail to parse (duplicate YAML keys) | **Transitional** — superseded by `manifest-check.yml` + `drift-report.yml` once the fleet repo's manifest plane is live. |
 | `preview-change.py` | shows exactly what `repos install` would change for one repo, before a PR exists; `--keep-runner` drops the GitHub runner churn, `--keep-events` keeps a repo's narrowed workflow triggers, and `--write DIR` produces commit-ready files | **Stays** while `config.DefaultGHRunner` cannot be declared per repo (fullsend-ai/fullsend#10015). |
-| `keep-drift.sh` | applies a repository's `shim-policy.yaml` declaration to the branch install opened; writes only the files the policy changed and deletes nothing | **Stays** until fullsend can declare the runner and the shim's events per entry. |
+| `keep-drift.sh` | applies a repository's `shim-policy.yaml` declaration to the branch install opened; writes only the declared files that differ and deletes nothing | **Stays** until fullsend can declare the runner and the shim's events per entry. |
 | `commit-message.py`, `standardize-commits.sh` | force the 72-column title/body and a `Signed-off-by` on commits we push | **Stays** — every PR `fullsend repos install` opens carries `chore: update fullsend per-repo installation` with no sign-off, which fails gitlint wherever it is enabled. Applies to future installs, not just this migration. |
 | `update-harness-pins` (not written) | refresh `base: agents@<sha>#sha256=` in repo-owned harness files | **Deferred** — see `KFLUXDP-1448`; may not be needed at all if those files move into the manifest. |
 
@@ -124,7 +124,7 @@ fix-up. It renders the managed set from the manifest's ref, applies the
 repository's `shim-policy.yaml` entries (one per managed file) — the shim's parameterised `runs-on:`
 slot takes `runs_on`, the `runner_image:` slots take the optional
 `runner_image`, and the shim's `on:` keeps only the declared `events` with the
-release's `types:` — and writes back only the files that changed. A repository with no entry is
+release's `types:` — and writes back only the declared files that differ. A repository with no entry is
 left untouched, a template literal is never rewritten, and a slot or event the
 render cannot map exits 2. The module behind it is `hack/keep_drift.py`; see
 [Shim policy](../../docs/shim-policy.md).

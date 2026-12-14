@@ -387,7 +387,10 @@ def ensure_build(ref, manifest, run=run_command, out=print):
 
 
 def probe_record():
-    """The record beside the probe binary the preview would actually run."""
+    """The record beside the verified probe binary, when one is selected."""
+    directory = os.environ.get("FULLSEND_PROBE_DIR")
+    if directory:
+        return os.path.join(directory, "fullsend-source-revision")
     local = os.path.join(HACK, "probes", "renderprobe")
     if os.path.exists(local):
         return os.path.join(HACK, "probes", "fullsend-source-revision")
@@ -1344,8 +1347,19 @@ def cmd_converge(
         out(f"converge: repo={repo} decision=leave-open reason=checkout-mismatch")
         return EXIT_CANNOT_CHECK
     try:
+        dirty = manifest_dirty(manifest, run)
+    except CannotRun as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    verdict = judge_apply(dirty)
+    out(verdict.text)
+    if verdict.exit_status:
+        out(f"converge: repo={repo} decision=leave-open reason=manifest-refused")
+        return verdict.exit_status
+    try:
         ensure_build(read_manifest_ref(manifest), manifest, run, out)
         keep_drift.require_probes(manifest)
+        keep_drift.require_targets(manifest, repo, checkout, run, out)
     except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
         out(f"problem: {exc}")
         out(f"converge: repo={repo} decision=leave-open reason=renderer-missing")

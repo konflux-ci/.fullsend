@@ -13,6 +13,23 @@ TAG="${2:-v0.56.1}"
 SRC="${FULLSEND_SRC:-$HOME/Projects/cve-rollout/sources/fullsend}"
 WT="${WORKTREE:-/tmp/fs-$TAG}"
 OUT="${OUT:-/tmp/bin/probes}"
+outdir=$(dirname "$OUT")
+if [ -e "$outdir" ] || [ -L "$outdir" ]; then
+  [ -L "$outdir" ] && { echo "refusing symlinked output directory $outdir" >&2; exit 1; }
+  [ -d "$outdir" ] || { echo "refusing $outdir: not a directory" >&2; exit 1; }
+  [ "$(stat -c %u "$outdir")" = "$(id -u)" ] || {
+    echo "refusing $outdir: not owned by you" >&2
+    exit 1
+  }
+  mode=$(stat -c %a "$outdir")
+  if [ $(( 8#$mode & 077 )) -ne 0 ]; then
+    echo "refusing $outdir: mode $mode is not private; use a dedicated 0700 output directory" >&2
+    exit 1
+  fi
+else
+  mkdir -p "$outdir"
+  chmod 700 "$outdir"
+fi
 
 want=$(git -C "$SRC" rev-parse "$REF^{commit}")
 if [ -d "$WT" ]; then
@@ -27,8 +44,7 @@ else
   git -C "$SRC" worktree add --detach "$WT" "$REF" >/dev/null
 fi
 
-mkdir -p "$WT/cmd/probes" "$(dirname "$OUT")"
-chmod 700 "$(dirname "$OUT")"
+mkdir -p "$WT/cmd/probes"
 cp "$(dirname "$0")/main.go" "$WT/cmd/probes/main.go"
 (cd "$WT" && go build -o "$OUT" ./cmd/probes)
 # Record the built release beside the wrappers so the preview can refuse a

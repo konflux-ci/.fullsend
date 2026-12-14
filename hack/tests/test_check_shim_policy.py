@@ -70,6 +70,60 @@ class CheckShimPolicyTests(unittest.TestCase):
             problems,
         )
 
+    def test_a_caller_only_policy_does_not_cover_the_shim_waiver(self):
+        policy = """\
+version: 1
+repos:
+    - name: konflux-ci/build-service
+      file: .github/workflows/prioritize.yml
+      runner_image: ubuntu-24.04
+"""
+        problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+        self.assertTrue(
+            any("has no policy entry for" in problem for problem in problems),
+            problems,
+        )
+
+    def test_pairing_ignores_repository_casing_and_entry_order(self):
+        first = """\
+version: 1
+repos:
+    - name: Konflux-CI/build-service
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04
+      events: [issue_comment]
+    - name: konflux-ci/build-service
+      file: .github/workflows/prioritize.yml
+      runner_image: ubuntu-24.04
+"""
+        second = """\
+version: 1
+repos:
+    - name: konflux-ci/build-service
+      file: .github/workflows/prioritize.yml
+      runner_image: ubuntu-24.04
+    - name: Konflux-CI/build-service
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04
+      events: [issue_comment]
+"""
+        expected = EXPECTED.replace(
+            "konflux-ci/build-service", "Konflux-CI/build-service"
+        )
+        self.assertEqual(check_shim_policy.check(MANIFEST, first, expected), [])
+        self.assertEqual(check_shim_policy.check(MANIFEST, second, expected), [])
+
+    def test_a_label_that_parses_as_a_non_string_is_rejected(self):
+        for value in ("null", "123", "true"):
+            policy = POLICY.replace(
+                "runs_on: ubuntu-26.04", f'runs_on: "{value}"'
+            )
+            problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+            self.assertTrue(
+                any("not a string label" in problem for problem in problems),
+                (value, problems),
+            )
+
     def test_a_file_is_required(self):
         policy = POLICY.replace("      file: .github/workflows/fullsend.yaml\n", "")
         problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)

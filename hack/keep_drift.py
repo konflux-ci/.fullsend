@@ -161,9 +161,10 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
     """Enforce the policy on one checkout; return the converge decision.
 
     The decision is `("close", "nothing-to-deliver")` when the checkout's tree
-    matches the default branch after the declaration is applied, and
+    matches the default branch after the declarations are applied, and
     `("leave-open", "kept-differences")` when anything remains to merge. Only
-    files the policy changed are written, and nothing is deleted.
+    the declared files that differ from the checkout are written, and nothing
+    is deleted.
     """
     require_checkout(checkout, repo, run)
     try:
@@ -187,20 +188,34 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
         if entry.events and SHIM_PATH in rendered:
             for event in undeclared_events(rendered[SHIM_PATH], entry.events):
                 out(f"{SHIM_PATH}: release event {event} is not declared; dropped")
-    files, changed = apply_policy(rendered, entries)
-    write_updates(checkout, files, changed, out=out)
+    files, _ = apply_policy(rendered, entries)
+    write_updates(checkout, files, sorted({entry.file for entry in entries}), out=out)
     if _tree_matches_default(checkout, run):
         out(f"{repo}: the kept tree equals the default branch")
         return "close", "nothing-to-deliver"
     return "leave-open", "kept-differences"
 
 
-def require_probes(manifest):
+def require_probes(manifest, run=run_command):
     """Refuse when the preview probes are not built from the manifest's ref."""
-    _release_inputs(manifest)
+    _release_inputs(manifest, run)
 
 
-def _release_inputs(manifest):
+def require_targets(manifest, repo, checkout, run=run_command, out=print):
+    """Refuse a policy that names a file the pinned render does not produce."""
+    entries = load_entries(manifest, repo)
+    if not entries:
+        return
+    rendered = _render_from_release(manifest, repo, checkout, run, out)
+    missing = sorted({entry.file for entry in entries if entry.file not in rendered})
+    if missing:
+        raise CannotKeep(
+            f"{repo}: shim-policy names {', '.join(missing)}, which the release "
+            "render does not produce (is the Jira poller disabled?)"
+        )
+
+
+def _release_inputs(manifest, run=run_command):
     with open(manifest, encoding="utf-8") as handle:
         text = handle.read()
     try:
@@ -209,12 +224,57 @@ def _release_inputs(manifest):
         raise CannotKeep(f"{manifest}: {exc}") from exc
     preview = _preview()
     _probe_install(preview)
+    commit = _resolve_commit(preview, tag, run)
     try:
-        commit = preview.resolve_ref(tag)
         preview.require_probe_revision(commit)
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
     return preview, tag, commit
+
+
+def _resolve_commit(preview, tag, run):
+    """The release commit, resolved locally or from the release remote."""
+    try:
+        return preview.resolve_ref(tag)
+    except SystemExit:
+        pass
+    remote = run(
+        [
+            "git",
+            "ls-remote",
+            "https://github.com/fullsend-ai/fullsend",
+            f"refs/tags/{tag}^{{}}",
+            f"refs/tags/{tag}",
+        ]
+    )
+    if remote.returncode != 0:
+        raise CannotKeep(
+            f"cannot resolve {tag} locally or on the release remote: "
+            f"{remote.stderr.strip()}"
+        )
+    peeled = None
+    plain = None
+    for line in remote.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        if parts[1] == f"refs/tags/{tag}^{{}}":
+            peeled = parts[0]
+        elif parts[1] == f"refs/tags/{tag}":
+            plain = parts[0]
+    commit = peeled or plain
+    if commit is None or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise CannotKeep(f"the release remote has no tag {tag}")
+    source = os.path.expanduser(
+        os.environ.get("FULLSEND_SRC", fullsend_ownership.DEFAULT_FULLSEND_SRC)
+    )
+    present = run(["git", "-C", source, "cat-file", "-e", f"{commit}^{{commit}}"])
+    if present.returncode != 0:
+        raise CannotKeep(
+            f"{tag} resolves to {commit[:12]}, but that commit is not in {source}; "
+            f"fetch it or rebuild the probes from a checkout that has it"
+        )
+    return commit
 
 
 _PREVIEW = None
@@ -236,7 +296,7 @@ def _preview():
 
 def _render_from_release(manifest, repo, checkout, run, out):
     """Render the managed set from the manifest's release, as install would."""
-    preview, tag, commit = _release_inputs(manifest)
+    preview, tag, commit = _release_inputs(manifest, run)
     try:
         managed = fullsend_ownership.managed_paths(commit)
     except ValueError as exc:
@@ -278,6 +338,7 @@ def _probe_install(preview, directories=None):
             continue
         preview.PROBES = directory
         preview.PROBE_BINARY = binary
+        os.environ["FULLSEND_PROBE_DIR"] = directory
         return directory
     if problems:
         raise CannotKeep("no usable probe installation: " + "; ".join(problems))

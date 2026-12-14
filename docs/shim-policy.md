@@ -188,8 +188,13 @@ The fix-up refuses:
 - a checkout whose `origin` does not name the requested repository;
 - a remote default commit that is not fetched locally (fetch and rerun);
 - a policy that is not paired or does not validate;
+- a policy that names a file the pinned render does not produce, such as a
+  Jira poller while polling is disabled;
 - a probe installation that is not private, complete and operator-owned;
 - a runner slot or event it cannot map.
+
+`converge` additionally refuses a manifest that is not tracked in this
+repository or is dirty, before it reads the release ref or builds.
 
 ## Validation
 

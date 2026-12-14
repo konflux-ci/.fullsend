@@ -89,8 +89,10 @@ def check(manifest_text, policy_text, expected_text):
     declared = declared_entries(parse_manifest(manifest_text, "the manifest"), "the manifest")
     problems = []
     names = []
+    shim_names = []
     seen = set()
     seen_names = set()
+    seen_shim = set()
     if policy_text is not None:
         doc, problems = parse_policy(policy_text)
         if doc is not None:
@@ -127,6 +129,9 @@ def check(manifest_text, policy_text, expected_text):
                     if name.lower() not in seen_names:
                         seen_names.add(name.lower())
                         names.append(name)
+                    if path == SHIM_PATH and name.lower() not in seen_shim:
+                        seen_shim.add(name.lower())
+                        shim_names.append(name)
                     if match_entry(name, declared, "the manifest") is None:
                         problems.append(
                             f"project {name} is not declared in the manifest beside it"
@@ -135,16 +140,17 @@ def check(manifest_text, policy_text, expected_text):
     declarations, declaration_problems = _declarations(expected_text)
     problems.extend(declaration_problems)
     for name in names:
-        if SHIM_PATH not in declarations.get(name, ()):
+        if SHIM_PATH not in declarations.get(name.lower(), ()):
             problems.append(
                 f"project {name} has a policy entry but no expected-drift "
                 f"declaration for {SHIM_PATH}"
             )
+    shim_seen = {name.lower() for name in shim_names}
     for name, fields in declarations.items():
-        if SHIM_PATH in fields and name not in names:
+        if SHIM_PATH in fields and name not in shim_seen:
             problems.append(
                 f"project {name} declares drift on {SHIM_PATH} but has no "
-                "policy entry"
+                f"policy entry for {SHIM_PATH}"
             )
     return problems
 
@@ -173,6 +179,15 @@ def _entry_problems(entry, name):
         if not isinstance(runner, str) or RUNNER_LABEL.fullmatch(runner) is None:
             problems.append(
                 f"project {name} {key} is not one runner label: {runner!r}"
+            )
+            continue
+        try:
+            parsed = yaml.safe_load(f"value: {runner}")["value"]
+        except yaml.YAMLError:
+            parsed = None
+        if not isinstance(parsed, str):
+            problems.append(
+                f"project {name} {key} is not a string label: {runner!r}"
             )
     if "events" in entry:
         events = entry["events"]
@@ -212,7 +227,7 @@ def _declarations(text):
         fields = entry.get("fields")
         if not isinstance(name, str) or not isinstance(fields, list):
             continue
-        found[name] = {
+        found[name.lower()] = {
             item["field"]
             for item in fields
             if isinstance(item, dict) and isinstance(item.get("field"), str)

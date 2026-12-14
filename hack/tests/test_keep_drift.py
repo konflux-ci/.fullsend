@@ -503,6 +503,33 @@ class KeepDriftTests(unittest.TestCase):
                 )
             self.assertEqual(self.read(os.path.join(checkout, SHIM)), before)
 
+    def test_a_declared_file_is_restored_even_when_policy_matches_render(self):
+        policy = """\
+version: 1
+repos:
+    - name: konflux-ci/build-service
+      file: .github/workflows/fullsend.yaml
+      runs_on: ubuntu-26.04
+      events: [issue_comment]
+    - name: konflux-ci/build-service
+      file: .github/workflows/prioritize.yml
+      runner_image: ubuntu-24.04
+"""
+        with tempfile.TemporaryDirectory() as root:
+            manifest = self.manifest(root, policy=policy)
+            checkout = self.checkout(root, self.installed())
+            keep_drift.keep_drift(
+                manifest,
+                "konflux-ci/build-service",
+                checkout,
+                render=lambda manifest, repo, checkout: rendered(),
+                out=lambda text: None,
+            )
+            self.assertIn(
+                "runner_image: ubuntu-24.04",
+                self.read(os.path.join(checkout, PRIORITIZE)),
+            )
+
     def test_an_install_revert_restored_by_policy_delivers_nothing(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = self.manifest(root)
@@ -576,6 +603,47 @@ class KeepDriftTests(unittest.TestCase):
                 keep_drift.load_entries(manifest, "konflux-ci/build-service")
 
 
+class ResolveCommitTests(unittest.TestCase):
+    SHA = "a" * 40
+
+    class MissingLocal:
+        def resolve_ref(self, tag):
+            raise SystemExit("missing tag")
+
+    def run_with(self, remote, present=0):
+        def run(command, **kwargs):
+            result = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            if "ls-remote" in command:
+                result.stdout = remote
+            elif "cat-file" in command:
+                result.returncode = present
+            return result
+
+        return run
+
+    def test_a_missing_local_tag_is_resolved_from_the_remote(self):
+        remote = f"{self.SHA}\trefs/tags/v0.57.1^{{}}\n"
+        self.assertEqual(
+            keep_drift._resolve_commit(
+                self.MissingLocal(), "v0.57.1", self.run_with(remote)
+            ),
+            self.SHA,
+        )
+
+    def test_a_resolved_commit_missing_locally_is_refused(self):
+        remote = f"{self.SHA}\trefs/tags/v0.57.1^{{}}\n"
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift._resolve_commit(
+                self.MissingLocal(), "v0.57.1", self.run_with(remote, present=1)
+            )
+
+    def test_an_unknown_tag_is_refused(self):
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift._resolve_commit(
+                self.MissingLocal(), "v0.57.1", self.run_with("")
+            )
+
+
 class ProbeArtifactTests(unittest.TestCase):
     def probe_dir(self, root, name="bin", directory_mode=0o700, binary_mode=0o700):
         path = os.path.join(root, name)
@@ -633,6 +701,7 @@ class ProbeArtifactTests(unittest.TestCase):
             incomplete = self.probe_dir(root, name="incomplete")
             os.unlink(os.path.join(incomplete, "fullsend-source-revision"))
             complete = self.probe_dir(root, name="complete")
+            self.addCleanup(os.environ.pop, "FULLSEND_PROBE_DIR", None)
             fake = type("Preview", (), {"PROBES": incomplete})()
             chosen = keep_drift._probe_install(fake, [incomplete, complete])
             self.assertEqual(chosen, complete)
