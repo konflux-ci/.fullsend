@@ -44,6 +44,10 @@ jobs:
     name: fleet-pin
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # The test suite's smoke test and the toolchain step share this cache, so
+    # the pipeline downloads and verifies one toolchain, not two.
+    env:
+      XDG_CACHE_HOME: ${{ runner.temp }}/cache
     steps:
       - uses: actions/checkout@v4
         with:

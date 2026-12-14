@@ -616,9 +616,27 @@ def main(argv):
     parser.add_argument("repo", help="owner/repo")
     parser.add_argument("checkout", help="the branch fullsend repos install opened")
     args = parser.parse_args(argv)
+    # fleet imports this module, so the driver is imported only when this
+    # module runs as its own entry point.
+    import fleet
+
     try:
-        decision, reason = keep_drift(args.manifest, args.repo, args.checkout)
-    except (CannotKeep, OSError, UnicodeDecodeError) as exc:
+        with open(args.manifest, encoding="utf-8") as handle:
+            ref = check_fleet_pin.manifest_ref(handle.read())
+        build = fleet.ensure(ref, args.manifest)
+        decision, reason = keep_drift(
+            args.manifest,
+            args.repo,
+            args.checkout,
+            probes=build.destination,
+        )
+    except (
+        CannotKeep,
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        fleet.CannotRun,
+    ) as exc:
         print(f"problem: {exc}", file=sys.stderr)
         return 2
     print(f"keep-drift: repo={args.repo} decision={decision} reason={reason}")

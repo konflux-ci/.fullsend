@@ -281,9 +281,17 @@ class ApplyGuardTests(unittest.TestCase):
                 os.path.join(root, "fullsend-source-revision"), "w"
             ) as handle:
                 handle.write("abc\n")
+            with open(
+                os.path.join(root, "probes-source-revision"), "w"
+            ) as handle:
+                handle.write("def\n")
             with self.assertRaises(fleet.ToolchainError):
-                fleet.require_probes(root, "def")
-            self.assertEqual(fleet.require_probes(root, "abc"), None)
+                fleet.require_probe_pair(root)
+            with open(
+                os.path.join(root, "probes-source-revision"), "w"
+            ) as handle:
+                handle.write("abc\n")
+            self.assertEqual(fleet.require_probe_pair(root), "abc")
 
 class Result:
     def __init__(self, code=0, out="", err=""):
@@ -307,6 +315,8 @@ class LocalFixture(unittest.TestCase):
             fleet.REWRITER,
             fleet.kept_drift_ready,
             fleet.kept_drift,
+            fleet.find_tool,
+            os.environ.get("GITHUB_OUTPUT"),
         )
         self.addCleanup(self.restore)
         os.environ.pop("GITHUB_ENV", None)
@@ -343,12 +353,16 @@ class LocalFixture(unittest.TestCase):
                 + "a" * 64
                 + '"\n'
             )
-        with open(
-            os.path.join(destination, "fullsend-source-revision"),
-            "w",
-            encoding="utf-8",
-        ) as handle:
-            handle.write(revision + "\n")
+        for name in (
+            "fullsend-source-revision",
+            "probes-source-revision",
+        ):
+            with open(
+                os.path.join(destination, name),
+                "w",
+                encoding="utf-8",
+            ) as handle:
+                handle.write(revision + "\n")
 
     def restore(self):
         (
@@ -360,6 +374,8 @@ class LocalFixture(unittest.TestCase):
             rewriter,
             drift_ready,
             drift,
+            find_tool,
+            github_output,
         ) = self.saved
         if fullsend_src is None:
             os.environ.pop("FULLSEND_SRC", None)
@@ -372,6 +388,11 @@ class LocalFixture(unittest.TestCase):
         fleet.REWRITER = rewriter
         fleet.kept_drift_ready = drift_ready
         fleet.kept_drift = drift
+        fleet.find_tool = find_tool
+        if github_output is None:
+            os.environ.pop("GITHUB_OUTPUT", None)
+        else:
+            os.environ["GITHUB_OUTPUT"] = github_output
 
     def run_fake(self, responses, calls=None, identity_seen=None):
         calls = [] if calls is None else calls
@@ -468,8 +489,12 @@ class BuildCacheTests(LocalFixture):
         def run(command, **kwargs):
             calls.append(list(command))
             if command[0] == "curl":
-                with open(command[command.index("-o") + 1], "w"):
-                    pass
+                destination = command[command.index("-o") + 1]
+                with open(destination, "w") as handle:
+                    if destination.endswith("checksums.txt"):
+                        handle.write(
+                            f"{'a' * 64}  {fleet.release_assets('v0.57.1')[0]}\n"
+                        )
             elif command[0] == "tar":
                 staging = command[command.index("-C") + 1]
                 with open(os.path.join(staging, "fullsend"), "w") as handle:
@@ -493,6 +518,8 @@ class BuildCacheTests(LocalFixture):
             elif command[0] == "go":
                 with open(command[command.index("-o") + 1], "w") as handle:
                     handle.write("binary\n")
+            elif command[0] == "git" and "rev-parse" in command:
+                return Result(0, "abc\n")
             return Result()
 
         fleet.ensure("v0.57.1", "manifest.yaml", run=run, out=lambda *a: None)

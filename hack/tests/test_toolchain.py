@@ -51,11 +51,12 @@ class Runner:
     nothing after it is written.
     """
 
-    def __init__(self, fail=None, detail="failed", fail_at=None):
+    def __init__(self, fail=None, detail="failed", fail_at=None, checksums=None):
         self.calls = []
         self.fail = fail
         self.fail_at = fail_at
         self.detail = detail
+        self.checksums = checksums
         self.staging = None
         self.source = None
 
@@ -69,8 +70,17 @@ class Runner:
             return Result(1, "", self.detail)
         if command[0] == "curl":
             destination = command[command.index("-o") + 1]
-            with open(destination, "wb") as handle:
-                handle.write(b"release asset\n")
+            url = command[-1]
+            ref = url.rsplit("/", 2)[-2]
+            archive = fleet.release_assets(ref)[0]
+            if destination.endswith("checksums.txt"):
+                body = self.checksums
+                if body is None:
+                    body = f"{'a' * 64}  {archive}\n"
+            else:
+                body = "release asset\n"
+            with open(destination, "w", encoding="utf-8") as handle:
+                handle.write(body)
         elif command[0] == "cosign":
             pass
         elif command[0] == "sha256sum":
@@ -98,6 +108,8 @@ class Runner:
         elif command[0] == "go":
             with open(self._output(command), "w") as handle:
                 handle.write("binary\n")
+        elif command[0] == "git" and "rev-parse" in command:
+            return Result(0, COMMIT + "\n")
         return Result()
 
     def __call__(self, command, **kwargs):
@@ -261,7 +273,8 @@ class EnsureTests(Fixture):
             call for call in runner.calls if call[0][0] == "sha256sum"
         )
         self.assertEqual(
-            checksum, ["sha256sum", "-c", "--ignore-missing", "checksums.txt"]
+            checksum,
+            ["sha256sum", "-c", fleet.release_assets(REF)[0] + ".sha256"],
         )
         self.assertEqual(kwargs.get("cwd"), staging)
         tar = runner.first("tar")
@@ -311,6 +324,10 @@ class EnsureTests(Fixture):
             )
         with open(
             os.path.join(build.destination, "fullsend-source-revision")
+        ) as handle:
+            self.assertEqual(handle.read().strip(), COMMIT)
+        with open(
+            os.path.join(build.destination, "probes-source-revision")
         ) as handle:
             self.assertEqual(handle.read().strip(), COMMIT)
         with open(os.path.join(build.destination, "fullsend-source-ref")) as handle:
@@ -381,6 +398,17 @@ class FailClosedTests(Fixture):
         message = self.assert_fails(runner, fleet.SignatureInvalid)
         self.assertIn("signature", message)
 
+    def test_a_network_failure_during_verification_is_named(self):
+        runner = Runner(
+            fail="cosign",
+            detail=(
+                "Error: unable to fetch Rekor entry: dial tcp: lookup "
+                "rekor.sigstore.dev: no such host"
+            ),
+        )
+        message = self.assert_fails(runner, fleet.NetworkFailure)
+        self.assertIn("network", message)
+
     def test_a_foreign_certificate_identity_is_named(self):
         runner = Runner(
             fail="cosign",
@@ -391,6 +419,12 @@ class FailClosedTests(Fixture):
         )
         message = self.assert_fails(runner, fleet.CertificateIdentityMismatch)
         self.assertIn("identity", message)
+
+    def test_a_checksums_file_without_the_archive_is_a_mismatch(self):
+        runner = Runner(checksums="deadbeef  other.tar.gz\n")
+        message = self.assert_fails(runner, fleet.ChecksumMismatch)
+        self.assertIn("checksums", message)
+        self.assertEqual(runner.named("sha256sum"), [])
 
     def test_a_checksum_mismatch_is_named(self):
         runner = Runner(

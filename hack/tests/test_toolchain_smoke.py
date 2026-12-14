@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,21 +35,16 @@ def pinned_manifest():
 class ReleaseSmokeTests(unittest.TestCase):
     def setUp(self):
         self.saved = (
-            fleet.BUILD_ROOT,
             os.environ.get("FULLSEND_SRC"),
             os.environ.get("GITHUB_ENV"),
             os.environ.get("GITHUB_OUTPUT"),
         )
         self.addCleanup(self.restore)
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        fleet.BUILD_ROOT = os.path.join(self.tmp.name, "cache")
         os.environ.pop("GITHUB_ENV", None)
         os.environ.pop("GITHUB_OUTPUT", None)
 
     def restore(self):
-        build_root, source, github_env, github_output = self.saved
-        fleet.BUILD_ROOT = build_root
+        source, github_env, github_output = self.saved
         for name, value in (
             ("FULLSEND_SRC", source),
             ("GITHUB_ENV", github_env),

@@ -83,7 +83,8 @@ Until apply lands (KFLUXDP-1462), convergence is manual:
    you changed>` locally, with a token that can write the targets.
 3. Scaffold changes arrive as pull requests in each managed repository. On
    each branch install opened, run
-   `hack/probes/keep-drift.sh <manifest> <owner/repo> <checkout>` before
+   `hack/probes/keep-drift.sh <manifest> <owner/repo> <checkout>` (it gets
+   its probes from the pinned toolchain) before
    merging, so a declared runner or event difference is applied instead of
    reverted. Then `repos status -f <the same manifest>` to confirm.
 4. The pull requests take effect when they merge.

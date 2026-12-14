@@ -122,7 +122,7 @@ class ToolchainError(CannotRun):
 
 
 class ToolMissing(ToolchainError):
-    """A program the toolchain needs is not on PATH."""
+    """A program a command needs is not on PATH."""
 
 
 class AssetMissing(ToolchainError):
@@ -287,6 +287,7 @@ RELEASE_IDENTITY = (
     "release.yml@refs/tags/{ref}"
 )
 TOOLCHAIN_TOOLS = ("go", "cosign")
+PROGRAMS = ("fullsend", "validate-manifest", "probes")
 PROBE_WRAPPERS = {
     "renderprobe": "render",
     "shimprobe": "shim",
@@ -296,11 +297,10 @@ PROBE_WRAPPERS = {
 }
 PROBE_GENERATED = frozenset(
     [
-        "fullsend",
-        "validate-manifest",
-        "probes",
+        *PROGRAMS,
         "fullsend-source-ref",
         "fullsend-source-revision",
+        "probes-source-revision",
         *PROBE_WRAPPERS,
     ]
 )
@@ -433,12 +433,17 @@ def require_tools(names=TOOLCHAIN_TOOLS):
             )
 
 
+def _detail(result):
+    """The tail of a failed command's output, for the message."""
+    return (result.stderr or result.stdout or "").strip()[-400:]
+
+
 def _download(run, ref, asset, destination):
     url = f"{RELEASE_BASE}/{ref}/{asset}"
     result = run(["curl", "-sS", "-fL", "-o", destination, url])
     if result.returncode == EXIT_PASS:
         return
-    detail = (result.stderr or result.stdout or "").strip()[-400:]
+    detail = _detail(result)
     if "404" in detail:
         raise AssetMissing(f"release asset missing for {ref}: {asset}")
     raise NetworkFailure(f"network failure downloading {url}: {detail}")
@@ -462,35 +467,79 @@ def _verify_checksums(run, ref, staging):
     )
     if result.returncode == EXIT_PASS:
         return
-    detail = (result.stderr or result.stdout or "").strip()[-400:]
-    if "identit" in detail.lower():
+    detail = _detail(result)
+    lowered = detail.lower()
+    if "identities matched" in lowered or "certificate identity" in lowered:
         raise CertificateIdentityMismatch(
             f"the {ref} checksums certificate identity is not the release "
             f"workflow: {detail}"
         )
+    if any(
+        marker in lowered
+        for marker in (
+            "no such host",
+            "connection refused",
+            "network is unreachable",
+            "timeout",
+            "tls handshake",
+            "unable to fetch",
+        )
+    ):
+        raise NetworkFailure(
+            f"network failure verifying the {ref} release: {detail}"
+        )
     raise SignatureInvalid(f"the {ref} checksums signature is invalid: {detail}")
+
+
+def _checksum_line(checksums, archive):
+    for line in read_text(checksums).splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == archive:
+            return line
+    return None
 
 
 def _unpack(run, ref, staging, archive):
     """Match the archive to the signed checksums, then extract the CLI."""
-    result = run(
-        ["sha256sum", "-c", "--ignore-missing", "checksums.txt"], cwd=staging
-    )
-    if result.returncode != EXIT_PASS:
-        detail = (result.stderr or result.stdout or "").strip()[-400:]
+    line = _checksum_line(os.path.join(staging, "checksums.txt"), archive)
+    if line is None:
         raise ChecksumMismatch(
-            f"{archive} does not match the signed {ref} checksums: {detail}"
+            f"the signed {ref} checksums do not name {archive}"
+        )
+    filtered = os.path.join(staging, archive + ".sha256")
+    with open(filtered, "w", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+    result = run(["sha256sum", "-c", archive + ".sha256"], cwd=staging)
+    if result.returncode != EXIT_PASS:
+        raise ChecksumMismatch(
+            f"{archive} does not match the signed {ref} checksums: "
+            + _detail(result)
         )
     result = run(
         ["tar", "-xzf", os.path.join(staging, archive), "-C", staging, "fullsend"]
     )
     if result.returncode != EXIT_PASS:
-        detail = (result.stderr or result.stdout or "").strip()[-400:]
-        raise ToolchainError(f"cannot extract {archive} for {ref}: {detail}")
+        raise ToolchainError(
+            f"cannot extract {archive} for {ref}: " + _detail(result)
+        )
     os.chmod(os.path.join(staging, "fullsend"), 0o755)
 
 
 def _build_probes(run, staging, source, revision):
+    checkout = run(["git", "-C", source, "rev-parse", "HEAD"])
+    head = checkout.stdout.strip()
+    if checkout.returncode != EXIT_PASS or not head:
+        raise ProbeBuildFailed(
+            "cannot read the release checkout's commit: " + _detail(checkout)
+        )
+    if head != revision:
+        raise ProbeBuildFailed(
+            f"the probe checkout is {head}, not the release's {revision}"
+        )
+    with open(
+        os.path.join(staging, "probes-source-revision"), "w", encoding="utf-8"
+    ) as handle:
+        handle.write(head + "\n")
     target = os.path.join(source, "cmd", "probes")
     os.makedirs(target, exist_ok=True)
     shutil.copyfile(
@@ -501,9 +550,8 @@ def _build_probes(run, staging, source, revision):
         cwd=source,
     )
     if result.returncode != EXIT_PASS:
-        detail = (result.stderr or result.stdout or "").strip()[-400:]
         raise ProbeBuildFailed(
-            f"probes would not build from {revision}: {detail}"
+            f"probes would not build from {revision}: " + _detail(result)
         )
     for name, subcommand in PROBE_WRAPPERS.items():
         path = os.path.join(staging, name)
@@ -515,41 +563,50 @@ def _build_probes(run, staging, source, revision):
         os.chmod(path, 0o755)
 
 
-def require_probes(destination, revision):
-    """The probes beside the CLI must record the CLI's own revision."""
-    probes = os.path.join(destination, "probes")
-    if not os.path.exists(probes):
+def require_probe_pair(destination):
+    """The probes' own record must name the revision their CLI came from."""
+    if not os.path.isfile(os.path.join(destination, "probes")):
         raise ToolchainError(f"the toolchain at {destination} has no probes")
-    record = os.path.join(destination, "fullsend-source-revision")
-    recorded = read_text(record).strip()
-    if recorded != revision:
+    cli = read_text(
+        os.path.join(destination, "fullsend-source-revision")
+    ).strip()
+    probes = read_text(
+        os.path.join(destination, "probes-source-revision")
+    ).strip()
+    if not cli or not probes:
+        raise ToolchainError(f"the toolchain at {destination} records no revision")
+    if probes != cli:
         raise ToolchainError(
-            f"the probes at {destination} record {recorded!r}, not {revision}"
+            f"the probes at {destination} record {probes!r}, not the CLI's "
+            f"{cli!r}"
         )
+    return cli
 
 
 def _toolchain_complete(destination):
     source = os.path.join(destination, "source")
     if not os.path.isdir(source):
         return False
-    return all(
-        os.path.isfile(os.path.join(destination, name))
-        for name in ("fullsend", "validate-manifest", "probes")
-    )
+    if not all(
+        os.path.isfile(os.path.join(destination, name)) for name in PROGRAMS
+    ):
+        return False
+    try:
+        require_probe_pair(destination)
+    except (CannotRun, OSError):
+        return False
+    return True
 
 
 def _open_toolchain(destination, out=print):
     source = os.path.join(destination, "source")
     paths = {}
-    for name in ("fullsend", "validate-manifest", "probes"):
+    for name in PROGRAMS:
         path = os.path.join(destination, name)
         _require_private(path, directory=False)
         paths[name] = path
     _require_private(source, directory=True)
-    revision = read_text(os.path.join(destination, "fullsend-source-revision")).strip()
-    if not revision:
-        raise CannotRun(f"the toolchain at {destination} records no revision")
-    require_probes(destination, revision)
+    revision = require_probe_pair(destination)
     export_fullsend_src(source)
     out(f"toolchain from {revision}")
     out(f"pinned checkout: {source}")
@@ -604,16 +661,16 @@ def ensure(ref, manifest, run=run_command, out=print):
             ]
         )
         if result.returncode != EXIT_PASS:
-            detail = (result.stderr or result.stdout or "").strip()[-400:]
             raise ToolchainError(
-                f"hack/build-fullsend.sh --ref {ref} failed: {detail}"
+                f"hack/build-fullsend.sh --ref {ref} failed: "
+                + _detail(result)
             )
         os.chmod(source, 0o700)
         revision = read_text(
             os.path.join(staging, "fullsend-source-revision")
         ).strip()
         _build_probes(run, staging, source, revision)
-        require_probes(staging, revision)
+        require_probe_pair(staging)
         os.chmod(staging, 0o700)
         if os.path.lexists(destination):
             shutil.rmtree(destination)
