@@ -99,9 +99,27 @@ class CheckShimPolicyTests(unittest.TestCase):
         problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
         self.assertTrue(
             any(
-                "declares neither runs_on nor events" in problem
+                "declares neither runs_on, runner_image nor events" in problem
                 for problem in problems
             ),
+            problems,
+        )
+
+    def test_runner_image_is_a_valid_key(self):
+        policy = POLICY.replace(
+            "      runs_on: ubuntu-26.04\n",
+            "      runs_on: ubuntu-26.04\n      runner_image: ubuntu-26.04\n",
+        )
+        self.assertEqual(check_shim_policy.check(MANIFEST, policy, EXPECTED), [])
+
+    def test_a_runner_image_that_is_yaml_syntax_is_rejected(self):
+        policy = POLICY.replace(
+            "      runs_on: ubuntu-26.04\n",
+            '      runner_image: "#runner"\n',
+        )
+        problems = check_shim_policy.check(MANIFEST, policy, EXPECTED)
+        self.assertTrue(
+            any("runner_image is not one runner label" in problem for problem in problems),
             problems,
         )
 

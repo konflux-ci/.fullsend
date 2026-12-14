@@ -138,6 +138,41 @@ class ApplyPolicyTests(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-24.04", files[POLLER])
         self.assertEqual(changed, [SHIM])
 
+    def test_a_runner_image_policy_sets_every_image_slot(self):
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", runner_image="ubuntu-26.04"
+        )
+        files, changed = keep_drift.apply_policy(rendered(), entry)
+        self.assertIn("runner_image: ubuntu-26.04", files[SHIM])
+        self.assertIn("runs-on: ubuntu-24.04", files[SHIM])
+        self.assertEqual(files[POLLER].count("runner_image: ubuntu-26.04"), 2)
+        self.assertIn("runner_image: ubuntu-26.04", files[PRIORITIZE])
+        self.assertEqual(changed, [POLLER, SHIM, PRIORITIZE])
+
+    def test_a_policy_can_set_both_runner_slots(self):
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service",
+            runs_on="ubuntu-26.04",
+            runner_image="ubuntu-26.04",
+        )
+        files, changed = keep_drift.apply_policy(rendered(), entry)
+        self.assertIn("runs-on: ubuntu-26.04", files[SHIM])
+        self.assertIn("runner_image: ubuntu-26.04", files[SHIM])
+        self.assertEqual(files[POLLER].count("runner_image: ubuntu-26.04"), 2)
+        self.assertIn("runner_image: ubuntu-26.04", files[PRIORITIZE])
+        self.assertEqual(changed, [POLLER, SHIM, PRIORITIZE])
+
+    def test_a_runner_image_expression_is_an_error(self):
+        text = SHIM_TEXT.replace(
+            "    runner_image: ubuntu-24.04",
+            "    runner_image: ${{ matrix.os }}",
+        )
+        entry = keep_drift.PolicyEntry(
+            "konflux-ci/build-service", runner_image="ubuntu-26.04"
+        )
+        with self.assertRaises(keep_drift.CannotKeep):
+            keep_drift.apply_policy({SHIM: text, POLLER: POLLER_TEXT}, entry)
+
     def test_the_fork_stubs_literal_runner_is_not_a_slot(self):
         entry = keep_drift.PolicyEntry("konflux-ci/build-service", "ubuntu-26.04")
         files, changed = keep_drift.apply_policy(rendered(), entry)
@@ -324,7 +359,9 @@ class KeepDriftTests(unittest.TestCase):
         files, _ = keep_drift.apply_policy(
             rendered(),
             keep_drift.PolicyEntry(
-                "konflux-ci/build-service", "ubuntu-26.04", ("issue_comment",)
+                "konflux-ci/build-service",
+                runs_on="ubuntu-26.04",
+                events=("issue_comment",),
             ),
         )
         return files

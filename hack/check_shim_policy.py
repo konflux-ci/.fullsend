@@ -35,7 +35,7 @@ from check_status import (
 SHIM_PATH = ".github/workflows/fullsend.yaml"
 POLICY_FILE = "shim-policy.yaml"
 EXPECTED_FILE = "expected-drift.yaml"
-POLICY_KEYS = ("name", "runs_on", "events")
+POLICY_KEYS = ("name", "runs_on", "runner_image", "events")
 RUNNER_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WORKFLOW_EVENTS = frozenset(
     """    branch_protection_rule check_run check_suite create delete deployment
@@ -141,12 +141,18 @@ def _entry_problems(entry, name):
         for key in entry
         if key not in POLICY_KEYS
     ]
-    if "runs_on" not in entry and "events" not in entry:
-        problems.append(f"project {name} declares neither runs_on nor events")
-    if "runs_on" in entry:
-        runner = entry["runs_on"]
+    if not any(key in entry for key in ("runs_on", "runner_image", "events")):
+        problems.append(
+            f"project {name} declares neither runs_on, runner_image nor events"
+        )
+    for key in ("runs_on", "runner_image"):
+        if key not in entry:
+            continue
+        runner = entry[key]
         if not isinstance(runner, str) or RUNNER_LABEL.fullmatch(runner) is None:
-            problems.append(f"project {name} runs_on is not one runner label: {runner!r}")
+            problems.append(
+                f"project {name} {key} is not one runner label: {runner!r}"
+            )
     if "events" in entry:
         events = entry["events"]
         if not isinstance(events, list) or not events:

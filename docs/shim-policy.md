@@ -61,10 +61,12 @@ forgiveness without a policy is a silent revert.
 ## What the fix-up changes
 
 `runs_on` sets the parameterised `runs-on:` slot the release fills from its
-compiled default — the shim's `stop-fix` job. It does **not** touch
-`runner_image:`: that is a reusable-workflow input, not a job runner, and stays
-as the release renders it in the shim, the Jira poller and the prioritize
-caller.
+compiled default — the shim's `stop-fix` job.
+
+`runner_image` sets every parameterised `runner_image:` slot: the shim's
+dispatch input, both Jira poller inputs and the prioritize caller. Declare only
+the keys the repository actually differs on; an omitted key is left as the
+release renders it.
 
 A template literal is not a parameterised slot: the fork stub's
 `runs-on: ubuntu-latest` is upstream's value and is never rewritten.
@@ -126,6 +128,7 @@ if: >-
 # shim-policy.yaml
 - name: konflux-ci/example-repo
   runs_on: ubuntu-26.04
+  runner_image: ubuntu-26.04   # only when the agent callers differ
   events: [issue_comment]
 ```
 
@@ -217,24 +220,25 @@ The `validate-manifest` CI job runs this check and
 
 ## Current declarations
 
-| manifest | repository | runner | events |
-|---|---|---|---|
-| `build/` | build-service | — | `issue_comment` |
-| `build/` | image-controller | — | `issue_comment` |
-| `build/` | konflux-build-cli | — | `issue_comment` |
-| `integration/` | image-rbac-proxy | 26.04 | — |
-| `integration/` | integration-service | 26.04 | — |
-| `integration/` | konflux-clamav | 26.04 | — |
-| `release-team/` | release-service | 26.04 | — |
-| `vanguard/` | konflux-ci/konflux-ci | 26.04 | — |
+| manifest | repository | runs_on | runner_image | events |
+|---|---|---|---|---|
+| `build/` | build-service | — | — | `issue_comment` |
+| `build/` | image-controller | — | — | `issue_comment` |
+| `build/` | konflux-build-cli | — | — | `issue_comment` |
+| `integration/` | image-rbac-proxy | 26.04 | — | — |
+| `integration/` | integration-service | 26.04 | — | — |
+| `integration/` | konflux-clamav | 26.04 | 26.04 | — |
+| `release-team/` | release-service | 26.04 | — | — |
+| `vanguard/` | konflux-ci/konflux-ci | 26.04 | 26.04 | — |
 
-The runner column is `runs-on:`. Five repositories hold `ubuntu-26.04` there:
-`image-rbac-proxy`, `integration-service`, `konflux-clamav`, `release-service`
-and `konflux-ci/konflux-ci`. `runner_image:` follows the release (24.04)
-everywhere; `konflux-clamav` and `konflux-ci/konflux-ci` currently carry 26.04
-there and will return to 24.04 on converge. `build-service`, `image-controller`
-and `konflux-build-cli` declare only the `issue_comment` narrowing;
-`build-service` stays at 24.04.
+Five repositories hold `ubuntu-26.04` on `runs-on:`; `konflux-clamav` and
+`konflux-ci/konflux-ci` also run their agent callers on 26.04 and declare
+`runner_image`. Declaring it applies to every agent caller, so
+`konflux-clamav`'s prioritize caller moves from 24.04 to 26.04 on the next
+converge — the one unification in the first run. In every other repository
+`runner_image:` follows the release (24.04). `build-service`,
+`image-controller` and `konflux-build-cli` declare only the `issue_comment`
+narrowing; `build-service` stays at 24.04.
 
 ## Why declarations, not snapshots
 
@@ -242,8 +246,8 @@ A snapshot of "what the repository has today" cannot survive a release that
 adds a slot or a trigger. v0.58 adds `workflow_run` to the shim; preserving
 today's block would drop it. A declared `events` list means "only this,
 deliberately"; every other repository keeps whatever the release adds. The
-`runs-on` slot and the surviving `types:` likewise come from the release, never
-from the repository.
+`runs-on` slot, the `runner_image` slots and the surviving `types:` likewise
+come from the release unless a repository declares them.
 
 ## Removing this mechanism
 

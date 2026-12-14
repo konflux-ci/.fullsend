@@ -21,6 +21,7 @@ repos:
       fields:
           - field: .github/workflows/fullsend.yaml
             reason: >-
-              Runner is ubuntu-26.04; declared in shim-policy.yaml and enforced
-              after install. The field covers the whole shim, so it also
-              forgives a stale uses: ref there.
+              Runner is ubuntu-26.04 for the job and the agent caller; both are
+              declared in shim-policy.yaml and enforced after install. The field
+              covers the whole shim, so it also forgives a stale uses: ref
+              there.

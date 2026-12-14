@@ -9,6 +9,7 @@ declares it in `shim-policy.yaml` beside its manifest, and this fix-up applies
 the declaration after install:
 
   the shim's parameterised runs-on slot   -> `runs_on`
+  every parameterised runner_image slot   -> `runner_image`
   the shim's `on:` mapping                -> `events`, with the release's
                                              `types:` kept for each event
 
@@ -45,6 +46,7 @@ EXPECTED_FILE = check_shim_policy.EXPECTED_FILE
 
 RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
 RUNNER_KEY = re.compile(r"^\s*runs-on:")
+IMAGE_KEY = re.compile(r"^\s*runner_image:")
 EVENT_LINE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):")
 ON_LINE = "on:"
 
@@ -58,6 +60,7 @@ class PolicyEntry(NamedTuple):
 
     name: str
     runs_on: str | None = None
+    runner_image: str | None = None
     events: tuple[str, ...] | None = None
 
 
@@ -71,23 +74,34 @@ def apply_policy(rendered, entry):
     files = dict(rendered)
     if entry is None:
         return files, []
-    default = _default_runner(files) if entry.runs_on else None
+    default = _default_runner(files) if (entry.runs_on or entry.runner_image) else None
     changed = []
-    slots = 0
+    run_slots = 0
+    image_slots = 0
     for path, text in files.items():
         rewritten = text
+        if entry.runner_image:
+            rewritten, found = _rewrite_runner_images(
+                rewritten, entry.runner_image, default
+            )
+            image_slots += found
         if entry.runs_on and path == SHIM_PATH:
-            rewritten, found = _rewrite_runners(text, entry.runs_on, default)
-            slots += found
+            rewritten, found = _rewrite_runners(rewritten, entry.runs_on, default)
+            run_slots += found
         if entry.events and path == SHIM_PATH:
             rewritten = _narrow_events(rewritten, entry.events)
         if rewritten != text:
             files[path] = rewritten
             changed.append(path)
-    if entry.runs_on and slots == 0:
+    if entry.runs_on and run_slots == 0:
         raise CannotKeep(
             f"{entry.name} declares runs_on {entry.runs_on!r} but {SHIM_PATH} "
             "has no parameterised runs-on slot"
+        )
+    if entry.runner_image and image_slots == 0:
+        raise CannotKeep(
+            f"{entry.name} declares runner_image {entry.runner_image!r} but "
+            "the render has no parameterised runner_image slot"
         )
     if entry.events and SHIM_PATH not in files:
         raise CannotKeep(
@@ -120,6 +134,7 @@ def load_entry(manifest, repo):
             return PolicyEntry(
                 repo,
                 entry.get("runs_on"),
+                entry.get("runner_image"),
                 tuple(events) if events is not None else None,
             )
     return None
@@ -388,6 +403,27 @@ def _default_runner(files):
             f"{sorted(values) or 'no runner_image slot'}"
         )
     return values.pop()
+
+
+def _rewrite_runner_images(text, runner, default):
+    """Set every parameterised runner_image slot to `runner`; count them."""
+    lines = []
+    slots = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\n")
+        match = RUNNER_LINE.match(body)
+        if match is None:
+            if IMAGE_KEY.match(body):
+                raise CannotKeep(f"cannot map runner image {body.strip()!r}")
+            lines.append(line)
+            continue
+        indent, key, value = match.groups()
+        if key != "runner_image" or value != default:
+            lines.append(line)
+            continue
+        lines.append(f"{indent}{key}: {runner}\n")
+        slots += 1
+    return "".join(lines), slots
 
 
 def _rewrite_runners(text, runner, default):

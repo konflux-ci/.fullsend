@@ -6,3 +6,4 @@ version: 1
 repos:
     - name: konflux-ci/konflux-ci
       runs_on: ubuntu-26.04
+      runner_image: ubuntu-26.04

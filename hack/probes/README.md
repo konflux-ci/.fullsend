@@ -120,11 +120,11 @@ config's triggers (ADR 0061, fullsend-ai/fullsend#2888).
 ## Holding a declared difference after install
 
 `keep-drift.sh <manifest> <owner/repo> <checkout>` is the converge path's
-fix-up. It renders the managed set from the manifest's ref, applies the repository's
-`shim-policy.yaml` entry — the shim's parameterised `runs-on:` slot takes
-`runs_on`, and
-the shim's `on:` keeps only the declared `events` with the release's `types:`
-— and writes back only the files that changed. A repository with no entry is
+fix-up. It renders the managed set from the manifest's ref, applies the
+repository's `shim-policy.yaml` entry — the shim's parameterised `runs-on:`
+slot takes `runs_on`, the `runner_image:` slots take the optional
+`runner_image`, and the shim's `on:` keeps only the declared `events` with the
+release's `types:` — and writes back only the files that changed. A repository with no entry is
 left untouched, a template literal is never rewritten, and a slot or event the
 render cannot map exits 2. The module behind it is `hack/keep_drift.py`; see
 [Shim policy](../../docs/shim-policy.md).

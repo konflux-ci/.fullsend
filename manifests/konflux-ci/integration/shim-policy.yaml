@@ -10,3 +10,4 @@ repos:
       runs_on: ubuntu-26.04
     - name: konflux-ci/konflux-clamav
       runs_on: ubuntu-26.04
+      runner_image: ubuntu-26.04
