@@ -44,10 +44,6 @@ jobs:
     name: fleet-pin
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # The test suite's smoke test and the toolchain step share this cache, so
-    # the pipeline downloads and verifies one toolchain, not two.
-    env:
-      XDG_CACHE_HOME: ${{ runner.temp }}/cache
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +51,11 @@ jobs:
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      # The smoke test and the toolchain step share this cache, so the
+      # pipeline downloads and verifies one toolchain, not two.
       - name: Test the pin checks
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
         run: python3 -B -m unittest discover -s hack/tests
 
       - name: Prove every manifest names the same fullsend_ref
@@ -67,6 +67,8 @@ jobs:
 
       - name: Download and verify the CLI, build the validator and probes once
         id: build
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
         run: |
           set -euo pipefail
           shopt -s nullglob
