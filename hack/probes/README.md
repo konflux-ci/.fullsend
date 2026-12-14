@@ -126,7 +126,7 @@ the shim's `on:` keeps only the declared `events` with the release's `types:`
 — and writes back only the files that changed. A repository with no entry is
 left untouched, a template literal is never rewritten, and a slot or event the
 render cannot map exits 2. The module behind it is `hack/keep_drift.py`; see
-[ADR 0001](../../docs/adr/0001-hold-declared-shim-differences.md).
+[Shim policy](../../docs/shim-policy.md).
 
 ## Message standardising (`commit-message.py`, `standardize-commits.sh`)
 

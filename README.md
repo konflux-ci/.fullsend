@@ -30,6 +30,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/keep_drift.py` | Renders the managed set from the pin and applies a `shim-policy.yaml` entry after install: parameterised runner slots take `runs_on`, and the shim's `on:` keeps the declared events with the release's `types:`. Writes only the files the policy changed; deletes nothing. |
 | `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
 | `.github/workflows/manifest-check.yml` | `fleet-pin` builds the CLI once from the pin; `manifest-overlap` and `validate-manifest (<manifest>)` — which also checks that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
+| `docs/shim-policy.md` | How a repository declares a runner image or shim event list that fullsend cannot express yet, how the fix-up applies it after install, and how the expected-drift declaration pairs with it. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
 ## What runs, and when
