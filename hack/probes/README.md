@@ -8,7 +8,8 @@ sane. Nothing here is part of the shipped scaffold.
 
 | file | purpose | lifetime |
 |---|---|---|
-| `main.go`, `build.sh` | render the bytes `install` would write, for repos it refuses to touch | **Transitional** — retired once every repo is adopted; `repos status --json` and `install --dry-run` cover the same ground afterwards. `fullsend-ai/.fullsend` has no equivalent. |
+| `main.go` | render the bytes `install` would write, for repos it refuses to touch | **Transitional** — retired once every repo is adopted; `repos status --json` and `install --dry-run` cover the same ground afterwards. `fullsend-ai/.fullsend` has no equivalent. |
+| `build.sh` | standalone builder for the probes; the driver no longer needs it, because it builds the same source into the ref's toolchain cache | **Transitional**, same as `main.go` |
 | `config-drift.py` | renders each manifest entry and compares it with the repo's live config; also flags configs that fail to parse (duplicate YAML keys) | **Transitional** — superseded by `manifest-check.yml` + `drift-report.yml` once the fleet repo's manifest plane is live. |
 | `preview-change.py` | shows exactly what `repos install` would change for one repo, before a PR exists; `--keep-runner` drops the GitHub runner churn, `--keep-events` keeps a repo's narrowed workflow triggers, and `--write DIR` produces commit-ready files | **Stays** while `config.DefaultGHRunner` cannot be declared per repo (fullsend-ai/fullsend#10015). |
 | `keep-drift.sh` | applies a repository's `shim-policy.yaml` declaration to the branch install opened; writes only the declared files that differ and deletes nothing | **Stays** until fullsend can declare the runner and the shim's events per entry. |
@@ -16,15 +17,17 @@ sane. Nothing here is part of the shipped scaffold.
 | `update-harness-pins` (not written) | refresh `base: agents@<sha>#sha256=` in repo-owned harness files | **Deferred** — see `KFLUXDP-1448`; may not be needed at all if those files move into the manifest. |
 
 `build-fullsend.sh` and `manifest-validator/` live one level up and are
-permanent: the fleet repo's `manifest-check` workflow proves every manifest
-names the same ref, then builds both once from it (`--ref`) and shares the
-binaries with every job. The manifest mode is kept for these probes, which
-still render one manifest before a PR exists.
+permanent: `hack/fleet.py` uses `build-fullsend.sh --ref --without-cli` to
+build the validator in the release checkout, beside the cosign-verified CLI
+and the probes it builds into the same cache entry.
 
-## Renderers (`main.go`, `build.sh`)
+## Renderers (`main.go`)
 
-`build.sh` checks out `fullsend` at the manifest's `fullsend_ref` commit in a
-worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
+`hack/fleet.py` keeps one toolchain per ref under
+`~/.cache/fullsend-fleet/` (or `$XDG_CACHE_HOME/fullsend-fleet/`). It downloads
+the release CLI, verifies it, fetches the release commit, builds `main.go`
+inside that checkout, and writes the `probes` binary plus these wrappers beside
+the CLI:
 
 | wrapper | subcommand | renders |
 |---|---|---|
@@ -36,31 +39,19 @@ worktree, builds `main.go` there, and leaves wrappers in `/tmp/bin`:
 | `validate-manifest` | `validate <manifest>` | parses and validates the manifest |
 
 ```
-./build.sh                       # default: v0.56.1 / 27c1d6ce
-./build.sh d11de3ea0dde v0.57.1  # current pin (git accepts the short form here)
+python3 hack/fleet.py toolchain manifests/konflux-ci/repos.yaml
+# toolchain: ~/.cache/fullsend-fleet/v0.57.1-amd64-<digest>
 ```
 
-The output path must end in exactly `/probes` (no trailing slash or newline)
-and its directory must be private to you (`0700`). The default is `/tmp/bin`; if it already exists with broader
-permissions, `build.sh` refuses it. Do not just `chmod` it: existing entries may
-be symlinks left by another user. Move it aside (`mv /tmp/bin /tmp/bin.old`)
-and rerun so `build.sh` creates a fresh private directory.
-
-Every component of the output path is checked: it must be owned by you or
-root, and a shared component must be sticky. Missing components are created
-`0700` one at a time, so a creation race fails instead of being followed.
-Artifacts are published with exact-target renames, so an existing symlink is
-replaced, never followed. The fix-up searches `/tmp/bin` and a local
-`hack/probes` build; use `/tmp/bin` unless you have made `hack/probes` private
-yourself.
+`build.sh` remains a standalone builder for the same `main.go`, writing to
+`OUT` (default `/tmp/bin/probes`); its output directory must end in exactly
+`/probes` and be private to you (`0700`). Nothing in the converge path calls
+it, and no message asks you to run it.
 
 The embedded workflow templates are baked in at build time, so **one binary
-per release** — rebuild when the manifest's ref changes. `/tmp` is volatile; rebuild after
-a wipe. `build.sh` records the built commit beside the wrappers, and
-`preview-change.py` refuses to run when the requested ref names a different
-commit. Those revision files are generated, not committed: after changing the
-probe source, rebuild once; until then the preview fails closed with the
-rebuild instruction.
+per release**. `hack/fleet.py` keys the cache by ref, architecture, and the
+local sources, so a ref change or a probe edit produces a fresh entry instead
+of a stale binary; a failed build publishes nothing.
 
 ### The `<ref>` passed to `shim`/`scaffold` must be the full commit SHA
 
@@ -69,13 +60,15 @@ The ref becomes a reusable-workflow reference,
 that as a git ref, so a **short SHA is not valid**: the workflow fails to load
 and the run ends with `conclusion: failure` and *zero jobs*, with no annotation
 saying why. A full SHA, a branch, or a tag all work — and a short SHA "works"
-in `build.sh` (git resolves it), which is exactly how the two get confused.
+when git resolves it, which is exactly how the two get confused.
 
 ```
+TOOLCHAIN=$(python3 hack/fleet.py toolchain manifests/konflux-ci/repos.yaml \
+  | sed -n 's/^toolchain: //p')
 SHA=$(git -C "$FULLSEND_SRC" rev-parse d11de3ea0dde)   # full 40 chars
 FULL=~/Projects/konflux-ci-dotfullsend/manifests/conforma/repos.yaml
-/tmp/bin/shimprobe     "$SHA" v0.57.1 > /tmp/fullsend.yaml
-/tmp/bin/scaffoldprobe .github/workflows/prioritize.yml "$SHA" v0.57.1 > /tmp/prioritize.yml
+"$TOOLCHAIN/shimprobe"     "$SHA" v0.57.1 > /tmp/fullsend.yaml
+"$TOOLCHAIN/scaffoldprobe" .github/workflows/prioritize.yml "$SHA" v0.57.1 > /tmp/prioritize.yml
 ```
 
 `emit` refuses an abbreviated SHA rather than rendering it, so the mistake

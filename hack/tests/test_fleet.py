@@ -272,13 +272,18 @@ class ApplyGuardTests(unittest.TestCase):
             self.assertNotIn("--direct", command)
             self.assertIn("install", command)
 
-    def test_a_probe_build_for_another_pin_is_refused(self):
-        verdict = fleet.judge_probe("abc", "def")
-        self.assertEqual(verdict.exit_status, 1)
-        self.assertIn("hack/probes/build.sh", verdict.text)
-
-    def test_a_matching_probe_build_is_allowed(self):
-        self.assertEqual(fleet.judge_probe("abc", "abc").exit_status, 0)
+    def test_probes_that_record_another_revision_are_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.chmod(root, 0o700)
+            with open(os.path.join(root, "probes"), "w") as handle:
+                handle.write("binary\n")
+            with open(
+                os.path.join(root, "fullsend-source-revision"), "w"
+            ) as handle:
+                handle.write("abc\n")
+            with self.assertRaises(fleet.ToolchainError):
+                fleet.require_probes(root, "def")
+            self.assertEqual(fleet.require_probes(root, "abc"), None)
 
 class Result:
     def __init__(self, code=0, out="", err=""):
@@ -295,7 +300,6 @@ class LocalFixture(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.saved = (
             fleet.BUILD_ROOT,
-            fleet.TMP_PROBE_RECORD,
             fleet.ROOT,
             fleet.HACK,
             os.environ.get("FULLSEND_SRC"),
@@ -305,13 +309,12 @@ class LocalFixture(unittest.TestCase):
             fleet.kept_drift,
         )
         self.addCleanup(self.restore)
+        os.environ.pop("GITHUB_ENV", None)
+        os.environ.pop("GITHUB_OUTPUT", None)
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
         os.makedirs(fleet.BUILD_ROOT, mode=0o700)
+        fleet.find_tool = lambda name: f"/usr/bin/{name}"
         self.prebuild("v0.57.1", "abc")
-        self.probe = os.path.join(self.tmp.name, "probe-revision")
-        with open(self.probe, "w", encoding="utf-8") as handle:
-            handle.write("abc\n")
-        fleet.TMP_PROBE_RECORD = self.probe
         fleet.ROOT = self.tmp.name
         self.repo_manifest = os.path.join(
             self.tmp.name, "manifests", "konflux-ci", "repos.yaml"
@@ -322,9 +325,9 @@ class LocalFixture(unittest.TestCase):
             handle.write(self.repo_text)
 
     def prebuild(self, pin, revision):
-        destination = os.path.join(fleet.BUILD_ROOT, fleet.build_key(pin))
+        destination = os.path.join(fleet.BUILD_ROOT, fleet.cache_key(pin))
         os.makedirs(destination, mode=0o700, exist_ok=True)
-        for name in ("fullsend", "validate-manifest"):
+        for name in ("fullsend", "validate-manifest", "probes"):
             with open(os.path.join(destination, name), "w", encoding="utf-8"):
                 pass
         source = os.path.join(destination, "source")
@@ -350,7 +353,6 @@ class LocalFixture(unittest.TestCase):
     def restore(self):
         (
             fleet.BUILD_ROOT,
-            fleet.TMP_PROBE_RECORD,
             fleet.ROOT,
             fleet.HACK,
             fullsend_src,
@@ -441,7 +443,7 @@ class BuildCacheTests(LocalFixture):
         os.chmod(bad, 0o777)
         fleet.BUILD_ROOT = bad
         with self.assertRaises(fleet.CannotRun):
-            fleet.ensure_build(
+            fleet.ensure(
                 "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
@@ -450,66 +452,89 @@ class BuildCacheTests(LocalFixture):
         os.makedirs(fleet.BUILD_ROOT, mode=0o700)
         target = os.path.join(self.tmp.name, "target")
         os.makedirs(target)
-        os.symlink(target, os.path.join(fleet.BUILD_ROOT, fleet.build_key("v0.57.1")))
+        os.symlink(target, os.path.join(fleet.BUILD_ROOT, fleet.cache_key("v0.57.1")))
         with self.assertRaises(fleet.CannotRun):
-            fleet.ensure_build(
+            fleet.ensure(
                 "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
     def test_a_missing_source_checkout_triggers_a_rebuild_with_it(self):
         destination = os.path.join(
-            fleet.BUILD_ROOT, fleet.build_key("v0.57.1")
+            fleet.BUILD_ROOT, fleet.cache_key("v0.57.1")
         )
         shutil.rmtree(os.path.join(destination, "source"))
         calls = []
 
         def run(command, **kwargs):
             calls.append(list(command))
-            os.makedirs(os.path.join(destination, "source"), mode=0o700)
-            for name in ("fullsend", "validate-manifest"):
-                with open(os.path.join(destination, name), "w"):
+            if command[0] == "curl":
+                with open(command[command.index("-o") + 1], "w"):
                     pass
-            with open(
-                os.path.join(destination, "fullsend-source-revision"), "w"
-            ) as handle:
-                handle.write("abc\n")
+            elif command[0] == "tar":
+                staging = command[command.index("-C") + 1]
+                with open(os.path.join(staging, "fullsend"), "w") as handle:
+                    handle.write("cli\n")
+            elif command[0].endswith("build-fullsend.sh"):
+                staging = command[-2]
+                source = command[command.index("--source-checkout") + 1]
+                os.makedirs(os.path.join(source, "cmd"), mode=0o700)
+                with open(
+                    os.path.join(staging, "validate-manifest"), "w"
+                ) as handle:
+                    handle.write("validator\n")
+                with open(
+                    os.path.join(staging, "fullsend-source-revision"), "w"
+                ) as handle:
+                    handle.write("abc\n")
+                with open(
+                    os.path.join(staging, "fullsend-source-ref"), "w"
+                ) as handle:
+                    handle.write("v0.57.1\n")
+            elif command[0] == "go":
+                with open(command[command.index("-o") + 1], "w") as handle:
+                    handle.write("binary\n")
             return Result()
 
-        fleet.ensure_build("v0.57.1", "manifest.yaml", run=run, out=lambda *a: None)
-        self.assertIn("--source-checkout", calls[0])
-        self.assertIn(os.path.join(destination, "source"), calls[0])
-        self.assertIn("--ref", calls[0])
-        self.assertIn("v0.57.1", calls[0])
-        self.assertNotIn("--pin", calls[0])
+        fleet.ensure("v0.57.1", "manifest.yaml", run=run, out=lambda *a: None)
+        script = next(
+            call for call in calls if call[0].endswith("build-fullsend.sh")
+        )
+        self.assertIn("--source-checkout", script)
+        self.assertTrue(script[script.index("--source-checkout") + 1].endswith("/source"))
+        self.assertTrue(os.path.isdir(os.path.join(destination, "source")))
+        self.assertIn("--ref", script)
+        self.assertIn("--without-cli", script)
+        self.assertIn("v0.57.1", script)
+        self.assertNotIn("--pin", script)
 
-    def test_ensure_build_publishes_the_checkout_to_the_workflow(self):
+    def test_ensure_publishes_the_checkout_to_the_workflow(self):
         github_env = os.path.join(self.tmp.name, "github-env")
         with open(github_env, "w", encoding="utf-8"):
             pass
         os.environ["GITHUB_ENV"] = github_env
-        build = fleet.ensure_build(
+        build = fleet.ensure(
             "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
         )
         with open(github_env, encoding="utf-8") as handle:
             self.assertIn(f"FULLSEND_SRC={build.source}\n", handle.read())
 
-    def test_ensure_build_refuses_an_unwritable_workflow_environment(self):
+    def test_ensure_refuses_an_unwritable_workflow_environment(self):
         os.environ["GITHUB_ENV"] = self.tmp.name
         with self.assertRaises(fleet.CannotRun):
-            fleet.ensure_build(
+            fleet.ensure(
                 "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
-    def test_ensure_build_exports_the_pinned_checkout_for_managed_paths(self):
+    def test_ensure_exports_the_pinned_checkout_for_managed_paths(self):
         lines = []
-        build = fleet.ensure_build(
+        build = fleet.ensure(
             "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lines.append
         )
         self.assertEqual(os.environ.get("FULLSEND_SRC"), build.source)
         self.assertEqual(build.source, os.path.join(build.destination, "source"))
         self.assertIn(f"pinned checkout: {build.source}", lines)
 
-    def test_the_build_key_tracks_the_local_validator_source(self):
+    def test_the_cache_key_tracks_the_local_validator_source(self):
         root = os.path.join(self.tmp.name, "hack")
         os.makedirs(os.path.join(root, "manifest-validator"))
         with open(os.path.join(root, "build-fullsend.sh"), "w") as handle:
@@ -523,24 +548,28 @@ class BuildCacheTests(LocalFixture):
         self.assertNotEqual(first, fleet.build_inputs_digest(root))
 
 
-class ProbeRecordTests(LocalFixture):
-    def test_an_empty_record_is_refused(self):
-        with open(self.probe, "w", encoding="utf-8") as handle:
-            handle.write("\n")
-        with self.assertRaises(fleet.CannotRun):
-            fleet.probe_revision()
-
-    def test_the_local_probe_record_wins_over_the_tmp_one(self):
-        local = os.path.join(self.tmp.name, "probes")
-        os.makedirs(local)
-        with open(os.path.join(local, "renderprobe"), "w") as handle:
-            handle.write("")
-        with open(
-            os.path.join(local, "fullsend-source-revision"), "w"
-        ) as handle:
-            handle.write("local\n")
-        fleet.HACK = self.tmp.name
-        self.assertEqual(fleet.probe_revision(), "local")
+class ToolchainEntryTests(LocalFixture):
+    def test_toolchain_reports_and_exports_its_paths(self):
+        output = os.path.join(self.tmp.name, "github-output")
+        with open(output, "w", encoding="utf-8"):
+            pass
+        os.environ["GITHUB_OUTPUT"] = output
+        lines = []
+        code = fleet.cmd_toolchain(
+            self.repo_manifest, run=self.run_fake([]), out=lines.append
+        )
+        self.assertEqual(code, 0)
+        destination = os.path.join(
+            fleet.BUILD_ROOT, fleet.cache_key("v0.57.1")
+        )
+        self.assertIn(f"toolchain: {destination}", lines)
+        self.assertIn("ref: v0.57.1", lines)
+        self.assertIn("commit: abc", lines)
+        with open(output, encoding="utf-8") as handle:
+            exported = handle.read()
+        self.assertIn(f"destination={destination}\n", exported)
+        self.assertIn("ref=v0.57.1\n", exported)
+        self.assertIn("commit=abc\n", exported)
 
 
 class EntryTests(LocalFixture):
@@ -1030,11 +1059,11 @@ class ConvergeTests(LocalFixture):
             encoding="utf-8",
         ) as handle:
             handle.write("abc\n")
-        fleet.keep_drift.require_probes = lambda manifest: probe_dir
+        fleet.keep_drift.require_probes = lambda manifest, **kwargs: probe_dir
         original = fleet.keep_drift.require_targets
         self.addCleanup(setattr, fleet.keep_drift, "require_targets", original)
         fleet.keep_drift.require_targets = (
-            lambda manifest, repo, checkout, run, out: None
+            lambda manifest, repo, checkout, run, out, **kwargs: None
         )
         original = fleet.keep_drift.require_checkout
         self.addCleanup(setattr, fleet.keep_drift, "require_checkout", original)
@@ -1043,7 +1072,7 @@ class ConvergeTests(LocalFixture):
             fleet.DECISION_CLOSE, "nothing-to-deliver"
         )
 
-        def drift(manifest, repo, checkout, run=..., out=...):
+        def drift(manifest, repo, checkout, run=..., out=..., **kwargs):
             calls.append("decision")
             return decision
 
@@ -1221,7 +1250,7 @@ class ConvergeTests(LocalFixture):
         self.assertLess(rewritten, decision)
         agent_call = calls[agent]
         expected = os.path.join(
-            fleet.BUILD_ROOT, fleet.build_key("v0.57.1"), "fullsend"
+            fleet.BUILD_ROOT, fleet.cache_key("v0.57.1"), "fullsend"
         )
         self.assertEqual(agent_call[0], expected)
         self.assertEqual(calls[dry_run][0], expected)
@@ -1849,7 +1878,7 @@ class KeptDriftTests(unittest.TestCase):
         module.assert_called_once()
 
 
-class FixupTests(unittest.TestCase):
+class FixupTests(LocalFixture):
     def manifest_file(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

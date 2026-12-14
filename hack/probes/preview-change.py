@@ -10,10 +10,9 @@ poller is planned from the rendered config: it is rendered while
 `tracker.jira.poll.enabled` is true, removed when the file carries the
 `# fullsend-component: jira-poll` marker, and left alone otherwise.
 
-The probes must be built by `hack/probes/build.sh` for the release being
-previewed. The build records its commit beside the wrappers, and the preview
-refuses to run when the requested ref names a different commit or the record
-is absent.
+The probes come from the pinned toolchain `hack/fleet.py` caches for the
+manifest's ref, beside the verified CLI built from that same commit. The
+preview refuses to run when the record beside the probes names another commit.
 
     preview-change.py <manifest> <owner/repo> [--keep-runner] [--keep-events]
                       [--write DIR]
@@ -59,6 +58,7 @@ SUBCOMMANDS = {
     "pollprobe": "poll",
 }
 sys.path.insert(0, os.path.dirname(PROBES))
+import fleet  # noqa: E402
 import fullsend_ownership  # noqa: E402
 
 CONFIG_PATH = fullsend_ownership.CONFIG_PATH
@@ -106,25 +106,18 @@ def fetch(repo: str, path: str, ref: str) -> str | None:
         raise SystemExit(f"reading {repo}/{path}: {exc}") from None
 
 
-def probe_bin(name: str) -> str:
-    """Wrappers are written to /tmp/bin by build.sh; fall back to this directory."""
-    local = os.path.join(PROBES, name)
-    return local if os.path.exists(local) else os.path.join("/tmp/bin", name)
-
-
 def probe_command(name: str, args: list[str]) -> list[str]:
-    """The command for a probe, direct when a verified binary is set."""
-    if PROBE_BINARY is not None:
-        return [PROBE_BINARY, SUBCOMMANDS[name], *args]
-    return [probe_bin(name), *args]
+    """The command for a probe in the pinned toolchain."""
+    if PROBE_BINARY is None:
+        raise SystemExit("the pinned toolchain carries no verified probes")
+    return [PROBE_BINARY, SUBCOMMANDS[name], *args]
 
 
 def built_revision() -> str | None:
-    """The release commit recorded beside the probe binary or wrappers, if any."""
-    directory = (
-        os.path.dirname(PROBE_BINARY) if PROBE_BINARY is not None else os.path.dirname(probe_bin("renderprobe"))
-    )
-    path = os.path.join(directory, "fullsend-source-revision")
+    """The release commit recorded beside the probe binary, if any."""
+    if PROBE_BINARY is None:
+        return None
+    path = os.path.join(os.path.dirname(PROBE_BINARY), "fullsend-source-revision")
     try:
         with open(path, encoding="utf-8") as fh:
             return fh.read().strip() or None
@@ -153,16 +146,10 @@ def require_probe_revision(ref: str) -> None:
     """Refuse to preview with probes built from a different release."""
     built = built_revision()
     if built is None:
-        raise SystemExit(
-            "cannot tell which release the probes were built from; "
-            f"rerun hack/probes/build.sh {ref}"
-        )
+        raise SystemExit(f"the probes record no release revision for {ref}")
     wanted = resolve_ref(ref)
     if built.lower() != wanted:
-        raise SystemExit(
-            f"probes were built from {built}, not {wanted}; "
-            f"rerun hack/probes/build.sh {ref}"
-        )
+        raise SystemExit(f"the probes record {built}, not {wanted}")
 
 
 def run(cmd: list[str]) -> str:
@@ -358,7 +345,7 @@ def keep_events(rendered: str, current: str | None, keep: bool) -> str:
 
 
 def main() -> int:
-    global tok
+    global tok, PROBE_BINARY
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest")
     parser.add_argument("repo")
@@ -370,18 +357,21 @@ def main() -> int:
     args = parser.parse_args()
 
     tok = token()
-    ref, tag = args.ref, args.tag
-    if not ref or not tag:
-        doc = yaml.safe_load(open(args.manifest)) or {}
-        tag = tag or (doc.get("github") or {}).get("fullsend_ref")
-        ref = ref or subprocess.run(
-            ["git", "ls-remote", "https://github.com/fullsend-ai/fullsend", f"refs/tags/{tag}^{{}}"],
-            capture_output=True, text=True,
-        ).stdout.split()[0]
-
-    require_probe_revision(ref or tag)
+    doc = yaml.safe_load(open(args.manifest)) or {}
+    tag = args.tag or (doc.get("github") or {}).get("fullsend_ref")
+    if not tag:
+        raise SystemExit(f"{args.manifest} names no github.fullsend_ref")
     try:
-        managed = fullsend_ownership.managed_paths(ref or tag)
+        build = fleet.ensure(tag, args.manifest)
+    except fleet.CannotRun as exc:
+        raise SystemExit(str(exc)) from None
+    PROBE_BINARY = build.probes
+    ref = build.revision
+    if args.ref:
+        ref = resolve_ref(args.ref)
+        require_probe_revision(ref)
+    try:
+        managed = fullsend_ownership.managed_paths(ref)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     rendered_config = probe("render", args.manifest, args.repo, ref, tag)

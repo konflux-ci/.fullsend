@@ -6,8 +6,8 @@ runs: `check_fleet_pin.py`, `check-manifest-overlap.sh`,
 `check_expected_drift.py`, `validate-manifest`, `check_status.py`,
 `plan_apply.py` and `drift_report.py`. The driver resolves the inputs those
 tools need (the selected ref's commit, the agents SHA, the sandbox image),
-sequences them, and enforces its own guardrails: the ref, the private build
-cache, the dirty manifest and the probe build. The `judge_*` functions take
+sequences them, and enforces its own guardrails: the ref, the private
+toolchain cache, and the dirty manifest. The `judge_*` functions take
 already-read inputs and return a verdict and an exit status without doing
 I/O; the `cmd_*` functions do the reading, git and subprocess work and print.
 
@@ -37,6 +37,7 @@ import glob
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -74,7 +75,6 @@ def _default_build_root():
 
 
 BUILD_ROOT = _default_build_root()
-TMP_PROBE_RECORD = "/tmp/bin/fullsend-source-revision"
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
 KEEP_DRIFT = os.path.join(HACK, "probes", "keep-drift.sh")
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
@@ -107,11 +107,46 @@ DECISION_OPEN = "leave-open"
 
 
 class Build(NamedTuple):
-    """The pinned build: its binaries, the release commit, and its checkout."""
+    """One ref's cached toolchain: its programs, commit, and checkout."""
 
     destination: str
     revision: str
     source: str
+    fullsend: str
+    validator: str
+    probes: str
+
+
+class ToolchainError(CannotRun):
+    """A toolchain step failed; nothing was published to the cache."""
+
+
+class ToolMissing(ToolchainError):
+    """A program the toolchain needs is not on PATH."""
+
+
+class AssetMissing(ToolchainError):
+    """The release does not carry an asset the toolchain needs."""
+
+
+class SignatureInvalid(ToolchainError):
+    """The release's checksums do not verify against their signature."""
+
+
+class ChecksumMismatch(ToolchainError):
+    """The release archive does not match the signed checksums."""
+
+
+class CertificateIdentityMismatch(ToolchainError):
+    """The signature was made by something other than the release workflow."""
+
+
+class ProbeBuildFailed(ToolchainError):
+    """The probes would not compile against the release checkout."""
+
+
+class NetworkFailure(ToolchainError):
+    """The release could not be downloaded."""
 
 
 def _clean(problems):
@@ -228,17 +263,6 @@ def install_commands(fullsend, manifest, repo=None):
     return dry_run, install
 
 
-def judge_probe(pin_revision, recorded_revision):
-    """Refuse a checkout whose visible probe build is from another release."""
-    if recorded_revision is not None and recorded_revision != pin_revision:
-        return Verdict(
-            f"refusing: probes were built from {recorded_revision}, not the pin's "
-            f"{pin_revision}; rerun hack/probes/build.sh <pin>",
-            EXIT_FAIL,
-        )
-    return Verdict("", EXIT_PASS)
-
-
 def all_manifests():
     """Every manifest the pull-request gate checks in this repository."""
     return sorted(
@@ -255,20 +279,61 @@ def read_text(path):
         raise CannotRun(f"cannot read {path}: {exc}") from exc
 
 
+find_tool = shutil.which
+RELEASE_BASE = "https://github.com/fullsend-ai/fullsend/releases/download"
+RELEASE_ISSUER = "https://token.actions.githubusercontent.com"
+RELEASE_IDENTITY = (
+    "https://github.com/fullsend-ai/fullsend/.github/workflows/"
+    "release.yml@refs/tags/{ref}"
+)
+TOOLCHAIN_TOOLS = ("go", "cosign")
+PROBE_WRAPPERS = {
+    "renderprobe": "render",
+    "shimprobe": "shim",
+    "scaffoldprobe": "scaffold",
+    "templateprobe": "template",
+    "pollprobe": "poll",
+}
+PROBE_GENERATED = frozenset(
+    [
+        "fullsend",
+        "validate-manifest",
+        "probes",
+        "fullsend-source-ref",
+        "fullsend-source-revision",
+        *PROBE_WRAPPERS,
+    ]
+)
+
+
 def run_command(command, **kwargs):
-    return subprocess.run(command, capture_output=True, text=True, **kwargs)
+    try:
+        return subprocess.run(command, capture_output=True, text=True, **kwargs)
+    except FileNotFoundError as exc:
+        raise ToolMissing(
+            f"{command[0]} is not on PATH; install it (see "
+            "skills/fullsend-fleet/SKILL.md)"
+        ) from exc
 
 
 def git(run, *args):
     return run(["git", "-C", ROOT, *args])
 
 
-def build_inputs_digest(root=HACK):
+def architecture():
+    """The release asset's architecture name for this machine."""
+    machine = platform.machine().lower()
+    return {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
+
+
+def build_inputs_digest(root=None):
     """A digest of the local sources the pinned build compiles."""
+    root = HACK if root is None else root
     digest = hashlib.sha256()
     inputs = [
         os.path.join(root, "build-fullsend.sh"),
         os.path.join(root, "manifest-validator"),
+        os.path.join(root, "probes"),
     ]
     try:
         for path in inputs:
@@ -277,8 +342,12 @@ def build_inputs_digest(root=HACK):
             else:
                 files = []
                 for dirpath, dirnames, filenames in os.walk(path):
-                    dirnames.sort()
+                    dirnames[:] = sorted(
+                        name for name in dirnames if name != "__pycache__"
+                    )
                     for name in sorted(filenames):
+                        if name in PROBE_GENERATED or name.endswith(".pyc"):
+                            continue
                         files.append(os.path.join(dirpath, name))
             for file in files:
                 digest.update(os.path.relpath(file, root).encode() + b"\0")
@@ -290,8 +359,9 @@ def build_inputs_digest(root=HACK):
     return digest.hexdigest()[:16]
 
 
-def build_key(ref):
-    return f"{ref}-{build_inputs_digest()}"
+def cache_key(ref):
+    """One ref, one architecture, one digest of the local build sources."""
+    return f"{ref}-{architecture()}-{build_inputs_digest()}"
 
 
 def _require_private(path, directory):
@@ -331,90 +401,227 @@ def export_fullsend_src(source):
         raise CannotRun(f"cannot export FULLSEND_SRC to {github_env}: {exc}") from exc
 
 
-def ensure_build(ref, manifest, run=run_command, out=print):
-    """Build the CLI once from `ref`, in a private cache keyed by its sources.
+def export_github_output(values):
+    """Publish step outputs when the driver runs as a workflow step."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            for name, value in values.items():
+                handle.write(f"{name}={value}\n")
+    except OSError as exc:
+        raise CannotRun(f"cannot write {path}: {exc}") from exc
 
-    The fetched release checkout is kept beside the binaries and exported as
-    `FULLSEND_SRC`, so a managed-path lookup reads the release the CLI was
-    built from. When the driver runs as a script in a workflow, the path is
-    also written to `$GITHUB_ENV` for the steps that follow. A caller that
-    already holds the managed set should pass it in and skip that lookup.
+
+def release_assets(ref):
+    """The archive, its checksums, and the checksums' signature bundle."""
+    version = ref[1:] if ref.startswith("v") else ref
+    return (
+        f"fullsend_{version}_linux_{architecture()}.tar.gz",
+        "checksums.txt",
+        "checksums.txt.sigstore.json",
+    )
+
+
+def require_tools(names=TOOLCHAIN_TOOLS):
+    for name in names:
+        if not find_tool(name):
+            raise ToolMissing(
+                f"{name} is required for the pinned toolchain but is not on "
+                "PATH; install it (see skills/fullsend-fleet/SKILL.md)"
+            )
+
+
+def _download(run, ref, asset, destination):
+    url = f"{RELEASE_BASE}/{ref}/{asset}"
+    result = run(["curl", "-sS", "-fL", "-o", destination, url])
+    if result.returncode == EXIT_PASS:
+        return
+    detail = (result.stderr or result.stdout or "").strip()[-400:]
+    if "404" in detail:
+        raise AssetMissing(f"release asset missing for {ref}: {asset}")
+    raise NetworkFailure(f"network failure downloading {url}: {detail}")
+
+
+def _verify_checksums(run, ref, staging):
+    """The checksums must be signed by this ref's release workflow."""
+    checksums = os.path.join(staging, "checksums.txt")
+    result = run(
+        [
+            "cosign",
+            "verify-blob",
+            checksums,
+            "--bundle",
+            os.path.join(staging, "checksums.txt.sigstore.json"),
+            "--certificate-oidc-issuer",
+            RELEASE_ISSUER,
+            "--certificate-identity",
+            RELEASE_IDENTITY.format(ref=ref),
+        ]
+    )
+    if result.returncode == EXIT_PASS:
+        return
+    detail = (result.stderr or result.stdout or "").strip()[-400:]
+    if "identit" in detail.lower():
+        raise CertificateIdentityMismatch(
+            f"the {ref} checksums certificate identity is not the release "
+            f"workflow: {detail}"
+        )
+    raise SignatureInvalid(f"the {ref} checksums signature is invalid: {detail}")
+
+
+def _unpack(run, ref, staging, archive):
+    """Match the archive to the signed checksums, then extract the CLI."""
+    result = run(
+        ["sha256sum", "-c", "--ignore-missing", "checksums.txt"], cwd=staging
+    )
+    if result.returncode != EXIT_PASS:
+        detail = (result.stderr or result.stdout or "").strip()[-400:]
+        raise ChecksumMismatch(
+            f"{archive} does not match the signed {ref} checksums: {detail}"
+        )
+    result = run(
+        ["tar", "-xzf", os.path.join(staging, archive), "-C", staging, "fullsend"]
+    )
+    if result.returncode != EXIT_PASS:
+        detail = (result.stderr or result.stdout or "").strip()[-400:]
+        raise ToolchainError(f"cannot extract {archive} for {ref}: {detail}")
+    os.chmod(os.path.join(staging, "fullsend"), 0o755)
+
+
+def _build_probes(run, staging, source, revision):
+    target = os.path.join(source, "cmd", "probes")
+    os.makedirs(target, exist_ok=True)
+    shutil.copyfile(
+        os.path.join(HACK, "probes", "main.go"), os.path.join(target, "main.go")
+    )
+    result = run(
+        ["go", "build", "-o", os.path.join(staging, "probes"), "./cmd/probes"],
+        cwd=source,
+    )
+    if result.returncode != EXIT_PASS:
+        detail = (result.stderr or result.stdout or "").strip()[-400:]
+        raise ProbeBuildFailed(
+            f"probes would not build from {revision}: {detail}"
+        )
+    for name, subcommand in PROBE_WRAPPERS.items():
+        path = os.path.join(staging, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                '#!/bin/sh\nexec "$(dirname "$0")/probes" '
+                f'{subcommand} "$@"\n'
+            )
+        os.chmod(path, 0o755)
+
+
+def require_probes(destination, revision):
+    """The probes beside the CLI must record the CLI's own revision."""
+    probes = os.path.join(destination, "probes")
+    if not os.path.exists(probes):
+        raise ToolchainError(f"the toolchain at {destination} has no probes")
+    record = os.path.join(destination, "fullsend-source-revision")
+    recorded = read_text(record).strip()
+    if recorded != revision:
+        raise ToolchainError(
+            f"the probes at {destination} record {recorded!r}, not {revision}"
+        )
+
+
+def _toolchain_complete(destination):
+    source = os.path.join(destination, "source")
+    if not os.path.isdir(source):
+        return False
+    return all(
+        os.path.isfile(os.path.join(destination, name))
+        for name in ("fullsend", "validate-manifest", "probes")
+    )
+
+
+def _open_toolchain(destination, out=print):
+    source = os.path.join(destination, "source")
+    paths = {}
+    for name in ("fullsend", "validate-manifest", "probes"):
+        path = os.path.join(destination, name)
+        _require_private(path, directory=False)
+        paths[name] = path
+    _require_private(source, directory=True)
+    revision = read_text(os.path.join(destination, "fullsend-source-revision")).strip()
+    if not revision:
+        raise CannotRun(f"the toolchain at {destination} records no revision")
+    require_probes(destination, revision)
+    export_fullsend_src(source)
+    out(f"toolchain from {revision}")
+    out(f"pinned checkout: {source}")
+    return Build(
+        destination,
+        revision,
+        source,
+        paths["fullsend"],
+        paths["validate-manifest"],
+        paths["probes"],
+    )
+
+
+def ensure(ref, manifest, run=run_command, out=print):
+    """Produce one ref's whole toolchain, or publish nothing.
+
+    The CLI is downloaded from the release and runs only after its checksums
+    verify against the release workflow's signature — the recipe
+    RedHatInsights/hcc-fullsend uses in
+    `.github/actions/install-fullsend-cli/action.yml`. The validator and the
+    probes build from the checkout at that same release commit. Everything is
+    written to a temporary directory and moved into the cache only when every
+    step succeeded, so a failure cannot leave a half-toolchain a later run
+    would trust.
     """
     private_directory(BUILD_ROOT)
-    destination = os.path.join(BUILD_ROOT, build_key(ref))
-    private_directory(destination)
-    source = os.path.join(destination, "source")
-    artifacts = [
-        os.path.join(destination, "fullsend"),
-        os.path.join(destination, "validate-manifest"),
-        os.path.join(destination, "fullsend-source-revision"),
-    ]
-    current = all(os.path.exists(path) for path in artifacts)
-    if not current or not os.path.isdir(source):
-        shutil.rmtree(destination)
-        private_directory(destination)
-        out(f"building the CLI once from the ref: {ref}")
-        build = os.path.join(HACK, "build-fullsend.sh")
+    destination = os.path.join(BUILD_ROOT, cache_key(ref))
+    if os.path.lexists(destination):
+        _require_private(destination, directory=True)
+        if _toolchain_complete(destination):
+            return _open_toolchain(destination, out)
+    require_tools()
+    staging = tempfile.mkdtemp(prefix=".build-", dir=BUILD_ROOT)
+    try:
+        out(f"preparing the pinned toolchain from {ref}")
+        archive, checksums, bundle = release_assets(ref)
+        for asset in (archive, checksums, bundle):
+            _download(run, ref, asset, os.path.join(staging, asset))
+        _verify_checksums(run, ref, staging)
+        _unpack(run, ref, staging, archive)
+        source = os.path.join(staging, "source")
         result = run(
             [
-                build,
+                os.path.join(HACK, "build-fullsend.sh"),
                 "--ref",
                 ref,
+                "--without-cli",
                 "--source-checkout",
                 source,
-                destination,
+                staging,
                 manifest,
             ]
         )
         if result.returncode != EXIT_PASS:
-            raise CannotRun(
-                f"hack/build-fullsend.sh --ref {ref} failed: "
-                + (result.stderr or "").strip()[-400:]
+            detail = (result.stderr or result.stdout or "").strip()[-400:]
+            raise ToolchainError(
+                f"hack/build-fullsend.sh --ref {ref} failed: {detail}"
             )
-    for path in artifacts:
-        _require_private(path, directory=False)
-    try:
-        _require_private(source, directory=True)
-    except OSError as exc:
-        raise CannotRun(f"cannot inspect {source}: {exc}") from exc
-    revision = read_text(artifacts[-1]).strip()
-    if not revision:
-        raise CannotRun(f"the build at {destination} records no revision")
-    export_fullsend_src(source)
-    out(f"CLI built from {revision}")
-    out(f"pinned checkout: {source}")
-    return Build(destination, revision, source)
-
-
-def probe_record():
-    """The record beside the probe binary a standalone command would run."""
-    local = os.path.join(HACK, "probes", "renderprobe")
-    if os.path.exists(local):
-        return os.path.join(HACK, "probes", "fullsend-source-revision")
-    return TMP_PROBE_RECORD
-
-
-def probe_revision(record=None):
-    path = record or probe_record()
-    if not os.path.exists(path):
-        if record is not None:
-            raise CannotRun(
-                f"{path} is missing; rebuild the probes for the pinned release"
-            )
-        return None
-    revision = read_text(path).strip()
-    if not revision:
-        raise CannotRun(
-            f"{path} records no revision; rerun hack/probes/build.sh <ref>"
-        )
-    return revision
-
-
-def probe_guard(revision, out=print, record=None):
-    verdict = judge_probe(revision, probe_revision(record))
-    if verdict.text:
-        out(verdict.text)
-    return verdict.exit_status
+        os.chmod(source, 0o700)
+        revision = read_text(
+            os.path.join(staging, "fullsend-source-revision")
+        ).strip()
+        _build_probes(run, staging, source, revision)
+        require_probes(staging, revision)
+        os.chmod(staging, 0o700)
+        if os.path.lexists(destination):
+            shutil.rmtree(destination)
+        os.rename(staging, destination)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return _open_toolchain(destination, out)
 
 
 def operator_token(run=run_command):
@@ -427,7 +634,7 @@ def operator_token(run=run_command):
         result = run(["gh", "auth", "token"])
         if result.returncode == EXIT_PASS and result.stdout.strip():
             return result.stdout.strip()
-    except OSError:
+    except (OSError, ToolMissing):
         pass
     result = run(
         ["git", "credential", "fill"],
@@ -589,14 +796,12 @@ def read_git_revision(revision, run):
 
 
 def status_payload(manifest, run, out=print, token=None):
-    """The pinned CLI's `repos status --json`; None when the probe guard stops."""
-    build = ensure_build(read_manifest_ref(manifest), manifest, run, out)
-    if probe_guard(build.revision, out):
-        return None
+    """The pinned CLI's `repos status --json`."""
+    build = ensure(read_manifest_ref(manifest), manifest, run, out)
     env = dict(os.environ, GH_TOKEN=token) if token else None
     result = run(
         [
-            os.path.join(build.destination, "fullsend"),
+            build.fullsend,
             "repos",
             "status",
             "--json",
@@ -621,8 +826,6 @@ def live_status(manifest, run, operator, out):
     except (CannotRun, ValueError) as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK, None
-    if payload is None:
-        return EXIT_FAIL, None
     return EXIT_PASS, payload
 
 
@@ -643,9 +846,7 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
         return agreement.exit_status
     build_path = paths[0]
     ref = check_fleet_pin.manifest_ref(texts[build_path])
-    build = ensure_build(ref, build_path, run, out)
-    if probe_guard(build.revision, out):
-        return EXIT_FAIL
+    build = ensure(ref, build_path, run, out)
     named_texts = {path: texts[os.path.realpath(path)] for path in named}
     expected = {}
     policies = {}
@@ -657,7 +858,7 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
             policies[path] = read_text(policy)
     checks = []
     for path in named:
-        result = run([os.path.join(build.destination, "validate-manifest"), path])
+        result = run([build.validator, path])
         output = result.stdout + result.stderr
         checks.append((f"validate-manifest {path}", result.returncode, output))
     overlap = run([os.path.join(HACK, "check-manifest-overlap.sh"), *paths])
@@ -851,7 +1052,7 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         return EXIT_CANNOT_CHECK
     try:
         tag = read_manifest_ref(manifest)
-        build = ensure_build(tag, manifest, run, out)
+        build = ensure(tag, manifest, run, out)
         image = resolve_sandbox_image(build.source)
         pairs = harnesses_with_base(checkout)
         agents_sha = resolve_agents_sha(tag, run) if pairs else None
@@ -863,7 +1064,7 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
     for agent, _ in pairs:
         result = run(
             [
-                os.path.join(build.destination, "fullsend"),
+                build.fullsend,
                 "agent",
                 "update",
                 agent,
@@ -1212,7 +1413,7 @@ def cmd_bump_review(
         range_tags = tags_in_range(
             parse_remote_tags(tags_result.stdout), from_pin, to_pin
         )
-        build = ensure_build(to_pin, head_manifest, run, lambda *a: None)
+        build = ensure(to_pin, head_manifest, run, lambda *a: None)
         to_commit = resolve_tag(to_pin, run)
         if build.revision == to_commit:
             staleness = f"fresh (built from {build.revision})"
@@ -1230,7 +1431,7 @@ def cmd_bump_review(
             for name, path in manifests:
                 result = run(
                     [
-                        os.path.join(build.destination, "fullsend"),
+                        build.fullsend,
                         "repos",
                         "install",
                         "--dry-run",
@@ -1313,11 +1514,11 @@ def kept_drift_ready():
     return os.path.isfile(KEEP_DRIFT)
 
 
-def kept_drift(manifest, repo, checkout, run=run_command, out=print):
+def kept_drift(manifest, repo, checkout, run=run_command, out=print, probes=None):
     """The kept-drift decision for one repository, from `hack/keep_drift.py`."""
     try:
         value, reason = keep_drift.keep_drift(
-            manifest, repo, checkout, run=run, out=out
+            manifest, repo, checkout, run=run, out=out, probes=probes
         )
     except keep_drift.CannotKeep as exc:
         raise CannotRun(str(exc)) from exc
@@ -1358,9 +1559,11 @@ def cmd_converge(
         out(f"converge: repo={repo} decision=leave-open reason=manifest-refused")
         return verdict.exit_status
     try:
-        ensure_build(read_manifest_ref(manifest), manifest, run, out)
-        probe_directory = keep_drift.require_probes(manifest)
-        keep_drift.require_targets(manifest, repo, checkout, run, out)
+        build = ensure(read_manifest_ref(manifest), manifest, run, out)
+        keep_drift.require_probes(manifest, probes=build.destination)
+        keep_drift.require_targets(
+            manifest, repo, checkout, run, out, probes=build.destination
+        )
     except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
         out(f"problem: {exc}")
         out(f"converge: repo={repo} decision=leave-open reason=renderer-missing")
@@ -1374,9 +1577,6 @@ def cmd_converge(
             dry_run_only=dry_run,
             announce_pins=False,
             repo=repo,
-            probe_record=os.path.join(
-                probe_directory, "fullsend-source-revision"
-            ),
         )
     except CannotRun as exc:
         out(f"problem: {exc}")
@@ -1398,7 +1598,10 @@ def cmd_converge(
         out(f"converge: repo={repo} decision=leave-open reason=pins-failed")
         return EXIT_CANNOT_CHECK
     try:
-        decision = kept_drift(manifest, repo, checkout, run=run, out=out)
+        build = ensure(read_manifest_ref(manifest), manifest, run, out)
+        decision = kept_drift(
+            manifest, repo, checkout, run=run, out=out, probes=build.destination
+        )
     except CannotRun as exc:
         out(f"problem: {exc}")
         out(f"converge: repo={repo} decision=leave-open reason=decision-failed")
@@ -1429,7 +1632,6 @@ def cmd_apply(
     dry_run_only=False,
     announce_pins=True,
     repo=None,
-    probe_record=None,
 ):
     token = authenticate(run, operator, out)
     try:
@@ -1444,13 +1646,11 @@ def cmd_apply(
     try:
         absolute, _ = repo_relative(manifest)
         pin = read_manifest_ref(manifest)
-        build = ensure_build(pin, manifest, run, out)
+        build = ensure(pin, manifest, run, out)
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
-    if probe_guard(build.revision, out, probe_record):
-        return EXIT_FAIL
-    fullsend = os.path.join(build.destination, "fullsend")
+    fullsend = build.fullsend
     env = dict(os.environ, GH_TOKEN=token)
     dry_run, install = install_commands(fullsend, absolute, repo)
     result = run(dry_run, env=env)
@@ -1492,10 +1692,26 @@ def cmd_apply(
     return EXIT_PASS
 
 
+def cmd_toolchain(manifest, run=run_command, out=print):
+    """Produce one ref's toolchain and report where it landed."""
+    ref = read_manifest_ref(manifest)
+    build = ensure(ref, manifest, run, out)
+    out(f"toolchain: {build.destination}")
+    out(f"ref: {ref}")
+    out(f"commit: {build.revision}")
+    export_github_output(
+        {"destination": build.destination, "ref": ref, "commit": build.revision}
+    )
+    return EXIT_PASS
+
+
 def cmd_fixup(manifest, repo, checkout, run=run_command, out=print):
     """Apply one repository's shim policy and report the converge decision."""
     try:
-        decision = kept_drift(manifest, repo, checkout, run=run, out=out)
+        build = ensure(read_manifest_ref(manifest), manifest, run, out)
+        decision = kept_drift(
+            manifest, repo, checkout, run=run, out=out, probes=build.destination
+        )
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
@@ -1549,6 +1765,10 @@ def main(argv):
     pins.add_argument("manifest")
     pins.add_argument("repo")
     pins.add_argument("checkout")
+    toolchain = commands.add_parser(
+        "toolchain", help="download and verify the CLI, build the validator and probes"
+    )
+    toolchain.add_argument("manifest")
     fixup = commands.add_parser(
         "fixup", help="apply the shim policy and report the kept-drift verdict"
     )
@@ -1572,6 +1792,8 @@ def main(argv):
             return cmd_pins(args.manifest, args.repo, args.checkout)
         if args.command == "bump-review":
             return cmd_bump_review(args.from_ref, args.to_ref)
+        if args.command == "toolchain":
+            return cmd_toolchain(args.manifest)
         if args.command == "converge":
             return cmd_converge(
                 args.manifest,
