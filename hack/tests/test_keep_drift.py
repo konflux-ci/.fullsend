@@ -14,10 +14,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HACK)
 
+import fleet  # noqa: E402
 import keep_drift  # noqa: E402
 
 SHIM = ".github/workflows/fullsend.yaml"
@@ -723,6 +726,30 @@ class ProbeArtifactTests(unittest.TestCase):
             chosen = keep_drift._probe_install(fake, [incomplete, complete])
             self.assertEqual(chosen, complete)
             self.assertEqual(fake.PROBE_BINARY, os.path.join(complete, "probes"))
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_the_script_uses_the_pinned_toolchain_and_reports_a_verdict(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = os.path.join(root, "repos.yaml")
+            with open(manifest, "w", encoding="utf-8") as handle:
+                handle.write("github:\n    fullsend_ref: v0.57.1\n")
+            build = SimpleNamespace(destination=os.path.join(root, "toolchain"))
+            out = io.StringIO()
+            with mock.patch.object(
+                fleet, "ensure", return_value=build
+            ) as ensure, mock.patch.object(
+                keep_drift,
+                "keep_drift",
+                return_value=("close", "nothing-to-deliver"),
+            ) as decision, mock.patch("sys.stdout", out):
+                code = keep_drift.main([manifest, "konflux-ci/x", root])
+            self.assertEqual(code, 0)
+            ensure.assert_called_once_with("v0.57.1", manifest)
+            self.assertEqual(decision.call_args.kwargs["probes"], build.destination)
+            self.assertIn(
+                "keep-drift: repo=konflux-ci/x decision=close", out.getvalue()
+            )
 
 
 class WriteUpdatesTests(unittest.TestCase):

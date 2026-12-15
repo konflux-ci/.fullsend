@@ -157,7 +157,9 @@ def load_entries(manifest, repo):
     return entries
 
 
-def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None):
+def keep_drift(
+    manifest, repo, checkout, run=run_command, out=print, render=None, probes=None
+):
     """Enforce the policy on one checkout; return the converge decision.
 
     The decision is `("close", "nothing-to-deliver")` when the checkout's tree
@@ -175,7 +177,7 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
         out(f"{repo}: no shim-policy entry; left untouched")
     render = render or (
         lambda path, name, branch: _render_from_release(
-            path, name, branch, run, out
+            path, name, branch, run, out, probes
         )
     )
     try:
@@ -196,16 +198,18 @@ def keep_drift(manifest, repo, checkout, run=run_command, out=print, render=None
     return "leave-open", "kept-differences"
 
 
-def require_probes(manifest, run=run_command):
-    """Refuse when the preview probes are not built from the manifest's ref."""
+def require_probes(manifest, run=run_command, probes=None):
+    """Refuse when the toolchain's probes are not the manifest's release."""
     try:
-        _, _, _, directory = _release_inputs(manifest, run)
+        _, _, _, directory = _release_inputs(manifest, run, probes)
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
     return directory
 
 
-def require_targets(manifest, repo, checkout, run=run_command, out=print):
+def require_targets(
+    manifest, repo, checkout, run=run_command, out=print, probes=None
+):
     """Refuse a policy the pinned render cannot satisfy, before install."""
     try:
         entries = load_entries(manifest, repo)
@@ -214,7 +218,9 @@ def require_targets(manifest, repo, checkout, run=run_command, out=print):
     if not entries:
         return
     try:
-        rendered = _render_from_release(manifest, repo, checkout, run, out)
+        rendered = _render_from_release(
+            manifest, repo, checkout, run, out, probes
+        )
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
@@ -228,7 +234,7 @@ def require_targets(manifest, repo, checkout, run=run_command, out=print):
     apply_policy(rendered, entries)
 
 
-def _release_inputs(manifest, run=run_command):
+def _release_inputs(manifest, run=run_command, probes=None):
     with open(manifest, encoding="utf-8") as handle:
         text = handle.read()
     try:
@@ -236,7 +242,7 @@ def _release_inputs(manifest, run=run_command):
     except ValueError as exc:
         raise CannotKeep(f"{manifest}: {exc}") from exc
     preview = _preview()
-    directory = _probe_install(preview)
+    directory = _probe_install(preview, [probes] if probes else [])
     commit = _resolve_commit(preview, tag, run)
     try:
         preview.require_probe_revision(commit)
@@ -287,7 +293,7 @@ def _resolve_commit(preview, tag, run):
     if present.returncode != 0:
         raise CannotKeep(
             f"{tag} resolves to {commit[:12]}, but that commit is not in {source}; "
-            f"fetch it or rebuild the probes from a checkout that has it"
+            f"fetch it into the release checkout"
         )
     return commit
 
@@ -309,9 +315,9 @@ def _preview():
     return _PREVIEW
 
 
-def _render_from_release(manifest, repo, checkout, run, out):
+def _render_from_release(manifest, repo, checkout, run, out, probes=None):
     """Render the managed set from the manifest's release, as install would."""
-    preview, tag, commit, _ = _release_inputs(manifest, run)
+    preview, tag, commit, _ = _release_inputs(manifest, run, probes)
     try:
         managed = fullsend_ownership.managed_paths(commit)
     except ValueError as exc:
@@ -338,10 +344,10 @@ def _render_from_release(manifest, repo, checkout, run, out):
     return rendered
 
 
-def _probe_install(preview, directories=None):
+def _probe_install(preview, directories=()):
     """Bind every render subprocess to one complete, verified installation."""
     problems = []
-    for directory in directories or (preview.PROBES, "/tmp/bin"):
+    for directory in directories:
         binary = os.path.join(directory, "probes")
         record = os.path.join(directory, "fullsend-source-revision")
         if not os.path.exists(binary) or not os.path.exists(record):
@@ -356,7 +362,7 @@ def _probe_install(preview, directories=None):
         return directory
     if problems:
         raise CannotKeep("no usable probe installation: " + "; ".join(problems))
-    raise CannotKeep("no probe binary; run hack/probes/build.sh <pin>")
+    raise CannotKeep("the pinned toolchain carries no verified probes")
 
 
 def _verify_probe_dir(directory):
@@ -368,7 +374,7 @@ def _verify_probe_dir(directory):
 
 def _require_operator_file(path, directory=False, execute=False):
     if os.path.islink(path):
-        raise CannotKeep(f"{path} is a symlink; build the probes in a private directory")
+        raise CannotKeep(f"{path} is a symlink; the toolchain must own it")
     try:
         info = os.stat(path)
     except OSError as exc:
@@ -610,9 +616,27 @@ def main(argv):
     parser.add_argument("repo", help="owner/repo")
     parser.add_argument("checkout", help="the branch fullsend repos install opened")
     args = parser.parse_args(argv)
+    # fleet imports this module, so the driver is imported only when this
+    # module runs as its own entry point.
+    import fleet
+
     try:
-        decision, reason = keep_drift(args.manifest, args.repo, args.checkout)
-    except (CannotKeep, OSError, UnicodeDecodeError) as exc:
+        with open(args.manifest, encoding="utf-8") as handle:
+            ref = check_fleet_pin.manifest_ref(handle.read())
+        build = fleet.ensure(ref, args.manifest)
+        decision, reason = keep_drift(
+            args.manifest,
+            args.repo,
+            args.checkout,
+            probes=build.destination,
+        )
+    except (
+        CannotKeep,
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        fleet.CannotRun,
+    ) as exc:
         print(f"problem: {exc}", file=sys.stderr)
         return 2
     print(f"keep-drift: repo={args.repo} decision={decision} reason={reason}")

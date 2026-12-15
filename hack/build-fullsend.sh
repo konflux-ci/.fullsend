@@ -5,6 +5,9 @@
 #   build-fullsend.sh --ref TAG OUTPUT_DIRECTORY MANIFEST
 #   build-fullsend.sh --ref TAG --source-checkout DIR OUTPUT_DIRECTORY MANIFEST
 #                                                        # keep the checkout at DIR
+#   build-fullsend.sh --ref TAG --without-cli OUTPUT_DIRECTORY MANIFEST
+#                                                        # validator only; the
+#                                                        # caller verified the CLI
 #
 # Manifest mode reads github.fullsend_ref from MANIFEST; the preview probes
 # still use it to render one manifest before a PR exists. --ref builds TAG
@@ -13,14 +16,24 @@
 # release tag that resolves to a commit before anything is built, so a ref
 # that does not resolve fails here instead of after 56 repos have been
 # compared.
+#
+# With --without-cli the release's CLI is not built here: hack/fleet.py
+# downloads it from the signed release assets and builds only the validator,
+# so the two programs in one cache entry come from one ref.
 set -euo pipefail
 
-usage="usage: build-fullsend.sh [--ref TAG] [--source-checkout DIR] OUTPUT_DIRECTORY MANIFEST"
+usage="usage: build-fullsend.sh [--ref TAG] [--without-cli] [--source-checkout DIR] OUTPUT_DIRECTORY MANIFEST"
 
 requested_ref=
 if [[ "${1:-}" == "--ref" ]]; then
   requested_ref=${2:?$usage}
   shift 2
+fi
+
+without_cli=
+if [[ "${1:-}" == "--without-cli" ]]; then
+  without_cli=1
+  shift
 fi
 
 keep_source=
@@ -88,10 +101,16 @@ printf '%s\n' "$revision" > "$destination/fullsend-source-revision"
 cp -R "$root/hack/manifest-validator" "$source_dir/cmd/fleet-manifest-validate"
 (
   cd "$source_dir"
-  go build -o "$destination/fullsend" ./cmd/fullsend
+  if [[ -z $without_cli ]]; then
+    go build -o "$destination/fullsend" ./cmd/fullsend
+  fi
   go build -o "$destination/validate-manifest" ./cmd/fleet-manifest-validate
 )
-echo "Built installer and validator from $revision (fullsend ref=$fullsend_ref)"
+if [[ -n $without_cli ]]; then
+  echo "Built validator from $revision (fullsend ref=$fullsend_ref)"
+else
+  echo "Built installer and validator from $revision (fullsend ref=$fullsend_ref)"
+fi
 if [[ -n $keep_source ]]; then
   keep_source_parent=$(cd "$(dirname "$keep_source")" 2>/dev/null && pwd) ||
     fail "the parent of --source-checkout does not exist: $keep_source"

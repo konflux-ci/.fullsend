@@ -221,9 +221,9 @@ The `validate-manifest` CI job runs this check and
   (`konflux-ci/renovate-config` disables updates for the four managed files).
   Dependabot is per repository and can still bump the fullsend `uses:` ref;
   KFLUXDP-1497 adds the ignore rules.
-- **Probe trust.** The fix-up resolves one complete probe installation, requires
-  a private (`0700`) directory and an executable binary, and runs that binary
-  directly. `hack/probes/build.sh` creates its output directory private.
+- **Probe trust.** The fix-up uses the probes in the pinned toolchain's
+  private (`0700`) cache entry, beside the verified CLI from the same release,
+  and runs that binary directly.
 - **Checkout trust.** The checkout must carry an `origin` naming the same
   repository; `fixup` and `converge` check this before reading or writing.
 

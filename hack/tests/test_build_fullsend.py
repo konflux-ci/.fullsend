@@ -118,6 +118,17 @@ class BuildRefTests(unittest.TestCase):
             self.assertEqual(handle.read().strip(), COMMIT)
         self.assertIn("refs/tags/v0.58.0", self.logged(self.git_log))
 
+    def test_without_cli_builds_only_the_validator(self):
+        out = self.build("--ref", "v0.58.0", "--without-cli", tag="v0.58.0")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        built = os.path.join(self.tmp.name, "out")
+        self.assertFalse(os.path.exists(os.path.join(built, "fullsend")))
+        self.assertTrue(
+            os.path.exists(os.path.join(built, "validate-manifest"))
+        )
+        self.assertNotIn("./cmd/fullsend", self.logged(self.go_log))
+        self.assertIn("./cmd/fleet-manifest-validate", self.logged(self.go_log))
+
     def test_no_ref_builds_the_manifests_own_ref(self):
         out = self.build()
         self.assertEqual(out.returncode, 0, out.stderr)

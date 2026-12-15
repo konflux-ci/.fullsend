@@ -25,6 +25,16 @@ Run it from the repository root:
 skills/fullsend-fleet/fleet <command> ...
 ```
 
+## Prerequisites
+
+`go` and `cosign` must be on `PATH`. `go` builds `validate-manifest` and the
+probes from the pinned release checkout; `cosign` verifies the release CLI's
+signature before anything runs it. The driver names the missing tool and stops;
+it never falls back to an unsigned download or a stale cached pair.
+
+The CLI it caches is the release's Linux binary, so run the local loop on
+Linux (a macOS host stops with that reason before downloading).
+
 ## Commands
 
 | command | use | what does the work |
@@ -38,6 +48,7 @@ skills/fullsend-fleet/fleet <command> ...
 | `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | `fullsend agent update`, then `hack/rewrite_pins.py` |
 | `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | `apply`, then `pins`, then `kept_drift` |
 | `fixup MANIFEST OWNER/REPO CHECKOUT` | apply the shim policy and report the kept-drift verdict | `hack/keep_drift.py` |
+| `toolchain MANIFEST` | produce (or reuse) the manifest's ref toolchain and print where it is | the verified release CLI, `validate-manifest`, and the probes |
 
 Command notes:
 
@@ -69,34 +80,45 @@ is authenticated, and it stops if it cannot confirm a login. That same token is
 passed to the pinned CLI, which does not read the git credential store itself.
 
 `plan` is offline and uses no token. `validate` uses no token either, but its
-first run fetches the selected ref's release from GitHub to build
-`validate-manifest`; after that the build is cached by ref and by the local
-sources it compiles.
+first run downloads and verifies the selected ref's release CLI and builds
+`validate-manifest` and the probes beside it; after that the whole toolchain is
+cached by ref, architecture, and the local sources it compiles.
 
 ## Guardrails the driver enforces
 
 These are not advice; the driver refuses without them:
 
-- **The pinned CLI is built once, in a private cache.** The first command that
-  needs the binary runs `hack/build-fullsend.sh --ref`, which proves the ref is
-  a release tag and builds `fullsend` and `validate-manifest` from that commit.
-  The result is cached under `~/.cache/fullsend-fleet/` (or
-  `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the ref and a digest of the
-  local validator sources and build script. The cache directory must be owned
-  by you and private; a symlinked, foreign-owned, group- or world-writable
-  path is refused. Nothing is reused from the old shared `/tmp` location.
+- **One ref, one toolchain, in a private cache.** The first command that needs
+  a program downloads `fullsend_<version>_linux_<arch>.tar.gz` and
+  `checksums.txt` from the ref's release, verifies the checksums with
+  `cosign verify-blob` against the issuer
+  `https://token.actions.githubusercontent.com` and the identity
+  `https://github.com/fullsend-ai/fullsend/.github/workflows/release.yml@refs/tags/<ref>`,
+  and requires the certificate's GitHub workflow SHA to be the commit it
+  checks out, so a tag moved after signing fails instead of pairing old
+  assets with new sources. It checks the archive against those checksums and
+  extracts it — the recipe RedHatInsights/hcc-fullsend documents in
+  `.github/actions/install-fullsend-cli/action.yml`. It then builds
+  `validate-manifest` and the probes from the same release commit. The
+  toolchain is cached under `~/.cache/fullsend-fleet/` (or
+  `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the ref, the architecture, and
+  a digest of the local validator, probe, and build sources. It is written to
+  a temporary directory and moved into place only when every step succeeded;
+  publishers of one key are serialized, so a second run waits and reuses the
+  winner. A failure leaves no half-toolchain and never falls back. The cache
+  directory must be owned by you and private; a symlinked, foreign-owned,
+  group- or world-writable path is refused.
 - **`FULLSEND_SRC` points at the pinned checkout.** The fetched release
   checkout is kept at `<cache>/source` and exported as `FULLSEND_SRC`, so
   anything asking which paths the pinned release manages reads the same release
   the CLI was built from. In a workflow it is also written to `$GITHUB_ENV`,
   so a later step inherits it without parsing output; locally the driver
   prints `pinned checkout: <path>`.
-- **A stale probe build is refused.** The guard reads the record beside the
-  probe binary the preview would actually run: `hack/probes/` when a local
-  probe build exists there, otherwise `/tmp/bin/`. That record must name the
-  manifest's ref commit, or the driver stops and tells you to rebuild; an empty record
-  stops too. A checkout with no record has nothing stale to compare; the
-  preview that renders bytes still refuses to run without one.
+- **The probes are the cache's, from the CLI's commit.** A mismatch is
+  impossible by construction: `ensure` builds the probes in the release
+  checkout it already fetched for the validator, writes them beside the CLI,
+  and records that commit. `fixup` and `converge` render with that `probes`
+  binary directly, never a wrapper or a `/tmp/bin` copy.
 - **A manifest without a ref stops the run.** Every command that reads a
   manifest requires its `github.fullsend_ref` first; that manifest's own ref
   selects the CLI, and `validate`'s `pin-agreement` rule is what keeps every
@@ -112,14 +134,12 @@ These are not advice; the driver refuses without them:
   Changes arrive as pull requests in the managed repositories.
 - **`apply` is a dry run first.** The real install runs only after
   `install --dry-run` succeeds.
-- **Probe artifacts must be operator-owned.** Before it executes anything,
-  `fixup`/`converge` resolves one complete probe installation: the directory
-  must be private (`0700`) and owned by you; the `probes` binary and the
-  revision record must be owned by you, not symlinks, not group- or
-  world-writable, and the binary must be executable. Render calls run that
-  binary directly, never a wrapper script. A shared or foreign-owned
-  `/tmp/bin` is refused; `hack/probes/build.sh` creates its output directory
-  private.
+- **The probe binary must be operator-owned.** Before it executes anything,
+  `fixup`/`converge` checks the toolchain: the directory must be private
+  (`0700`) and owned by you; the `probes` binary and the revision record must
+  be owned by you, not symlinks, not group- or world-writable, and the binary
+  must be executable. Render calls run that binary directly, never a wrapper
+  script.
 
 ## Known limitations
 

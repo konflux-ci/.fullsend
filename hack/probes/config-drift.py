@@ -11,12 +11,17 @@ is on the default branch.
 Exit code 0 when every repo matches, 1 when any repo differs.
 """
 import json
+import os
 import re
 import subprocess
 import sys
 import urllib.request
 
 import yaml
+
+HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HACK)
+import fleet  # noqa: E402
 
 GITHUB = "https://api.github.com"
 ROUTING_KEYS = ("roles", "agents", "tracker")
@@ -110,6 +115,17 @@ def main() -> int:
         print(f"no repo entries matched in {manifest} — refusing to report a clean result", file=sys.stderr)
         return 2
 
+    doc = yaml.safe_load(open(manifest)) or {}
+    tag = (doc.get("github") or {}).get("fullsend_ref")
+    if not tag:
+        print(f"{manifest} names no github.fullsend_ref", file=sys.stderr)
+        return 2
+    try:
+        build = fleet.ensure(tag, manifest)
+    except fleet.CannotRun as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
     drift, missing, same, broken = [], [], [], []
     for repo in repos:
         if only and repo not in only:
@@ -124,7 +140,9 @@ def main() -> int:
             continue
         live = yaml.safe_load(live_raw) or {}
         rendered_raw = subprocess.run(
-            ["/tmp/bin/renderprobe", manifest, repo], capture_output=True, text=True
+            [build.probes, "render", manifest, repo],
+            capture_output=True,
+            text=True,
         ).stdout
         rendered = yaml.safe_load(rendered_raw) or {}
         diffs = []
