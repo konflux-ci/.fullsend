@@ -65,7 +65,7 @@ when git resolves it, which is exactly how the two get confused.
 ```
 TOOLCHAIN=$(python3 hack/fleet.py toolchain manifests/konflux-ci/repos.yaml \
   | sed -n 's/^toolchain: //p')
-SHA=$(git -C "$FULLSEND_SRC" rev-parse d11de3ea0dde)   # full 40 chars
+SHA=$(git -C "$TOOLCHAIN/source" rev-parse d11de3ea0dde)   # full 40 chars
 FULL=~/Projects/konflux-ci-dotfullsend/manifests/conforma/repos.yaml
 "$TOOLCHAIN/shimprobe"     "$SHA" v0.57.1 > /tmp/fullsend.yaml
 "$TOOLCHAIN/scaffoldprobe" .github/workflows/prioritize.yml "$SHA" v0.57.1 > /tmp/prioritize.yml

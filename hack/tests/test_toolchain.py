@@ -51,12 +51,20 @@ class Runner:
     nothing after it is written.
     """
 
-    def __init__(self, fail=None, detail="failed", fail_at=None, checksums=None):
+    def __init__(
+        self,
+        fail=None,
+        detail="failed",
+        fail_at=None,
+        checksums=None,
+        checkout_revision=None,
+    ):
         self.calls = []
         self.fail = fail
         self.fail_at = fail_at
         self.detail = detail
         self.checksums = checksums
+        self.checkout_revision = checkout_revision or COMMIT
         self.staging = None
         self.source = None
 
@@ -87,16 +95,18 @@ class Runner:
             pass
         elif command[0] == "tar":
             staging = command[command.index("-C") + 1]
-            with open(os.path.join(staging, "fullsend"), "w") as handle:
+            path = os.path.join(staging, "fullsend")
+            with open(path, "w") as handle:
                 handle.write("cli\n")
+            os.chmod(path, 0o755)
         elif command[0].endswith("build-fullsend.sh"):
             self.staging = command[-2]
             self.source = command[command.index("--source-checkout") + 1]
             os.makedirs(os.path.join(self.source, "cmd"), exist_ok=True)
-            with open(
-                os.path.join(self.staging, "validate-manifest"), "w"
-            ) as handle:
+            validator = os.path.join(self.staging, "validate-manifest")
+            with open(validator, "w") as handle:
                 handle.write("validator\n")
+            os.chmod(validator, 0o755)
             with open(
                 os.path.join(self.staging, "fullsend-source-ref"), "w"
             ) as handle:
@@ -104,12 +114,28 @@ class Runner:
             with open(
                 os.path.join(self.staging, "fullsend-source-revision"), "w"
             ) as handle:
-                handle.write(COMMIT + "\n")
+                handle.write(self.checkout_revision + "\n")
         elif command[0] == "go":
-            with open(self._output(command), "w") as handle:
+            path = self._output(command)
+            with open(path, "w") as handle:
                 handle.write("binary\n")
+            os.chmod(path, 0o755)
+        elif command[0] == "git" and "ls-remote" in command:
+            tag = next(
+                (
+                    arg[len("refs/tags/"):].removesuffix("^{}")
+                    for arg in command
+                    if arg.startswith("refs/tags/")
+                ),
+                REF,
+            )
+            return Result(
+                0,
+                f"{COMMIT}\trefs/tags/{tag}\n"
+                f"{COMMIT}\trefs/tags/{tag}^{{}}\n",
+            )
         elif command[0] == "git" and "rev-parse" in command:
-            return Result(0, COMMIT + "\n")
+            return Result(0, self.checkout_revision + "\n")
         return Result()
 
     def __call__(self, command, **kwargs):
@@ -156,6 +182,11 @@ class Fixture(unittest.TestCase):
                 handle.write(text)
         fleet.HACK = self.hack
         fleet.find_tool = lambda name: f"/usr/bin/{name}"
+        linux = mock.patch.object(
+            fleet.platform, "system", return_value="Linux"
+        )
+        linux.start()
+        self.addCleanup(linux.stop)
         os.environ.pop("GITHUB_ENV", None)
         os.environ.pop("GITHUB_OUTPUT", None)
 
@@ -267,6 +298,8 @@ class EnsureTests(Fixture):
                 ISSUER,
                 "--certificate-identity",
                 IDENTITY,
+                "--certificate-github-workflow-sha",
+                COMMIT,
             ],
         )
         checksum, kwargs = next(
@@ -284,6 +317,48 @@ class EnsureTests(Fixture):
         order = [command[0] for command, _ in runner.calls]
         self.assertLess(order.index("cosign"), order.index("sha256sum"))
         self.assertLess(order.index("sha256sum"), order.index("tar"))
+
+    def test_a_cached_probe_that_lost_its_execute_bit_is_rebuilt(self):
+        build = self.ensure(Runner())
+        os.chmod(build.probes, 0o644)
+        second = Runner()
+        again = self.ensure(second)
+        self.assertTrue(second.calls)
+        self.assertTrue(os.access(again.probes, os.X_OK))
+
+    def test_two_publishers_build_one_toolchain(self):
+        import threading
+        import time
+
+        barrier = threading.Barrier(2)
+        runners = [Runner(), Runner()]
+        results = []
+
+        def publish(index):
+            runner = runners[index]
+            original = runner.__call__
+
+            def slow(command, **kwargs):
+                time.sleep(0.005)
+                return original(command, **kwargs)
+
+            barrier.wait()
+            results.append(
+                fleet.ensure(REF, MANIFEST, run=slow, out=lambda *a: None)
+            )
+
+        threads = [
+            threading.Thread(target=publish, args=(index,)) for index in (0, 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        built = [runner for runner in runners if runner.calls]
+        self.assertEqual(len(built), 1)
+        self.assertEqual(results[0].destination, results[1].destination)
+        for build in results:
+            self.assertTrue(os.access(build.probes, os.X_OK))
 
     def test_the_cli_is_downloaded_rather_than_built_from_source(self):
         runner = Runner()
@@ -357,8 +432,35 @@ class FailClosedTests(Fixture):
         with self.assertRaises(error) as caught:
             fleet.ensure(REF, MANIFEST, run=runner, out=lambda *a: None)
         self.assertFalse(os.path.exists(self.destination()))
-        self.assertEqual(os.listdir(fleet.BUILD_ROOT), [])
+        self.assertEqual(
+            [name for name in os.listdir(fleet.BUILD_ROOT) if not name.endswith(".lock")],
+            [],
+        )
         return str(caught.exception)
+
+    def test_a_checkout_for_another_commit_is_refused(self):
+        runner = Runner(checkout_revision="e" * 40)
+        message = self.assert_fails(runner, fleet.ToolchainError)
+        self.assertIn("resolved to", message)
+
+    def test_a_ref_that_is_not_a_release_tag_is_refused_first(self):
+        for bad in ("../evil", "v1", "main", 1):
+            runner = Runner()
+            with self.subTest(ref=bad):
+                with self.assertRaises(fleet.ToolchainError):
+                    fleet.ensure(bad, MANIFEST, run=runner, out=lambda *a: None)
+                self.assertEqual(runner.calls, [])
+                self.assertFalse(os.path.exists(fleet.BUILD_ROOT))
+
+    def test_a_non_linux_host_is_refused_first(self):
+        with mock.patch.object(fleet.platform, "system", return_value="Darwin"):
+            runner = Runner()
+            with self.assertRaises(fleet.ToolchainError) as caught:
+                fleet.ensure(
+                    REF, MANIFEST, run=runner, out=lambda *a: None
+                )
+        self.assertIn("Linux", str(caught.exception))
+        self.assertEqual(runner.calls, [])
 
     def test_a_missing_cosign_is_named_before_anything_downloads(self):
         fleet.find_tool = lambda name: None if name == "cosign" else f"/bin/{name}"
@@ -397,6 +499,18 @@ class FailClosedTests(Fixture):
         )
         message = self.assert_fails(runner, fleet.SignatureInvalid)
         self.assertIn("signature", message)
+
+    def test_a_workflow_sha_that_is_not_the_checkout_is_a_identity_error(self):
+        runner = Runner(
+            fail="cosign",
+            detail=(
+                "Error: failed to verify certificate identity: no matching "
+                "CertificateIdentity found, last error: expected "
+                "GithubWorkflowSHA to be \"0\"*40, got \"d\"*40"
+            ),
+        )
+        message = self.assert_fails(runner, fleet.CertificateIdentityMismatch)
+        self.assertIn("identity", message)
 
     def test_a_network_failure_during_verification_is_named(self):
         runner = Runner(
@@ -455,7 +569,14 @@ class FailClosedTests(Fixture):
                 with self.assertRaises(fleet.ToolchainError):
                     fleet.ensure(REF, MANIFEST, run=fault, out=lambda *a: None)
                 self.assertFalse(os.path.exists(self.destination()))
-                self.assertEqual(os.listdir(fleet.BUILD_ROOT), [])
+                self.assertEqual(
+                    [
+                        name
+                        for name in os.listdir(fleet.BUILD_ROOT)
+                        if not name.endswith(".lock")
+                    ],
+                    [],
+                )
 
     def test_a_failure_leaves_an_incomplete_entry_untouched(self):
         destination = self.destination()

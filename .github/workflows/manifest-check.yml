@@ -51,19 +51,19 @@ jobs:
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # The smoke test and the toolchain step share this cache, so the
-      # pipeline downloads and verifies one toolchain, not two.
-      - name: Test the pin checks
-        env:
-          XDG_CACHE_HOME: ${{ runner.temp }}/cache
-        run: python3 -B -m unittest discover -s hack/tests
-
       - name: Prove every manifest names the same fullsend_ref
         run: |
           set -euo pipefail
           shopt -s nullglob
           manifests=(manifests/*/repos.yaml manifests/*/*/repos.yaml)
           python3 hack/check_fleet_pin.py agreement "${manifests[@]}"
+
+      # The smoke test and the toolchain step share this cache, so the
+      # pipeline downloads and verifies one toolchain, not two.
+      - name: Test the pin checks
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: python3 -B -m unittest discover -s hack/tests
 
       - name: Download and verify the CLI, build the validator and probes once
         id: build
@@ -94,7 +94,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fullsend-bin
-          path: ${{ steps.build.outputs.destination }}
+          # Only the programs the validate jobs run; the source checkout,
+          # archive and probes stay in the fleet-pin runner's cache.
+          path: |
+            ${{ steps.build.outputs.destination }}/fullsend
+            ${{ steps.build.outputs.destination }}/validate-manifest
           retention-days: 1
 
   overlap:

@@ -75,7 +75,7 @@ class SingleBinaryTests(unittest.TestCase):
         )
         self.assertLess(installed, produced)
 
-    def test_agreement_is_proved_before_the_toolchain(self):
+    def test_agreement_is_proved_before_anything_uses_a_release(self):
         agreement = next(
             index
             for index, run, _ in pin_steps()
@@ -86,7 +86,27 @@ class SingleBinaryTests(unittest.TestCase):
             for index, run, _ in pin_steps()
             if "fleet.py toolchain" in run
         )
+        tests = next(
+            index
+            for index, run, _ in pin_steps()
+            if "unittest discover" in run
+        )
         self.assertLess(agreement, produced)
+        self.assertLess(agreement, tests)
+
+    def test_the_artifact_carries_only_the_two_programs(self):
+        upload = next(
+            step
+            for job, step in steps()
+            if job == "pin"
+            and (step.get("uses") or "").startswith("actions/upload-artifact")
+        )
+        path = upload["with"]["path"]
+        self.assertIn("steps.build.outputs.destination }}/fullsend", path)
+        self.assertIn(
+            "steps.build.outputs.destination }}/validate-manifest", path
+        )
+        self.assertNotIn("name: fullsend-bin\n          path: ${{", path)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,9 @@ Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
+import fcntl
 import glob
 import hashlib
 import json
@@ -288,6 +290,9 @@ RELEASE_IDENTITY = (
 )
 TOOLCHAIN_TOOLS = ("go", "cosign")
 PROGRAMS = ("fullsend", "validate-manifest", "probes")
+RELEASE_TAG_RE = re.compile(
+    r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$"
+)
 PROBE_WRAPPERS = {
     "renderprobe": "render",
     "shimprobe": "shim",
@@ -414,6 +419,23 @@ def export_github_output(values):
         raise CannotRun(f"cannot write {path}: {exc}") from exc
 
 
+def require_release_ref(ref):
+    """The cache path and every URL below are built from this string."""
+    if not isinstance(ref, str) or not RELEASE_TAG_RE.match(ref):
+        raise ToolchainError(
+            f"{ref!r} is not a release tag (expected vX.Y.Z)"
+        )
+
+
+def require_platform():
+    """The release ships Linux binaries; a macOS CLI would not run."""
+    if platform.system() != "Linux":
+        raise ToolchainError(
+            f"the pinned toolchain uses the release's Linux CLI; "
+            f"{platform.system()} hosts are not supported"
+        )
+
+
 def release_assets(ref):
     """The archive, its checksums, and the checksums' signature bundle."""
     version = ref[1:] if ref.startswith("v") else ref
@@ -449,8 +471,14 @@ def _download(run, ref, asset, destination):
     raise NetworkFailure(f"network failure downloading {url}: {detail}")
 
 
-def _verify_checksums(run, ref, staging):
-    """The checksums must be signed by this ref's release workflow."""
+def _verify_checksums(run, ref, revision, staging):
+    """The checksums must be signed for this ref at this exact commit.
+
+    The identity names the tag, which a moved tag would still satisfy; the
+    workflow SHA in the certificate names the commit the release was built
+    from, so tying it to the commit we check out pairs one commit's assets
+    with one commit's sources.
+    """
     checksums = os.path.join(staging, "checksums.txt")
     result = run(
         [
@@ -463,13 +491,20 @@ def _verify_checksums(run, ref, staging):
             RELEASE_ISSUER,
             "--certificate-identity",
             RELEASE_IDENTITY.format(ref=ref),
+            "--certificate-github-workflow-sha",
+            revision,
         ]
     )
     if result.returncode == EXIT_PASS:
         return
     detail = _detail(result)
     lowered = detail.lower()
-    if "identities matched" in lowered or "certificate identity" in lowered:
+    if (
+        "identities matched" in lowered
+        or "certificate identity" in lowered
+        or "certificateidentity" in lowered
+        or "githubworkflowsha" in lowered
+    ):
         raise CertificateIdentityMismatch(
             f"the {ref} checksums certificate identity is not the release "
             f"workflow: {detail}"
@@ -588,7 +623,9 @@ def _toolchain_complete(destination):
     if not os.path.isdir(source):
         return False
     if not all(
-        os.path.isfile(os.path.join(destination, name)) for name in PROGRAMS
+        os.path.isfile(os.path.join(destination, name))
+        and os.access(os.path.join(destination, name), os.X_OK)
+        for name in PROGRAMS
     ):
         return False
     try:
@@ -620,6 +657,18 @@ def _open_toolchain(destination, out=print):
     )
 
 
+@contextlib.contextmanager
+def _publish_lock(key):
+    """One publisher per cache key; a second waiter rechecks and reuses."""
+    path = os.path.join(BUILD_ROOT, f".{key}.lock")
+    handle = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(handle)
+
+
 def ensure(ref, manifest, run=run_command, out=print):
     """Produce one ref's whole toolchain, or publish nothing.
 
@@ -632,53 +681,72 @@ def ensure(ref, manifest, run=run_command, out=print):
     step succeeded, so a failure cannot leave a half-toolchain a later run
     would trust.
     """
+    require_release_ref(ref)
+    require_platform()
     private_directory(BUILD_ROOT)
-    destination = os.path.join(BUILD_ROOT, cache_key(ref))
-    if os.path.lexists(destination):
-        _require_private(destination, directory=True)
-        if _toolchain_complete(destination):
-            return _open_toolchain(destination, out)
-    require_tools()
-    staging = tempfile.mkdtemp(prefix=".build-", dir=BUILD_ROOT)
-    try:
-        out(f"preparing the pinned toolchain from {ref}")
-        archive, checksums, bundle = release_assets(ref)
-        for asset in (archive, checksums, bundle):
-            _download(run, ref, asset, os.path.join(staging, asset))
-        _verify_checksums(run, ref, staging)
-        _unpack(run, ref, staging, archive)
-        source = os.path.join(staging, "source")
-        result = run(
-            [
-                os.path.join(HACK, "build-fullsend.sh"),
-                "--ref",
-                ref,
-                "--without-cli",
-                "--source-checkout",
-                source,
-                staging,
-                manifest,
-            ]
-        )
-        if result.returncode != EXIT_PASS:
-            raise ToolchainError(
-                f"hack/build-fullsend.sh --ref {ref} failed: "
-                + _detail(result)
-            )
-        os.chmod(source, 0o700)
-        revision = read_text(
-            os.path.join(staging, "fullsend-source-revision")
-        ).strip()
-        _build_probes(run, staging, source, revision)
-        require_probe_pair(staging)
-        os.chmod(staging, 0o700)
+    key = cache_key(ref)
+    destination = os.path.join(BUILD_ROOT, key)
+    with _publish_lock(key):
         if os.path.lexists(destination):
-            shutil.rmtree(destination)
-        os.rename(staging, destination)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return _open_toolchain(destination, out)
+            _require_private(destination, directory=True)
+            if _toolchain_complete(destination):
+                return _open_toolchain(destination, out)
+        require_tools()
+        staging = tempfile.mkdtemp(prefix=".build-", dir=BUILD_ROOT)
+        try:
+            out(f"preparing the pinned toolchain from {ref}")
+            try:
+                revision = resolve_tag(ref, run)
+            except CannotRun as exc:
+                raise ToolchainError(
+                    f"cannot resolve {ref} to a release commit: {exc}"
+                ) from exc
+            archive, checksums, bundle = release_assets(ref)
+            for asset in (archive, checksums, bundle):
+                _download(run, ref, asset, os.path.join(staging, asset))
+            _verify_checksums(run, ref, revision, staging)
+            _unpack(run, ref, staging, archive)
+            source = os.path.join(staging, "source")
+            result = run(
+                [
+                    os.path.join(HACK, "build-fullsend.sh"),
+                    "--ref",
+                    ref,
+                    "--without-cli",
+                    "--source-checkout",
+                    source,
+                    staging,
+                    manifest,
+                ]
+            )
+            if result.returncode != EXIT_PASS:
+                raise ToolchainError(
+                    f"hack/build-fullsend.sh --ref {ref} failed: "
+                    + _detail(result)
+                )
+            os.chmod(source, 0o700)
+            recorded = read_text(
+                os.path.join(staging, "fullsend-source-revision")
+            ).strip()
+            if recorded != revision:
+                raise ToolchainError(
+                    f"{ref} resolved to {revision}, but the checkout is "
+                    f"{recorded}"
+                )
+            _build_probes(run, staging, source, revision)
+            require_probe_pair(staging)
+            for name in PROGRAMS:
+                path = os.path.join(staging, name)
+                if not os.access(path, os.X_OK):
+                    raise ToolchainError(f"{path} is not executable")
+            os.chmod(staging, 0o700)
+            if os.path.lexists(destination):
+                shutil.rmtree(destination)
+            os.rename(staging, destination)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return _open_toolchain(destination, out)
 
 
 def operator_token(run=run_command):

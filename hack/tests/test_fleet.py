@@ -324,6 +324,11 @@ class LocalFixture(unittest.TestCase):
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "build")
         os.makedirs(fleet.BUILD_ROOT, mode=0o700)
         fleet.find_tool = lambda name: f"/usr/bin/{name}"
+        linux = mock.patch.object(
+            fleet.platform, "system", return_value="Linux"
+        )
+        linux.start()
+        self.addCleanup(linux.stop)
         self.prebuild("v0.57.1", "abc")
         fleet.ROOT = self.tmp.name
         self.repo_manifest = os.path.join(
@@ -338,8 +343,10 @@ class LocalFixture(unittest.TestCase):
         destination = os.path.join(fleet.BUILD_ROOT, fleet.cache_key(pin))
         os.makedirs(destination, mode=0o700, exist_ok=True)
         for name in ("fullsend", "validate-manifest", "probes"):
-            with open(os.path.join(destination, name), "w", encoding="utf-8"):
+            path = os.path.join(destination, name)
+            with open(path, "w", encoding="utf-8"):
                 pass
+            os.chmod(path, 0o755)
         source = os.path.join(destination, "source")
         os.makedirs(source, mode=0o700, exist_ok=True)
         source_config = os.path.join(source, "internal", "config")
@@ -485,6 +492,7 @@ class BuildCacheTests(LocalFixture):
         )
         shutil.rmtree(os.path.join(destination, "source"))
         calls = []
+        revision = "a" * 40
 
         def run(command, **kwargs):
             calls.append(list(command))
@@ -497,29 +505,39 @@ class BuildCacheTests(LocalFixture):
                         )
             elif command[0] == "tar":
                 staging = command[command.index("-C") + 1]
-                with open(os.path.join(staging, "fullsend"), "w") as handle:
+                path = os.path.join(staging, "fullsend")
+                with open(path, "w") as handle:
                     handle.write("cli\n")
+                os.chmod(path, 0o755)
             elif command[0].endswith("build-fullsend.sh"):
                 staging = command[-2]
                 source = command[command.index("--source-checkout") + 1]
                 os.makedirs(os.path.join(source, "cmd"), mode=0o700)
-                with open(
-                    os.path.join(staging, "validate-manifest"), "w"
-                ) as handle:
+                validator = os.path.join(staging, "validate-manifest")
+                with open(validator, "w") as handle:
                     handle.write("validator\n")
+                os.chmod(validator, 0o755)
                 with open(
                     os.path.join(staging, "fullsend-source-revision"), "w"
                 ) as handle:
-                    handle.write("abc\n")
+                    handle.write(revision + "\n")
                 with open(
                     os.path.join(staging, "fullsend-source-ref"), "w"
                 ) as handle:
                     handle.write("v0.57.1\n")
             elif command[0] == "go":
-                with open(command[command.index("-o") + 1], "w") as handle:
+                path = command[command.index("-o") + 1]
+                with open(path, "w") as handle:
                     handle.write("binary\n")
+                os.chmod(path, 0o755)
+            elif command[0] == "git" and "ls-remote" in command:
+                return Result(
+                    0,
+                    f"{revision}\trefs/tags/v0.57.1\n"
+                    f"{revision}\trefs/tags/v0.57.1^{{}}\n",
+                )
             elif command[0] == "git" and "rev-parse" in command:
-                return Result(0, "abc\n")
+                return Result(0, revision + "\n")
             return Result()
 
         fleet.ensure("v0.57.1", "manifest.yaml", run=run, out=lambda *a: None)

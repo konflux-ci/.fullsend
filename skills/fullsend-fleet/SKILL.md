@@ -32,6 +32,9 @@ probes from the pinned release checkout; `cosign` verifies the release CLI's
 signature before anything runs it. The driver names the missing tool and stops;
 it never falls back to an unsigned download or a stale cached pair.
 
+The CLI it caches is the release's Linux binary, so run the local loop on
+Linux (a macOS host stops with that reason before downloading).
+
 ## Commands
 
 | command | use | what does the work |
@@ -91,15 +94,18 @@ These are not advice; the driver refuses without them:
   `cosign verify-blob` against the issuer
   `https://token.actions.githubusercontent.com` and the identity
   `https://github.com/fullsend-ai/fullsend/.github/workflows/release.yml@refs/tags/<ref>`,
-  checks the archive against those checksums, and extracts it — the recipe
-  RedHatInsights/hcc-fullsend documents in
+  and requires the certificate's GitHub workflow SHA to be the commit it
+  checks out, so a tag moved after signing fails instead of pairing old
+  assets with new sources. It checks the archive against those checksums and
+  extracts it — the recipe RedHatInsights/hcc-fullsend documents in
   `.github/actions/install-fullsend-cli/action.yml`. It then builds
   `validate-manifest` and the probes from the same release commit. The
   toolchain is cached under `~/.cache/fullsend-fleet/` (or
   `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the ref, the architecture, and
   a digest of the local validator, probe, and build sources. It is written to
-  a temporary directory and moved into place only when every step succeeded,
-  so a failure leaves no half-toolchain and never falls back. The cache
+  a temporary directory and moved into place only when every step succeeded;
+  publishers of one key are serialized, so a second run waits and reuses the
+  winner. A failure leaves no half-toolchain and never falls back. The cache
   directory must be owned by you and private; a symlinked, foreign-owned,
   group- or world-writable path is refused.
 - **`FULLSEND_SRC` points at the pinned checkout.** The fetched release

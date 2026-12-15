@@ -6,6 +6,7 @@ pipeline proves the recipe against the pinned release on every run.
 
 import glob
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -29,8 +30,10 @@ def pinned_manifest():
 
 
 @unittest.skipUnless(
-    shutil.which("cosign") and shutil.which("go"),
-    "needs cosign and go to download and verify a release",
+    shutil.which("cosign")
+    and shutil.which("go")
+    and platform.system() == "Linux",
+    "needs cosign, go, and a Linux host to verify and run the release CLI",
 )
 class ReleaseSmokeTests(unittest.TestCase):
     def setUp(self):
