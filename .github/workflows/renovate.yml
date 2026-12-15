@@ -63,11 +63,18 @@ jobs:
           case "$status" in
             422) ;;  # incomplete, as intended: the permission is there
             403)
-              echo "::warning::GitHub refused pull-request creation (403):" \
-                "$(jq -r '.message' "$RUNNER_TEMP/response.json")" >&2
-              echo "::error::Turn on \"Allow GitHub Actions to create and" \
-                "approve pull requests\" (Settings > Actions > General >" \
-                "Workflow permissions): GITHUB_TOKEN cannot open them." >&2
+              message=$(jq -r '.message' "$RUNNER_TEMP/response.json")
+              case "$message" in
+                # The message GitHub sends when the setting above is off.
+                *"not permitted to create or approve pull requests"*)
+                  echo "::error::Turn on \"Allow GitHub Actions to create and" \
+                    "approve pull requests\" (Settings > Actions > General >" \
+                    "Workflow permissions): GITHUB_TOKEN cannot open them." >&2
+                  ;;
+                *)
+                  echo "::error::Pull-request write refused:" "$message" >&2
+                  ;;
+              esac
               exit 1
               ;;
             *)
@@ -88,9 +95,11 @@ jobs:
           configurationFile: renovate.json
           token: ${{ secrets.GITHUB_TOKEN }}
         env:
+          # Debug so the dry-run log names the dependency and its values.
           LOG_LEVEL: debug
           # The action's equivalent of `renovate --dry-run`.
           RENOVATE_DRY_RUN: full
+          # This repository, and no other the token might reach.
           RENOVATE_REPOSITORIES: ${{ github.repository }}
 
       - name: Renovate
