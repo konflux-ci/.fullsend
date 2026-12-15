@@ -28,6 +28,7 @@ on:
         default: true
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -100,3 +101,22 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
         env:
           RENOVATE_REPOSITORIES: ${{ github.repository }}
+
+      # A pull request opened with GITHUB_TOKEN does not trigger other
+      # workflows, a recursion guard with exactly two exceptions, and
+      # workflow_dispatch is one; without this step the material job would
+      # never run for the bump. bump-material.yml is a placeholder for
+      # KFLUXDP-1494's workflow file and must take its real name and inputs
+      # once that lands; until it exists the dispatch fails, which is the
+      # signal, not a silent no-op.
+      - name: Dispatch the material job for each open bump
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bumps=$(gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("renovate/")) | .number')
+          for pr in $bumps; do
+            gh workflow run bump-material.yml -f "pr=$pr"
+          done
