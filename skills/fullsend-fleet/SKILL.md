@@ -27,14 +27,16 @@ skills/fullsend-fleet/fleet <command> ...
 
 ## Prerequisites
 
-`go` and `cosign` must be on `PATH`. `go` builds `validate-manifest` and the
-probes from the pinned release checkout; `cosign` verifies the release CLI's
-signature before anything runs it. The driver names the missing tool and stops;
-it never falls back to an unsigned download or a stale cached pair.
+`go` and `cosign` are the two tools the pinned toolchain needs. `go` builds
+`validate-manifest` and the probes from the pinned release checkout; `cosign`
+verifies the release CLI's signature before anything runs it. Both are looked
+up on `PATH`, and `cosign` may instead be named by `COSIGN`. The driver names
+the tool it cannot find and stops; it never falls back to an unsigned download
+or a stale cached pair.
 
-If `cosign` is not on `PATH`, set `COSIGN` to an existing binary instead of
-editing `PATH`: the driver checks that path before it downloads anything, and
-it is still the verifier that checks the release. CI needs neither, because
+Set `COSIGN` to an existing binary when the host keeps `cosign` outside
+`PATH`: the driver checks that path before it downloads anything, and it is
+still the verifier that checks the release. CI needs neither, because
 `sigstore/cosign-installer` puts `cosign` on `PATH`. Building it with
 `go install` needs Go 1.27 or newer, so a host on an older toolchain has to
 supply a released binary.
@@ -179,11 +181,13 @@ breaking-marker list are added here. -->
 
 FROM and TO are git revisions in this repository, such as `origin/main HEAD`
 on a bump pull request. For the pull request that moves every manifest, fetch
-its head and review the range:
+its head and review the range, substituting the number of the bump request
+being reviewed:
 
 ```
-git fetch origin pull/69/head:pr-69
-skills/fullsend-fleet/fleet bump-review origin/main pr-69
+N=69   # the bump pull request
+git fetch origin "pull/$N/head:pr-$N"
+skills/fullsend-fleet/fleet bump-review origin/main "pr-$N"
 ```
 
 The command is live: it gathers **material** and
