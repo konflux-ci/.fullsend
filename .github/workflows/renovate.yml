@@ -124,7 +124,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          bumps=$(gh pr list --state open --json number,headRefName \
+          bumps=$(gh pr list --state open --limit 1000 \
+            --json number,headRefName \
             --jq '.[] | select(.headRefName | startswith("renovate/")) | .number')
           for pr in $bumps; do
             gh workflow run bump-material.yml -f "pr=$pr"
