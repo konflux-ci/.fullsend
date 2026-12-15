@@ -1,0 +1,90 @@
+name: Renovate
+
+# Renovate proposes the fleet pin bump from renovate.json as one pull
+# request. Nothing else runs it: MintMaker only scans Konflux Components and
+# this repository builds nothing, so the schedule below is the runner.
+#
+# The token is GITHUB_TOKEN. GitHub lets it open pull requests only while the
+# repository setting "Allow GitHub Actions to create and approve pull
+# requests" (Settings > Actions > General > Workflow permissions) stays on.
+# With that setting off, a pull-request write answers 403 "GitHub Actions is
+# not permitted to create or approve pull requests", and Renovate would only
+# log the failure; the probe below fails naming the setting instead. Do not
+# replace GITHUB_TOKEN with a PAT.
+#
+# A manual run defaults to dry_run: true, so it logs the plan and opens
+# nothing. Only the weekly schedule, or a dispatch with dry_run turned off,
+# may open the pull request. Automerge stays off in renovate.json, and this
+# job never pushes to main.
+on:
+  schedule:
+    # Weekly, Monday 06:00 UTC.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log the update plan without opening a pull request
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    name: renovate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Prove the token may open a pull request before Renovate spends a run
+      # finding updates it cannot propose. An empty body is rejected as
+      # incomplete (422) by a token that may open one, so this tests only the
+      # permission and creates nothing; a 403 means the setting above is off.
+      - name: Prove the token may open pull requests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          status=$(curl -sS -o "$RUNNER_TEMP/response.json" -w '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --data '{}' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls")
+          if [ "$status" != 422 ]; then
+            jq -r '.message' "$RUNNER_TEMP/response.json"
+            echo "::error::GITHUB_TOKEN cannot open pull requests: turn on" \
+              '"Allow GitHub Actions to create and approve pull requests"' \
+              "(Settings > Actions > General > Workflow permissions)." >&2
+            exit 1
+          fi
+
+      - name: Renovate (dry run)
+        if: inputs.dry_run
+        uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
+        with:
+          configurationFile: renovate.json
+          token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          LOG_LEVEL: debug
+          # The action's equivalent of `renovate --dry-run`.
+          RENOVATE_DRY_RUN: full
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+
+      - name: Renovate
+        if: ${{ !inputs.dry_run }}
+        uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
+        with:
+          configurationFile: renovate.json
+          token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
