@@ -37,7 +37,6 @@ concurrency:
 
 jobs:
   renovate:
-    name: renovate
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -46,9 +45,9 @@ jobs:
           persist-credentials: false
 
       # Prove the token may open a pull request before Renovate spends a run
-      # finding updates it cannot propose. An empty body is rejected as
-      # incomplete (422) by a token that may open one, so this tests only the
-      # permission and creates nothing; a 403 means the setting above is off.
+      # finding updates it cannot propose. A deliberately incomplete body is
+      # refused with 422 by a token that may open one, so only the permission
+      # is tested and nothing is created; 403 means GitHub refused the write.
       - name: Prove the token may open pull requests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -60,14 +59,27 @@ jobs:
             --header "Accept: application/vnd.github+json" \
             --data '{}' \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls")
-          if [ "$status" != 422 ]; then
-            jq -r '.message' "$RUNNER_TEMP/response.json"
-            echo "::error::GITHUB_TOKEN cannot open pull requests: turn on" \
-              '"Allow GitHub Actions to create and approve pull requests"' \
-              "(Settings > Actions > General > Workflow permissions)." >&2
-            exit 1
-          fi
+          case "$status" in
+            422) ;;  # incomplete, as intended: the permission is there
+            403)
+              echo "::warning::GitHub refused pull-request creation (403):" \
+                "$(jq -r '.message' "$RUNNER_TEMP/response.json")" >&2
+              echo "::error::Turn on \"Allow GitHub Actions to create and" \
+                "approve pull requests\" (Settings > Actions > General >" \
+                "Workflow permissions): GITHUB_TOKEN cannot open them." >&2
+              exit 1
+              ;;
+            *)
+              echo "::error::Pull-request probe returned HTTP $status." >&2
+              cat "$RUNNER_TEMP/response.json" >&2
+              exit 1
+              ;;
+          esac
 
+      # Split in two so the scheduled path carries no RENOVATE_DRY_RUN at
+      # all: an unset variable, not an empty one, has to mean a real run.
+      # `inputs` is empty on the schedule, so this step runs only on a
+      # dispatch, where the input defaults to true.
       - name: Renovate (dry run)
         if: inputs.dry_run
         uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
