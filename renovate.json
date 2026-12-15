@@ -1,5 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "enabledManagers": [
+    "custom.regex"
+  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -23,13 +26,6 @@
       ],
       "groupName": "fullsend fleet pin",
       "automerge": false
-    },
-    {
-      "description": "Pin this repository's GitHub Actions to commit SHAs",
-      "matchManagers": [
-        "github-actions"
-      ],
-      "pinDigests": true
     }
   ]
 }
