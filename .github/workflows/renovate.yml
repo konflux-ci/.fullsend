@@ -93,6 +93,8 @@ jobs:
         uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
         with:
           configurationFile: renovate.json
+          # Renovate 45.38.0 by digest: the `45` tag moves with every 45.x.
+          renovate-image: ghcr.io/renovatebot/renovate@sha256:a1ea1f30a26c3d3ae6fdfcaa1698d715a7c6edb11a20da25f72b29ad39475979
           token: ${{ secrets.GITHUB_TOKEN }}
         env:
           # Debug so the dry-run log names the dependency and its values.
@@ -107,6 +109,8 @@ jobs:
         uses: renovatebot/github-action@cd01a7e29b5091242878d716318b19d554f7ee30 # v48.0.3
         with:
           configurationFile: renovate.json
+          # Renovate 45.38.0 by digest: the `45` tag moves with every 45.x.
+          renovate-image: ghcr.io/renovatebot/renovate@sha256:a1ea1f30a26c3d3ae6fdfcaa1698d715a7c6edb11a20da25f72b29ad39475979
           token: ${{ secrets.GITHUB_TOKEN }}
         env:
           RENOVATE_REPOSITORIES: ${{ github.repository }}
@@ -117,7 +121,8 @@ jobs:
       # never run for the bump. bump-material.yml is a placeholder for
       # KFLUXDP-1494's workflow file and must take its real name and inputs
       # once that lands; until it exists the dispatch fails, which is the
-      # signal, not a silent no-op.
+      # signal, not a silent no-op. The prefix mirrors Renovate's default
+      # branchPrefix, which renovate.json leaves unset.
       - name: Dispatch the material job for each open bump
         if: ${{ !inputs.dry_run }}
         env:
@@ -125,8 +130,10 @@ jobs:
         run: |
           set -euo pipefail
           bumps=$(gh pr list --state open --limit 1000 \
-            --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("renovate/")) | .number')
+            --json number,headRefName,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository == false)
+                       | select(.headRefName | startswith("renovate/"))
+                       | .number')
           for pr in $bumps; do
             gh workflow run bump-material.yml -f "pr=$pr"
           done
