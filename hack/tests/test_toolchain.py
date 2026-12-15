@@ -465,9 +465,24 @@ class FailClosedTests(Fixture):
     def test_a_missing_cosign_is_named_before_anything_downloads(self):
         fleet.find_tool = lambda name: None if name == "cosign" else f"/bin/{name}"
         runner = Runner()
-        message = self.assert_fails(runner, fleet.ToolMissing)
+        with mock.patch.dict(fleet.os.environ, {"COSIGN": ""}):
+            message = self.assert_fails(runner, fleet.ToolMissing)
         self.assertIn("cosign", message)
         self.assertEqual(runner.calls, [])
+
+    def test_cosign_can_come_from_the_environment(self):
+        fleet.find_tool = lambda name: None if name == "cosign" else f"/bin/{name}"
+        with tempfile.NamedTemporaryFile() as binary:
+            os.chmod(binary.name, 0o700)
+            with mock.patch.dict(fleet.os.environ, {"COSIGN": binary.name}):
+                fleet.require_tools()
+                self.assertEqual(fleet.cosign_program(), binary.name)
+
+    def test_an_unusable_cosign_override_is_named(self):
+        with mock.patch.dict(fleet.os.environ, {"COSIGN": "/nope/cosign"}):
+            with self.assertRaises(fleet.ToolMissing) as caught:
+                fleet.require_tools()
+        self.assertIn("COSIGN=/nope/cosign", str(caught.exception))
 
     def test_a_missing_go_is_named(self):
         fleet.find_tool = lambda name: None if name == "go" else f"/bin/{name}"

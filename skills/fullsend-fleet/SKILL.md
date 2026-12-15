@@ -27,10 +27,19 @@ skills/fullsend-fleet/fleet <command> ...
 
 ## Prerequisites
 
-`go` and `cosign` must be on `PATH`. `go` builds `validate-manifest` and the
-probes from the pinned release checkout; `cosign` verifies the release CLI's
-signature before anything runs it. The driver names the missing tool and stops;
-it never falls back to an unsigned download or a stale cached pair.
+`go` and `cosign` are the two tools the pinned toolchain needs. `go` builds
+`validate-manifest` and the probes from the pinned release checkout; `cosign`
+verifies the release CLI's signature before anything runs it. Both are looked
+up on `PATH`, and `cosign` may instead be named by `COSIGN`. The driver names
+the tool it cannot find and stops; it never falls back to an unsigned download
+or a stale cached pair.
+
+Set `COSIGN` to an existing binary when the host keeps `cosign` outside
+`PATH`: the driver checks that path before it downloads anything, and it is
+still the verifier that checks the release. CI needs neither, because
+`sigstore/cosign-installer` puts `cosign` on `PATH`. Building it with
+`go install` needs Go 1.27 or newer, so a host on an older toolchain has to
+supply a released binary.
 
 The CLI it caches is the release's Linux binary, so run the local loop on
 Linux (a macOS host stops with that reason before downloading).
@@ -44,7 +53,7 @@ Linux (a macOS host stops with that reason before downloading).
 | `plan BASE HEAD` | what a branch would touch, before merging it | `hack/plan_apply.py` over the two git revisions |
 | `apply MANIFEST` | converge the fleet by hand | `fullsend repos install --dry-run`, then `install` |
 | `drift MANIFEST [--issues FILE] [--run-url URL]` | what the nightly report would open, update, reopen or close | `hack/drift_report.py` |
-| `bump-review FROM TO` | gather the material for a fullsend bump review | the driver gathers material; the reader's assistant assesses it with the steps below |
+| `bump-review FROM TO` | gather the material for a fullsend bump review (git revisions, not release tags) | the driver gathers material; the reader's assistant assesses it with the steps below |
 | `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | `fullsend agent update`, then `hack/rewrite_pins.py` |
 | `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | `apply`, then `pins`, then `kept_drift` |
 | `fixup MANIFEST OWNER/REPO CHECKOUT` | apply the shim policy and report the kept-drift verdict | `hack/keep_drift.py` |
@@ -171,7 +180,17 @@ for the third.
 breaking-marker list are added here. -->
 
 FROM and TO are git revisions in this repository, such as `origin/main HEAD`
-on a bump pull request. The command is live: it gathers **material** and
+on a bump pull request. For the pull request that moves every manifest, fetch
+its head and review the range, substituting the number of the bump request
+being reviewed:
+
+```
+N=69   # the bump pull request
+git fetch origin "pull/$N/head:pr-$N"
+skills/fullsend-fleet/fleet bump-review origin/main "pr-$N"
+```
+
+The command is live: it gathers **material** and
 prints it. The **assessment** is done by the reader's assistant following the
 steps below; nothing here runs a fullsend agent, on the control plane or
 elsewhere.
