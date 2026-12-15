@@ -446,8 +446,32 @@ def release_assets(ref):
     )
 
 
+def cosign_program():
+    """The verifier's command: $COSIGN when set, else cosign on PATH.
+
+    CI installs cosign with sigstore/cosign-installer and leaves it on PATH.
+    A host that already has a released binary outside PATH sets COSIGN instead
+    of editing PATH; it is still the verifier that checks the release, and it
+    is checked for before anything is downloaded.
+    """
+    return os.environ.get("COSIGN") or "cosign"
+
+
 def require_tools(names=TOOLCHAIN_TOOLS):
     for name in names:
+        if name == "cosign" and os.environ.get("COSIGN"):
+            program = cosign_program()
+            if os.sep in program:
+                found = os.path.isfile(program) and os.access(program, os.X_OK)
+            else:
+                found = find_tool(program)
+            if not found:
+                raise ToolMissing(
+                    f"COSIGN={program} is not an executable file; point it at "
+                    "a cosign binary, or unset it to use cosign on PATH (see "
+                    "skills/fullsend-fleet/SKILL.md)"
+                )
+            continue
         if not find_tool(name):
             raise ToolMissing(
                 f"{name} is required for the pinned toolchain but is not on "
@@ -482,7 +506,7 @@ def _verify_checksums(run, ref, revision, staging):
     checksums = os.path.join(staging, "checksums.txt")
     result = run(
         [
-            "cosign",
+            cosign_program(),
             "verify-blob",
             checksums,
             "--bundle",
@@ -1516,7 +1540,15 @@ def cmd_bump_review(
             "manifests",
         )
         if changed.returncode != EXIT_PASS:
-            raise CannotRun(f"cannot list the changed manifests: {changed.stderr.strip()}")
+            detail = changed.stderr.strip()
+            if "bad revision" in detail or "unknown revision" in detail:
+                detail += (
+                    "\nFROM and TO must be revisions in this repository that "
+                    "hold manifests/**/repos.yaml, such as origin/main and the "
+                    "bump pull request's head; release tags are not revisions "
+                    "here."
+                )
+            raise CannotRun(f"cannot list the changed manifests: {detail}")
         head_manifests = sorted(
             path
             for path in changed.stdout.splitlines()

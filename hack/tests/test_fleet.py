@@ -1649,6 +1649,26 @@ class BumpReviewTests(LocalFixture):
             out.getvalue(),
         )
 
+    def test_a_release_tag_is_explained_not_echoed(self):
+        def run(command, **kwargs):
+            if "diff" in command:
+                return Result(128, "", "fatal: bad revision 'v0.57.1'")
+            return Result()
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_bump_review(
+                "v0.57.1",
+                "v0.59.0",
+                run=run,
+                operator=lambda run: ("tester", "token"),
+                get_json=lambda url, token: None,
+                get_text=lambda url, token: None,
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("bad revision", out.getvalue())
+        self.assertIn("release tags are not revisions here", out.getvalue())
+
     def test_a_missing_schema_stops_the_material(self):
         def fetch_text(url, token):
             if "/v0.58.0/internal/config/config.go" in url:
