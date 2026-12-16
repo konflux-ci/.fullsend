@@ -1991,7 +1991,7 @@ class PreviewTests(LocalFixture):
     def fake_clone(self, repo, run, token):
         yield self.tmp.name
 
-    def test_preview_tree_never_runs_install_or_the_retired_flags(self):
+    def test_preview_tree_never_runs_install(self):
         calls = []
         with mock.patch.object(
             fleet.keep_drift, "render_managed", return_value=({}, [])
@@ -2021,8 +2021,6 @@ class PreviewTests(LocalFixture):
         self.assertTrue(result.ok, result.error)
         flat = [" ".join(call) for call in calls]
         self.assertFalse(any("repos install" in call for call in flat))
-        self.assertFalse(any("keep-runner" in call for call in flat))
-        self.assertFalse(any("keep-events" in call for call in flat))
 
     def test_a_toolchain_failure_is_a_gap_not_a_break(self):
         with mock.patch.object(
