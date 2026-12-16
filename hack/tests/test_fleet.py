@@ -2261,6 +2261,96 @@ class PreviewTests(LocalFixture):
         self.assertEqual(code, 1)
         self.assertIn("decision=removal-to-deliver", out.getvalue())
 
+    def test_pins_failure_reason_prefers_the_rewriter_detail(self):
+        notes = [
+            "  FAIL .github/workflows/auto-merge.yaml: is not a YAML mapping\n"
+            "  FAIL .github/workflows/dep-triage.yaml: is not a YAML mapping",
+            "problem: the rewriter could not check the checkout after agent "
+            "update; harness bases are moved, workflow pins are not",
+        ]
+        reason = fleet.pins_failure_reason(notes)
+        self.assertTrue(
+            reason.startswith(
+                ".github/workflows/auto-merge.yaml: is not a YAML mapping"
+            ),
+            reason,
+        )
+        self.assertIn(".github/workflows/dep-triage.yaml", reason)
+        self.assertIn("harness bases are moved", reason)
+
+    def test_pins_failure_reason_keeps_a_lone_problem_line(self):
+        notes = [
+            "problem: .fullsend/harness/review.yaml has a base: pin but no "
+            "agent in .fullsend/config.yaml registers it; add the agent or "
+            "move the base by hand",
+        ]
+        reason = fleet.pins_failure_reason(notes)
+        self.assertTrue(reason)
+        self.assertIn(".fullsend/harness/review.yaml", reason)
+        self.assertIn("no agent", reason)
+
+    def test_a_pins_failure_reports_the_rewriter_detail(self):
+        def pins(manifest, repo, checkout, run=None, out=print, build=None):
+            out(
+                "  FAIL .github/workflows/auto-merge.yaml: "
+                "is not a YAML mapping"
+            )
+            out(
+                "problem: the rewriter could not check the checkout after "
+                "agent update; harness bases are moved, workflow pins are not"
+            )
+            return fleet.EXIT_CANNOT_CHECK
+
+        with mock.patch.object(
+            fleet.keep_drift, "render_managed", return_value=({}, [])
+        ), mock.patch.object(
+            fleet.keep_drift, "write_updates", return_value=[]
+        ), mock.patch.object(fleet, "cmd_pins", side_effect=pins):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([]),
+            )
+        self.assertFalse(result.checked)
+        self.assertTrue(
+            result.error.startswith(
+                ".github/workflows/auto-merge.yaml: is not a YAML mapping"
+            ),
+            result.error,
+        )
+        self.assertIn("harness bases are moved", result.error)
+
+    def test_preview_promotes_an_indented_fail_note(self):
+        def pins(manifest, repo, checkout, run=None, out=print, build=None):
+            out("  FAIL .github/workflows/x.yaml: is not a YAML mapping")
+            return fleet.EXIT_PASS
+
+        with mock.patch.object(
+            fleet.keep_drift, "render_managed", return_value=({}, [])
+        ), mock.patch.object(
+            fleet.keep_drift, "write_updates", return_value=[]
+        ), mock.patch.object(
+            fleet, "cmd_pins", side_effect=pins
+        ), mock.patch.object(
+            fleet,
+            "kept_drift",
+            return_value=fleet.Decision(
+                fleet.DECISION_CLOSE, "nothing-to-deliver"
+            ),
+        ):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([]),
+            )
+        self.assertTrue(result.ok, result.error)
+        self.assertIn(
+            "FAIL .github/workflows/x.yaml: is not a YAML mapping",
+            result.notes,
+        )
+
 
 
 if __name__ == "__main__":
