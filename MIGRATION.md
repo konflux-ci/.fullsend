@@ -112,7 +112,7 @@ breaks the repositories still using the org shim.
   `hack/check_shim_policy.py` keeps that declaration paired with
   `expected-drift.yaml` in CI, and `hack/keep_drift.py` applies it after
   install. See
-  [Shim policy](docs/shim-policy.md).
+  [The shim](docs/concepts/shim.md).
 
 ## 6. Jira polling on `konflux-ci/konflux-ui`
 
