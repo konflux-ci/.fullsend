@@ -2043,6 +2043,40 @@ def _changed_paths(run, checkout):
     return [path for path in result.stdout.split("\0") if path]
 
 
+def _pins_lines(notes):
+    """Every stripped line of the notes; one note may hold a whole blob."""
+    return [line.strip() for note in notes for line in note.splitlines()]
+
+
+def pins_failure_reason(notes):
+    """The most specific reason the pins step could not check the checkout.
+
+    The rewriter names each file and cause on an indented ``FAIL`` line, or
+    on an ``error:`` line when the checkout cannot be inspected, and
+    ``cmd_pins`` prints its own ``problem:`` wrapper last. The detail wins;
+    the wrapper rides along as context because it says what was left moved.
+    """
+    lines = _pins_lines(notes)
+    details = [
+        line[len(prefix):]
+        for line in lines
+        for prefix in ("FAIL ", "error: ")
+        if line.startswith(prefix)
+    ]
+    wrapper = next(
+        (
+            line[len("problem:"):].strip()
+            for line in reversed(lines)
+            if line.startswith("problem:")
+        ),
+        "",
+    )
+    if details:
+        detail = "; ".join(details)
+        return f"{detail} ({wrapper})" if wrapper else detail
+    return wrapper or "pins could not check"
+
+
 def preview_tree(
     manifest, repo, checkout, pin=None, run=run_command, out=print
 ):
@@ -2122,17 +2156,11 @@ def preview_tree(
         if code not in (EXIT_PASS, EXIT_FAIL):
             for line in pins_notes:
                 note(line)
-            reason = next(
-                (
-                    line
-                    for line in reversed(pins_notes)
-                    if line.startswith(("problem:", "FAIL"))
-                ),
-                "pins could not check",
+            return failure(
+                pins_failure_reason(pins_notes), parsed=True, checked=False
             )
-            return failure(reason, parsed=True, checked=False)
-        for line in pins_notes:
-            if line.startswith(("problem:", "FAIL")):
+        for line in _pins_lines(pins_notes):
+            if line.startswith(("problem:", "FAIL ")):
                 note(line)
         try:
             decision = kept_drift(
