@@ -1,0 +1,58 @@
+name: token-write-probe
+
+# Throwaway. Answers one question and then gets deleted:
+# does a pull_request-triggered job in this repository receive a GITHUB_TOKEN
+# that can WRITE to the pull request, with no GitHub App and no PAT?
+#
+# It runs only for a head branch named probe/token-write, and it comments on its
+# own pull request. Nothing here needs to reach main: for pull_request events on
+# a branch in this repository, GitHub runs the workflow from the head commit.
+#
+# Read the result, then close the PR and delete the branch.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  probe:
+    if: github.event.pull_request.head.ref == 'probe/token-write'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: same-repo check
+        run: |
+          echo "head repo: ${{ github.event.pull_request.head.repo.full_name }}"
+          echo "base repo: ${{ github.repository }}"
+          if [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "PROBE INCONCLUSIVE: head is a fork, so the token is read-only by design."
+            exit 1
+          fi
+
+      - name: read proves the token authenticates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}" --jq '"READ OK: " + .full_name'
+
+      - name: write proves pull-requests write is granted
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh pr comment "${{ github.event.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "token-write-probe: this comment was written by a pull_request-triggered job using only GITHUB_TOKEN. No App, no PAT. Safe to delete."
+          echo "WRITE OK: comment posted with GITHUB_TOKEN"
+
+      - name: what a failure means
+        if: failure()
+        run: |
+          echo "::error::PROBE RESULT: GITHUB_TOKEN could not write to the pull request."
+          echo "If the 'read' step passed and the 'write' step failed with 403, the"
+          echo "repository or organisation is withholding write from pull_request jobs."
+          echo "If the read step also failed, the token did not authenticate at all."
