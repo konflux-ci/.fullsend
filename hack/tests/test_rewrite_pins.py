@@ -121,6 +121,37 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(run(result.contents).changes, [])
 
+    def test_a_comments_only_workflow_is_skipped(self):
+        text = (
+            "# This workflow is disabled.\n"
+            "#\n"
+            "# name: auto-merge\n"
+            "# on: pull_request\n"
+        )
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.contents[WORKFLOW], text)
+
+    def test_a_comments_only_workflow_does_not_stop_other_pins(self):
+        disabled = ".github/workflows/disabled.yaml"
+        text = "# This workflow is disabled.\n# on: pull_request\n"
+        result = run({disabled: text, WORKFLOW: workflow_text()})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.contents[disabled], text)
+        self.assertEqual(
+            result.contents[WORKFLOW], workflow_text(COMMIT, f"# {TAG}")
+        )
+        self.assertEqual([c.path for c in result.changes], [WORKFLOW])
+
+    def test_a_top_level_list_is_still_refused(self):
+        text = "- one\n- two\n"
+        result = run({WORKFLOW: text})
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.contents[WORKFLOW], text)
+        self.assertEqual(len(result.problems), 1)
+        self.assertIn("is not a YAML mapping", result.problems[0])
+
     def test_repository_with_no_pins_is_a_no_change(self):
         text = "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n"
         result = run({WORKFLOW: text, HARNESS: "agent: agents/x.md\n"})
@@ -237,6 +268,18 @@ class WorkflowTests(unittest.TestCase):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_a_comments_only_harness_is_skipped(self):
+        text = (
+            "# This harness is disabled.\n"
+            "#\n"
+            "# image: " + OLD_IMAGE + "\n"
+            "# agent: agents/x.md\n"
+        )
+        result = run({HARNESS: text})
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.changes, [])
+        self.assertEqual(result.contents[HARNESS], text)
+
     def test_a_base_pin_is_reported_and_left_byte_identical(self):
         text = base_text()
         result = run({HARNESS: text})

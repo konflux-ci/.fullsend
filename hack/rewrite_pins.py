@@ -56,6 +56,10 @@ Only the fleet sandbox image (`ghcr.io/fullsend-ai/fullsend-sandbox`) is
 re-pinned. A no-base harness that pins another image, such as the code image
 for its toolchain, is left alone.
 
+An empty or comments-only workflow or harness file parses to no document: it
+has no pins, so it is skipped rather than refused. A document that is present
+but is not a mapping is still refused.
+
 A run that finds only base lines reports them on stdout and exits 0: nothing
 was changed by this tool. Exit status: 0 nothing to do (including a report-only
 run), 1 pins changed, 2 could not check (a malformed pin, an unreadable or
@@ -289,10 +293,17 @@ def _input_problems(tag, commit, sandbox_image):
 
 
 def _compose(path, text):
+    """The document's mapping node, or None when it has no document.
+
+    An empty or comments-only file has no node and no problem; a document
+    that is present but is not a mapping is a problem.
+    """
     try:
         node = yaml.compose(text)
     except yaml.YAMLError as exc:
         return None, f"{path}: does not parse as YAML: {exc}"
+    if node is None:
+        return None, None
     if not isinstance(node, yaml.MappingNode):
         return None, f"{path}: is not a YAML mapping"
     return node, None
