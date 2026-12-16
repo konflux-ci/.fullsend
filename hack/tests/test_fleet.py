@@ -2351,6 +2351,22 @@ class PreviewTests(LocalFixture):
             result.notes,
         )
 
+    def test_pins_failure_reason_keeps_a_rewriter_error_line(self):
+        notes = [
+            "error: .github/workflows/x.yaml: 'utf-8' codec can't decode "
+            "byte 0xff",
+            "problem: the rewriter could not check the checkout after agent "
+            "update; harness bases are moved, workflow pins are not",
+        ]
+        reason = fleet.pins_failure_reason(notes)
+        self.assertTrue(
+            reason.startswith(
+                ".github/workflows/x.yaml: 'utf-8' codec can't decode"
+            ),
+            reason,
+        )
+        self.assertIn("harness bases are moved", reason)
+
 
 
 if __name__ == "__main__":

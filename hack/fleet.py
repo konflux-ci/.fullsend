@@ -2051,13 +2051,17 @@ def _pins_lines(notes):
 def pins_failure_reason(notes):
     """The most specific reason the pins step could not check the checkout.
 
-    The rewriter names each file and cause on an indented ``FAIL`` line and
+    The rewriter names each file and cause on an indented ``FAIL`` line, or
+    on an ``error:`` line when the checkout cannot be inspected, and
     ``cmd_pins`` prints its own ``problem:`` wrapper last. The detail wins;
     the wrapper rides along as context because it says what was left moved.
     """
     lines = _pins_lines(notes)
-    failures = [
-        line[len("FAIL "):] for line in lines if line.startswith("FAIL ")
+    details = [
+        line[len(prefix):]
+        for line in lines
+        for prefix in ("FAIL ", "error: ")
+        if line.startswith(prefix)
     ]
     wrapper = next(
         (
@@ -2067,8 +2071,8 @@ def pins_failure_reason(notes):
         ),
         "",
     )
-    if failures:
-        detail = "; ".join(failures)
+    if details:
+        detail = "; ".join(details)
         return f"{detail} ({wrapper})" if wrapper else detail
     return wrapper or "pins could not check"
 
