@@ -44,6 +44,7 @@ def run_command(command, **kwargs):
 SHIM_PATH = check_shim_policy.SHIM_PATH
 POLICY_FILE = check_shim_policy.POLICY_FILE
 EXPECTED_FILE = check_shim_policy.EXPECTED_FILE
+REMOVAL_MARKER = "install would remove"
 
 RUNNER_LINE = re.compile(r"^(\s*)(runner_image|runs-on):[ \t]+(\S+)[ \t]*$")
 RUNNER_KEY = re.compile(r"^\s*runs-on:")
@@ -176,12 +177,14 @@ def keep_drift(
     if not entries:
         out(f"{repo}: no shim-policy entry; left untouched")
     render = render or (
-        lambda path, name, branch: _render_from_release(
+        lambda path, name, branch: render_managed(
             path, name, branch, run, out, probes
         )
     )
     try:
         rendered = render(manifest, repo, checkout)
+        if isinstance(rendered, tuple):
+            rendered, _ = rendered
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
@@ -218,7 +221,7 @@ def require_targets(
     if not entries:
         return
     try:
-        rendered = _render_from_release(
+        rendered, _ = render_managed(
             manifest, repo, checkout, run, out, probes
         )
     except SystemExit as exc:
@@ -315,8 +318,13 @@ def _preview():
     return _PREVIEW
 
 
-def _render_from_release(manifest, repo, checkout, run, out, probes=None):
-    """Render the managed set from the manifest's release, as install would."""
+def render_managed(manifest, repo, checkout, run, out, probes=None):
+    """Render the managed set from the manifest's release, as install would.
+
+    Returns `(files, removals)`: the bytes install would write for each managed
+    path, and the managed paths install would delete. The fix-up deletes
+    nothing, so callers carry the removals as a report instead.
+    """
     preview, tag, commit, _ = _release_inputs(manifest, run, probes)
     try:
         managed = fullsend_ownership.managed_paths(commit)
@@ -331,17 +339,19 @@ def _render_from_release(manifest, repo, checkout, run, out, probes=None):
         except FileNotFoundError:
             present[path] = None
     rendered = {}
+    removals = []
     for path, action in preview.plan(managed, rendered_config, present):
         if action == preview.LEAVE_ALONE:
             out(f"{repo}: {path} exists but is not managed by fullsend; left alone")
             continue
         if action == preview.REMOVE:
-            out(f"{repo}: install would remove {path}; this fix-up deletes nothing")
+            out(f"{repo}: {REMOVAL_MARKER} {path}; this fix-up deletes nothing")
+            removals.append(path)
             continue
         rendered[path] = preview.render_file(
             path, rendered_config, present.get(path), manifest, repo, commit, tag
         )
-    return rendered
+    return rendered, removals
 
 
 def _probe_install(preview, directories=()):
@@ -457,7 +467,7 @@ def _default_commit(checkout, run):
     return commit
 
 
-def write_updates(checkout, files, changed, out=print):
+def write_updates(checkout, files, changed, out=print, announce="applied the policy"):
     """Write the changed rendered files into the checkout; delete nothing."""
     root = os.path.realpath(checkout)
     written = []
@@ -477,7 +487,7 @@ def write_updates(checkout, files, changed, out=print):
         os.makedirs(os.path.dirname(real), exist_ok=True)
         with open(real, "w", encoding="utf-8") as handle:
             handle.write(files[path])
-        out(f"{path}: applied the policy")
+        out(f"{path}: {announce}")
         written.append(path)
     return written
 

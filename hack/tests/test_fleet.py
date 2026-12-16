@@ -6,11 +6,13 @@ The delegation tests patch a rule inside a hack/ tool and expect the wrapper's
 verdict to move with it, so a copied rule fails them.
 """
 
+import contextlib
 import importlib.util
 import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -1980,6 +1982,287 @@ class FixupTests(LocalFixture):
             )
         self.assertEqual(code, 2)
         self.assertIn("cannot map event", out.getvalue())
+
+
+
+
+class PreviewTests(LocalFixture):
+    @contextlib.contextmanager
+    def fake_clone(self, repo, run, token):
+        yield self.tmp.name
+
+    def test_preview_tree_never_runs_install_or_the_retired_flags(self):
+        calls = []
+        with mock.patch.object(
+            fleet.keep_drift, "render_managed", return_value=({}, [])
+        ), mock.patch.object(
+            fleet.keep_drift, "write_updates", return_value=[]
+        ), mock.patch.object(
+            fleet, "cmd_pins", return_value=0
+        ), mock.patch.object(
+            fleet,
+            "kept_drift",
+            return_value=fleet.Decision(
+                fleet.DECISION_CLOSE, "nothing-to-deliver"
+            ),
+        ), mock.patch.object(
+            fleet, "cmd_apply", side_effect=AssertionError("a real install ran")
+        ), mock.patch.object(
+            fleet,
+            "install_commands",
+            side_effect=AssertionError("a real install was built"),
+        ):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([], calls),
+            )
+        self.assertTrue(result.ok, result.error)
+        flat = [" ".join(call) for call in calls]
+        self.assertFalse(any("repos install" in call for call in flat))
+        self.assertFalse(any("keep-runner" in call for call in flat))
+        self.assertFalse(any("keep-events" in call for call in flat))
+
+    def test_a_toolchain_failure_is_a_gap_not_a_break(self):
+        with mock.patch.object(
+            fleet, "ensure", side_effect=fleet.ToolchainError("no toolchain")
+        ):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([]),
+            )
+        self.assertFalse(result.checked)
+        verdict = fleet.review.classify(
+            fleet.review.AXIS_CONFIG,
+            fleet.review.RenderSet(True, True, {}),
+            fleet.review.RenderSet(
+                result.parsed,
+                result.ok,
+                result.files,
+                result.error,
+                checked=result.checked,
+            ),
+        )
+        self.assertEqual(verdict.verdict, fleet.review.VERDICT_CANNOT_CHECK)
+
+    def test_preview_prints_the_diff_and_returns_changed(self):
+        preview = fleet.Preview(
+            True,
+            True,
+            "kept-differences",
+            "diff --git a/x b/x\n",
+            "",
+            {},
+            (),
+        )
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet, "_clone_checkout", self.fake_clone
+        ), mock.patch.object(fleet, "preview_tree", return_value=preview):
+            code = fleet.cmd_preview(
+                self.repo_manifest,
+                NAME,
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                out=out.write,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("diff --git a/x b/x", out.getvalue())
+        self.assertIn(
+            f"preview: repo={NAME} decision=diff-to-deliver", out.getvalue()
+        )
+
+    def test_preview_nothing_to_deliver_returns_pass(self):
+        preview = fleet.Preview(
+            True, True, "nothing-to-deliver", "", "", {}, ()
+        )
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet, "_clone_checkout", self.fake_clone
+        ), mock.patch.object(fleet, "preview_tree", return_value=preview):
+            code = fleet.cmd_preview(
+                self.repo_manifest,
+                NAME,
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                out=out.write,
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("decision=nothing-to-deliver", out.getvalue())
+
+    def test_preview_could_not_check_returns_two(self):
+        preview = fleet.Preview(
+            False, True, "", "", "renderer missing", {}, ()
+        )
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet, "_clone_checkout", self.fake_clone
+        ), mock.patch.object(fleet, "preview_tree", return_value=preview):
+            code = fleet.cmd_preview(
+                self.repo_manifest,
+                NAME,
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                out=out.write,
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("problem: renderer missing", out.getvalue())
+
+    def test_preview_write_stages_the_deliverable(self):
+        preview = fleet.Preview(
+            True,
+            True,
+            "kept-differences",
+            "diff\n",
+            "",
+            {".fullsend/config.yaml": "version: '1'\n"},
+            (),
+        )
+        target = os.path.join(self.tmp.name, "written")
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet, "_clone_checkout", self.fake_clone
+        ), mock.patch.object(fleet, "preview_tree", return_value=preview):
+            code = fleet.cmd_preview(
+                self.repo_manifest,
+                NAME,
+                write=target,
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                out=out.write,
+            )
+        self.assertEqual(code, 1)
+        with open(
+            os.path.join(target, ".fullsend", "config.yaml"), encoding="utf-8"
+        ) as handle:
+            self.assertEqual(handle.read(), "version: '1'\n")
+
+    def test_a_pins_failure_is_a_gap_not_a_break(self):
+        with mock.patch.object(
+            fleet.keep_drift, "render_managed", return_value=({}, [])
+        ), mock.patch.object(
+            fleet.keep_drift, "write_updates", return_value=[]
+        ), mock.patch.object(fleet, "cmd_pins", return_value=2):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([]),
+            )
+        self.assertTrue(result.parsed)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.checked)
+        verdict = fleet.review.classify(
+            fleet.review.AXIS_CONFIG,
+            fleet.review.RenderSet(True, True, {}),
+            fleet.review.RenderSet(
+                result.parsed,
+                result.ok,
+                result.files,
+                result.error,
+                checked=result.checked,
+            ),
+        )
+        self.assertEqual(verdict.verdict, fleet.review.VERDICT_CANNOT_CHECK)
+
+    def test_a_git_staging_failure_is_a_gap_not_a_break(self):
+        with mock.patch.object(
+            fleet.keep_drift, "render_managed", return_value=({}, [])
+        ), mock.patch.object(
+            fleet.keep_drift, "write_updates", return_value=[]
+        ), mock.patch.object(
+            fleet, "cmd_pins", return_value=0
+        ), mock.patch.object(
+            fleet,
+            "kept_drift",
+            return_value=fleet.Decision(
+                fleet.DECISION_CLOSE, "nothing-to-deliver"
+            ),
+        ):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake(
+                    [("add", Result(1, "", "cannot add"))]
+                ),
+            )
+        self.assertFalse(result.ok)
+        self.assertFalse(result.checked)
+        self.assertIn("cannot add", result.error)
+
+    def test_a_probe_failure_is_a_render_rejection(self):
+        with mock.patch.object(
+            fleet.keep_drift,
+            "render_managed",
+            side_effect=SystemExit("probe failed"),
+        ):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([]),
+            )
+        self.assertTrue(result.parsed)
+        self.assertTrue(result.checked)
+        self.assertIn("probe failed", result.error)
+        verdict = fleet.review.classify(
+            fleet.review.AXIS_CONFIG,
+            fleet.review.RenderSet(True, True, {}),
+            fleet.review.RenderSet(
+                result.parsed,
+                result.ok,
+                result.files,
+                result.error,
+                checked=result.checked,
+            ),
+        )
+        self.assertEqual(verdict.verdict, fleet.review.VERDICT_BREAKS)
+
+    def test_the_clone_is_private_unique_and_removed(self):
+        def clone(command, **kwargs):
+            if "clone" in command:
+                os.makedirs(command[-1])
+            return Result()
+
+        run = self.run_fake([("clone", clone)])
+        with fleet._clone_checkout(NAME, run, "token") as first:
+            parent = os.path.dirname(first)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(parent).st_mode), 0o700
+            )
+            with fleet._clone_checkout(NAME, run, "token") as second:
+                self.assertNotEqual(first, second)
+        self.assertFalse(os.path.exists(parent))
+
+    def test_preview_reports_a_planned_removal_as_a_deliverable(self):
+        preview = fleet.Preview(
+            ok=True,
+            parsed=True,
+            decision="nothing-to-deliver",
+            diff="",
+            error="",
+            files={},
+            notes=(),
+            removals=(".github/workflows/fullsend-poll-jira.yml",),
+        )
+        out = io.StringIO()
+        with mock.patch.object(
+            fleet, "_clone_checkout", self.fake_clone
+        ), mock.patch.object(fleet, "preview_tree", return_value=preview):
+            code = fleet.cmd_preview(
+                self.repo_manifest,
+                NAME,
+                run=self.run_fake([]),
+                operator=lambda run: ("tester", "token"),
+                out=out.write,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("decision=removal-to-deliver", out.getvalue())
+
 
 
 if __name__ == "__main__":

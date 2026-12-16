@@ -57,6 +57,8 @@ Linux (a macOS host stops with that reason before downloading).
 | `pins MANIFEST OWNER/REPO CHECKOUT` | move the pins install does not write, on the branch install opened | `fullsend agent update`, then `hack/rewrite_pins.py` |
 | `converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]` | install, pins and the kept-drift decision in one order | `apply`, then `pins`, then `kept_drift` |
 | `fixup MANIFEST OWNER/REPO CHECKOUT` | apply the shim policy and report the kept-drift verdict | `hack/keep_drift.py` |
+| `preview MANIFEST OWNER/REPO [--write DIR]` | render what converge would deliver for one repository, into a throwaway clone | `hack/keep_drift.py`'s renderer, `hack/rewrite_pins.py`, and the kept-drift fix-up |
+| `review BASE HEAD [--format md\|json]` | render two revisions and classify the change per repository | `hack/plan_apply.py`, `preview`, and `hack/review.py` |
 | `toolchain MANIFEST` | produce (or reuse) the manifest's ref toolchain and print where it is | the verified release CLI, `validate-manifest`, and the probes |
 
 Command notes:
@@ -299,6 +301,47 @@ the same repository, and `converge` checks that before install and pins. A
 repository with no policy entry is left untouched. A slot or event the render
 cannot map is exit 2. The same function is `converge`'s last step; the shell
 wrapper is `hack/probes/keep-drift.sh`.
+
+## preview
+
+`preview MANIFEST OWNER/REPO [--write DIR]` is `converge` with the writer
+swapped. It clones the repository with `git clone --depth 1` into a private,
+unique `$TMPDIR/<owner>-<repo>-*` directory, renders the managed set from the
+manifest's `fullsend_ref`, runs the pins install does not write, applies the
+repository's `shim-policy.yaml` entry with `hack/keep_drift.py`, and prints
+the diff against the clone's origin default branch. The clone is removed when
+the command finishes. It never runs `repos install`, never passes
+`--keep-runner` or `--keep-events`, and never touches the working tree.
+
+`--write DIR` writes the changed files into DIR so they can be committed and
+pushed; it does not commit, and a planned removal is reported, not applied.
+A pending removal is a deliverable: `preview` says `removal-to-deliver` and
+exits 1, and `--write` names the path instead of staging its deletion.
+
+Exit 0 nothing to deliver, 1 a diff or removal to deliver, 2 could not check.
+
+## review
+
+`review BASE HEAD` renders the same preview twice per touched repository and
+classifies the result. The axis is read from the diff: a moved
+`github.fullsend_ref` is a **pin bump** (the CLIs vary, the manifests are
+held constant); otherwise it is a **config change** (the manifests vary, the
+pin is held). Both the axis and the two pins are named in the output. Scope
+comes from `hack/plan_apply.py` and the revisioned `shim-policy.yaml`
+sidecars; a manifest-wide setting such as the pin is attributed to every
+repository that manifest still declares, and a policy-only edit is attributed
+to the repository its entry names.
+
+Per repository the verdict is `same`, `changes` or `breaks`; a side that
+could not be attempted at all (clone, authentication, toolchain) is
+`could-not-check` and states the gap. On a pin bump it also carries
+`regression` (the old CLI rendered, the new one did not), `repaired` (the new
+CLI rendered where the old one did not) or `both-fail`. `needs-newer-ref`
+marks a pin bump whose head manifests parse at the new pin but not at ours.
+`--format md` is a pull-request comment; `--format json` is for an agent. Exit
+0 when every repository is `same`, 1 when anything needs attention, 2 when any
+could not be checked.
+
 
 ## Tests
 
