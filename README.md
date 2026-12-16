@@ -25,6 +25,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/drift_report.py` | Decides the nightly drift issues for one manifest: one record per repository (`open`, `update`, `reopen`, `close`, `none`) plus the stable issue body, from a `repos status --json` payload and the existing issues. The decision function closes an open issue when drift is made only of fields a reviewed `expected-drift.yaml` declares, and lists only the undeclared fields in a mixed report. The job that acts on the records is KFLUXDP-1474. |
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
+| `hack/review.py` | Classifies a fleet review: the axis from whether the diff moves `github.fullsend_ref`, and per repository `same` / `changes` / `breaks` / `could-not-check`, plus the pin-only `regression` / `repaired` / `both-fail`. Inputs are two parsed manifest (and shim-policy) sets and two render sets; it reads no forge. |
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
 | `hack/keep_drift.py` | Renders the managed set from the manifest's `fullsend_ref` and applies a `shim-policy.yaml` entry after install: the parameterised `runs-on:` slot takes `runs_on`, every `runner_image:` slot takes the optional `runner_image`, and the shim's `on:` keeps the declared events with the release's `types:`. Writes only the declared files that differ from the checkout; deletes nothing. |
 | `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
@@ -70,7 +71,8 @@ is committed today:
 ## Converging a change
 
 To run the loop locally — `validate`, `status`, `plan`, `apply`, `drift`,
-`bump-review`, `pins`, `converge`, `fixup` — use the skill at
+`bump-review`, `pins`, `converge`, `fixup`, `preview`, `review` — use the
+skill at
 [`skills/fullsend-fleet/SKILL.md`](skills/fullsend-fleet/SKILL.md). It wraps
 the `hack/` tools with your own token and gives the verdicts CI would. It does
 not replace the pull-request gate or the nightly report.

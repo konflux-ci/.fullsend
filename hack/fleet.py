@@ -24,6 +24,8 @@ usage:
   fleet.py converge MANIFEST OWNER/REPO CHECKOUT [--dry-run]
   fleet.py bump-review FROM TO
   fleet.py fixup MANIFEST OWNER/REPO CHECKOUT
+  fleet.py preview MANIFEST OWNER/REPO [--write DIR]
+  fleet.py review BASE HEAD [--format md|json]
 
 Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
 2 could not check.
@@ -63,6 +65,7 @@ import check_status  # noqa: E402
 import drift_report  # noqa: E402
 import keep_drift  # noqa: E402
 import plan_apply  # noqa: E402
+import review  # noqa: E402
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -106,6 +109,31 @@ class Decision(NamedTuple):
 
 DECISION_CLOSE = "close"
 DECISION_OPEN = "leave-open"
+
+
+class Preview(NamedTuple):
+    """What one preview rendered, decided, and would write.
+
+    `checked` is False when the preview never reached a verdict because the
+    toolchain or the clone was unavailable; that is a gap, not a finding.
+    """
+
+    ok: bool
+    parsed: bool
+    decision: str
+    diff: str
+    error: str
+    files: dict
+    notes: tuple
+    removals: tuple = ()
+    checked: bool = True
+
+
+class Side(NamedTuple):
+    """One revision's materialized manifests and the pin they agree on."""
+
+    paths: dict
+    pin: str
 
 
 class Build(NamedTuple):
@@ -914,30 +942,43 @@ def committed_manifest(revision, manifest, run):
     return shown.stdout
 
 
-def read_git_revision(revision, run):
-    """One revision's manifests, parsed by the planner's own strict reader."""
+def _stage_revision(revision, root, wanted, run):
+    """Write the `manifests` files at `revision` that `wanted` selects."""
     names = git(run, "ls-tree", "-z", "-r", "--name-only", revision, "--", "manifests")
     if names.returncode != EXIT_PASS:
         raise CannotRun(
             f"cannot list manifests at {revision}: {names.stderr.strip()}"
         )
+    paths = {}
+    for relative in names.stdout.split("\0"):
+        if not relative or not wanted(relative):
+            continue
+        shown = git(run, "show", f"{revision}:{relative}")
+        if shown.returncode != EXIT_PASS:
+            raise CannotRun(
+                f"cannot read {relative} at {revision}: "
+                f"{shown.stderr.strip()}"
+            )
+        destination = os.path.join(root, relative)
+        try:
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            with open(destination, "w", encoding="utf-8") as handle:
+                handle.write(shown.stdout)
+        except OSError as exc:
+            raise CannotRun(f"cannot stage {relative}: {exc}") from exc
+        paths[relative] = destination
+    return paths
+
+
+def read_git_revision(revision, run):
+    """One revision's manifests, parsed by the planner's own strict reader."""
     with tempfile.TemporaryDirectory() as root:
-        for relative in names.stdout.split("\0"):
-            if not relative or os.path.basename(relative) != "repos.yaml":
-                continue
-            shown = git(run, "show", f"{revision}:{relative}")
-            if shown.returncode != EXIT_PASS:
-                raise CannotRun(
-                    f"cannot read {relative} at {revision}: "
-                    f"{shown.stderr.strip()}"
-                )
-            destination = os.path.join(root, relative)
-            try:
-                os.makedirs(os.path.dirname(destination), exist_ok=True)
-                with open(destination, "w", encoding="utf-8") as handle:
-                    handle.write(shown.stdout)
-            except OSError as exc:
-                raise CannotRun(f"cannot stage {relative}: {exc}") from exc
+        _stage_revision(
+            revision,
+            root,
+            lambda relative: os.path.basename(relative) == plan_apply.MANIFEST_NAME,
+            run,
+        )
         try:
             return plan_apply.read_revision(root, revision)
         except plan_apply.CannotPlan as exc:
@@ -1179,7 +1220,7 @@ def harness_diff(path, before, after, checkout):
     )
 
 
-def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
+def cmd_pins(manifest, repo, checkout, run=run_command, out=print, build=None):
     if not os.path.isfile(REWRITER):
         out(
             "pins is not available yet: it depends on KFLUXDP-1482. Running "
@@ -1201,7 +1242,7 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print):
         return EXIT_CANNOT_CHECK
     try:
         tag = read_manifest_ref(manifest)
-        build = ensure(tag, manifest, run, out)
+        build = build or ensure(tag, manifest, run, out)
         image = resolve_sandbox_image(build.source)
         pairs = harnesses_with_base(checkout)
         agents_sha = resolve_agents_sha(tag, run) if pairs else None
@@ -1876,6 +1917,501 @@ def cmd_fixup(manifest, repo, checkout, run=run_command, out=print):
     return EXIT_PASS
 
 
+CLONE_HELPER = (
+    '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+)
+
+
+def _token_run(run, token):
+    """Run git with the operator's token in its environment.
+
+    The clone's credential helper reads `$GH_TOKEN`; passing it only to git
+    keeps the token out of the command line, out of every printed error, and
+    out of the renderer's environment.
+    """
+
+    def wrapped(command, **kwargs):
+        if command and command[0] == "git":
+            env = dict(kwargs.pop("env", None) or os.environ)
+            env["GH_TOKEN"] = token
+            kwargs["env"] = env
+        return run(command, **kwargs)
+
+    return wrapped
+
+
+@contextlib.contextmanager
+def _clone_checkout(repo, run, token):
+    """A throwaway `--depth 1` clone of `repo` in a private `$TMPDIR` dir.
+
+    `fullsend repos install` rewrites the file it is handed even on a no-op, so
+    every render happens here, never in the working tree. Each invocation gets
+    its own private (0700) directory, so concurrent runs cannot share or race
+    it, and the directory is removed when the caller is done.
+    """
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo or "") is None:
+        raise CannotRun(f"{repo!r} is not an OWNER/REPO name")
+    parent = tempfile.mkdtemp(prefix=repo.replace("/", "-") + "-")
+    path = os.path.join(parent, "repo")
+    try:
+        url = f"https://github.com/{repo}.git"
+        result = run(
+            [
+                "git",
+                "-c",
+                f"credential.helper={CLONE_HELPER}",
+                "clone",
+                "--depth",
+                "1",
+                "--no-tags",
+                url,
+                path,
+            ],
+            env=dict(os.environ, GH_TOKEN=token),
+        )
+        if result.returncode != EXIT_PASS:
+            raise CannotRun(f"cannot clone {repo}: {result.stderr.strip()}")
+        configured = run(
+            [
+                "git",
+                "-C",
+                path,
+                "config",
+                "--local",
+                "credential.helper",
+                CLONE_HELPER,
+            ]
+        )
+        if configured.returncode != EXIT_PASS:
+            raise CannotRun(
+                f"cannot configure the clone of {repo}: "
+                f"{configured.stderr.strip()}"
+            )
+        yield path
+    finally:
+        shutil.rmtree(parent, ignore_errors=True)
+
+def _pin_variant(manifest, pin):
+    """A temporary manifest whose only change is `github.fullsend_ref`.
+
+    The pin bump review holds the manifests constant and varies the CLI, so
+    the head manifest is rendered once at each side's pin. The variant and its
+    sidecars live in a throwaway directory, so overriding a pin never writes
+    beside the manifest it was given.
+    """
+    if read_manifest_ref(manifest) == pin:
+        return manifest, None
+    try:
+        doc = yaml.safe_load(read_text(manifest))
+    except yaml.YAMLError as exc:
+        raise CannotRun(f"{manifest} does not parse as YAML: {exc}") from exc
+    github = doc.get("github") if isinstance(doc, dict) else None
+    if not isinstance(github, dict):
+        raise CannotRun(f"{manifest} has no github mapping")
+    github["fullsend_ref"] = pin
+    directory = tempfile.mkdtemp(prefix="review-pin-")
+    path = os.path.join(directory, os.path.basename(manifest))
+    try:
+        with open(path, "w", encoding="utf-8") as output:
+            yaml.safe_dump(doc, output, sort_keys=False)
+        source_dir = os.path.dirname(os.path.abspath(manifest))
+        for name in (keep_drift.EXPECTED_FILE, keep_drift.POLICY_FILE):
+            source = os.path.join(source_dir, name)
+            if os.path.exists(source):
+                shutil.copyfile(source, os.path.join(directory, name))
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return path, directory
+
+
+def _changed_paths(run, checkout):
+    result = run(
+        [
+            "git",
+            "-C",
+            checkout,
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            "-z",
+        ]
+    )
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot list the checkout diff: {result.stderr.strip()}")
+    return [path for path in result.stdout.split("\0") if path]
+
+
+def preview_tree(
+    manifest, repo, checkout, pin=None, run=run_command, out=print
+):
+    """Render, pins and fix-up in one checkout; never install.
+
+    The ordering mirrors `converge` with the writer swapped: render, then the
+    pins install does not write, then the shim-policy fix-up and the same
+    decision against the remote default branch. The plain render is written
+    first, so a repository with no policy entry stays byte-identical to it.
+
+    A failure to *attempt* the render (toolchain, pins, git) is `checked=False`
+    and is reported as a gap; a rendered manifest the pinned CLI rejects is
+    `checked=True` and is a verdict about the change.
+    """
+    notes = []
+
+    def note(text):
+        notes.append(text)
+        out(text)
+
+    def failure(error, *, parsed, checked):
+        return Preview(
+            ok=False,
+            parsed=parsed,
+            decision="",
+            diff="",
+            error=error,
+            files={},
+            notes=tuple(notes),
+            removals=(),
+            checked=checked,
+        )
+
+    variant = None
+    try:
+        target = manifest
+        if pin is not None and read_manifest_ref(manifest) != pin:
+            target, variant = _pin_variant(manifest, pin)
+        ref = pin or read_manifest_ref(target)
+        try:
+            build = ensure(ref, target, run, out)
+        except ToolchainError as exc:
+            return failure(str(exc), parsed=False, checked=False)
+        validation = run([build.validator, target])
+        if validation.returncode != EXIT_PASS:
+            error = (validation.stdout + validation.stderr).strip()
+            return failure(
+                error or f"{target} does not validate at {ref}",
+                parsed=False,
+                checked=True,
+            )
+        try:
+            rendered, removals = keep_drift.render_managed(
+                target,
+                repo,
+                checkout,
+                run=run,
+                out=note,
+                probes=build.destination,
+            )
+        except SystemExit as exc:
+            return failure(str(exc.code), parsed=True, checked=True)
+        except (keep_drift.CannotKeep, ValueError) as exc:
+            return failure(str(exc), parsed=True, checked=True)
+        except CannotRun as exc:
+            return failure(str(exc), parsed=True, checked=False)
+        try:
+            keep_drift.write_updates(
+                checkout, rendered, sorted(rendered), out=note
+            )
+        except keep_drift.CannotKeep as exc:
+            return failure(str(exc), parsed=True, checked=False)
+        pins_notes = []
+        code = cmd_pins(
+            target, repo, checkout, run=run, out=pins_notes.append, build=build
+        )
+        if code not in (EXIT_PASS, EXIT_FAIL):
+            for line in pins_notes:
+                note(line)
+            reason = next(
+                (
+                    line
+                    for line in reversed(pins_notes)
+                    if line.startswith(("problem:", "FAIL"))
+                ),
+                "pins could not check",
+            )
+            return failure(reason, parsed=True, checked=False)
+        for line in pins_notes:
+            if line.startswith(("problem:", "FAIL")):
+                note(line)
+        try:
+            decision = kept_drift(
+                target,
+                repo,
+                checkout,
+                run=run,
+                out=note,
+                probes=build.destination,
+            )
+        except CannotRun as exc:
+            return failure(str(exc), parsed=True, checked=False)
+        staged = run(["git", "-C", checkout, "add", "-A"])
+        if staged.returncode != EXIT_PASS:
+            return failure(
+                staged.stderr.strip() or "cannot stage the checkout",
+                parsed=True,
+                checked=False,
+            )
+        shown = run(
+            [
+                "git",
+                "-C",
+                checkout,
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+            ]
+        )
+        if shown.returncode != EXIT_PASS:
+            return failure(
+                shown.stderr.strip() or "cannot read the checkout diff",
+                parsed=True,
+                checked=False,
+            )
+        files = {
+            path: read_text(os.path.join(checkout, path))
+            for path in _changed_paths(run, checkout)
+        }
+        if removals:
+            phrase = "removal-to-deliver"
+        elif decision.decision == DECISION_CLOSE:
+            phrase = "nothing-to-deliver"
+        else:
+            phrase = "kept-differences"
+        return Preview(
+            ok=True,
+            parsed=True,
+            decision=phrase,
+            diff=shown.stdout,
+            error="",
+            files=files,
+            notes=tuple(notes),
+            removals=tuple(removals),
+        )
+    except ToolchainError as exc:
+        return failure(str(exc), parsed=False, checked=False)
+    except keep_drift.CannotKeep as exc:
+        return failure(str(exc), parsed=True, checked=True)
+    except CannotRun as exc:
+        return failure(str(exc), parsed=True, checked=False)
+    finally:
+        if variant:
+            shutil.rmtree(variant, ignore_errors=True)
+
+
+def cmd_preview(
+    manifest, repo, write=None, run=run_command, operator=operator, out=print
+):
+    """Render what converge would deliver for one repository, into a clone."""
+    token = authenticate(run, operator, out)
+    run = _token_run(run, token)
+    try:
+        with _clone_checkout(repo, run, token) as checkout:
+            result = preview_tree(manifest, repo, checkout, run=run, out=out)
+            if result.diff:
+                out(result.diff.rstrip())
+            if write and result.ok:
+                keep_drift.write_updates(
+                    write,
+                    result.files,
+                    sorted(result.files),
+                    out=out,
+                    announce="written",
+                )
+                for path in result.removals:
+                    out(f"{path}: --write does not stage deletions; remove it")
+    except (CannotRun, keep_drift.CannotKeep) as exc:
+        out(f"problem: {exc}")
+        out(f"preview: repo={repo} decision=could-not-check")
+        return EXIT_CANNOT_CHECK
+    if not result.ok:
+        out(f"problem: {result.error}")
+        out(f"preview: repo={repo} decision=could-not-check")
+        return EXIT_CANNOT_CHECK
+    if result.removals:
+        out(f"preview: repo={repo} decision=removal-to-deliver")
+        return EXIT_FAIL
+    if result.decision == "nothing-to-deliver":
+        out(f"preview: repo={repo} decision=nothing-to-deliver")
+        return EXIT_PASS
+    out(f"preview: repo={repo} decision=diff-to-deliver")
+    return EXIT_FAIL
+
+
+def _materialize_revision(ref, root, run=run_command):
+    """Every manifest and sidecar at `ref`, written under `root`."""
+    paths = _stage_revision(
+        ref,
+        root,
+        lambda relative: relative.endswith((".yaml", ".yml")),
+        run,
+    )
+    if not any(
+        os.path.basename(path) == plan_apply.MANIFEST_NAME for path in paths
+    ):
+        raise CannotRun(f"{ref} holds no manifests/{plan_apply.MANIFEST_NAME}")
+    return paths
+
+
+def _render_side(manifest, repo, pin, token, run, out=lambda text: None):
+    """One side of a review: the render set the classifier reads, and notes."""
+    if manifest is None:
+        return (
+            review.RenderSet(
+                parsed=True,
+                ok=False,
+                files={},
+                error="the repository is not declared in this revision",
+            ),
+            (),
+        )
+    try:
+        with _clone_checkout(repo, run, token) as checkout:
+            result = preview_tree(
+                manifest, repo, checkout, pin=pin, run=run, out=out
+            )
+    except CannotRun as exc:
+        return review.RenderSet(False, False, {}, str(exc), checked=False), ()
+    return (
+        review.RenderSet(
+            result.parsed,
+            result.ok,
+            result.files,
+            result.error,
+            removals=result.removals,
+            checked=result.checked,
+        ),
+        result.notes,
+    )
+
+
+def _review_repository(touch, axis, base, head, render):
+    if touch.change == "removed":
+        return review.RepoVerdict(
+            review.VERDICT_CHANGES,
+            None,
+            False,
+            "removed from the head manifest; nothing to render",
+        )
+    head_manifest = head.paths.get(touch.manifest) if touch.manifest else None
+    if head_manifest is None:
+        return review.RepoVerdict(
+            review.VERDICT_BREAKS,
+            None,
+            False,
+            f"the head revision does not declare {touch.name}",
+        )
+    if axis == review.AXIS_PIN:
+        base_manifest = head_manifest
+    else:
+        base_manifest = (
+            base.paths.get(touch.manifest_before)
+            if touch.manifest_before
+            else None
+        )
+    base_set, base_notes = render(base_manifest, base.pin)
+    head_set, head_notes = render(head_manifest, head.pin)
+    verdict = review.classify(axis, base_set, head_set)
+    if any(
+        keep_drift.REMOVAL_MARKER in note
+        for note in base_notes + head_notes
+    ):
+        note = "a planned removal is reported, not applied"
+        verdict = verdict._replace(
+            detail=note if not verdict.detail else f"{verdict.detail}; {note}"
+        )
+    return verdict
+
+
+def _policy_texts(paths):
+    """The `shim-policy.yaml` text beside each materialized manifest."""
+    texts = {}
+    for relative, local in paths.items():
+        if os.path.basename(relative) != plan_apply.MANIFEST_NAME:
+            continue
+        policy = os.path.join(os.path.dirname(local), keep_drift.POLICY_FILE)
+        texts[relative] = read_text(policy) if os.path.exists(policy) else None
+    return texts
+
+
+def cmd_review(
+    base, head, fmt="md", run=run_command, operator=operator, out=print
+):
+    """Render two revisions and classify the change per touched repository."""
+    try:
+        base_docs = read_git_revision(base, run)
+        head_docs = read_git_revision(head, run)
+        axis = review.detect_axis(base_docs, head_docs)
+        base_pin = review.agreed_ref(base_docs)
+        head_pin = review.agreed_ref(head_docs)
+    except (CannotRun, plan_apply.CannotPlan, review.CannotReview) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    try:
+        with tempfile.TemporaryDirectory() as base_root:
+            with tempfile.TemporaryDirectory() as head_root:
+                base_side = Side(
+                    _materialize_revision(base, base_root, run), base_pin
+                )
+                head_side = Side(
+                    _materialize_revision(head, head_root, run), head_pin
+                )
+                touches = review.touched(
+                    base_docs,
+                    head_docs,
+                    _policy_texts(base_side.paths),
+                    _policy_texts(head_side.paths),
+                )
+                renderable = any(
+                    touch.change != "removed" for touch in touches
+                )
+                if renderable:
+                    token = authenticate(
+                        run,
+                        operator,
+                        lambda text: print(text, file=sys.stderr),
+                    )
+                    run = _token_run(run, token)
+                else:
+                    token = None
+
+                def renderer(repo):
+                    return lambda manifest, pin: _render_side(
+                        manifest, repo, pin, token, run, lambda text: None
+                    )
+
+                rows = []
+                for touch in touches:
+                    verdict = _review_repository(
+                        touch,
+                        axis,
+                        base_side,
+                        head_side,
+                        renderer(touch.name),
+                    )
+                    rows.append((touch, verdict))
+    except (CannotRun, review.CannotReview) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    notes = []
+    if axis == review.AXIS_PIN and (
+        any(touch.change not in ("settings", "removed") for touch in touches)
+        or review.other_settings_changed(base_docs, head_docs)
+    ):
+        notes.append(
+            "This range also edits declarations, manifest-wide settings or "
+            "shim policy. The pin axis holds the head manifests constant on "
+            "both sides, so those edits are not isolated; review the config "
+            "change as a separate range."
+        )
+    report = review.build_report(
+        base, head, axis, base_pin, head_pin, rows, notes
+    )
+    out(review.to_json(report) if fmt == "json" else review.to_markdown(report))
+    return review.exit_status(report)
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Run the local fullsend operator loop."
@@ -1932,6 +2468,22 @@ def main(argv):
     fixup.add_argument("manifest")
     fixup.add_argument("repo")
     fixup.add_argument("checkout")
+    preview = commands.add_parser(
+        "preview", help="render what converge would deliver for one repository"
+    )
+    preview.add_argument("manifest")
+    preview.add_argument("repo")
+    preview.add_argument(
+        "--write", help="write the deliverable into DIR; never commits"
+    )
+    fleet_review = commands.add_parser(
+        "review", help="render two revisions and classify the change"
+    )
+    fleet_review.add_argument("base")
+    fleet_review.add_argument("head")
+    fleet_review.add_argument(
+        "--format", choices=("md", "json"), default="md"
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1958,6 +2510,12 @@ def main(argv):
                 args.checkout,
                 dry_run=args.dry_run,
             )
+        if args.command == "preview":
+            return cmd_preview(
+                args.manifest, args.repo, write=args.write
+            )
+        if args.command == "review":
+            return cmd_review(args.base, args.head, fmt=args.format)
         return cmd_fixup(args.manifest, args.repo, args.checkout)
     except CannotRun as exc:
         print(f"problem: {exc}")
