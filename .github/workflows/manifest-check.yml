@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   discover:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       manifests: ${{ steps.list.outputs.manifests }}
     steps:
@@ -42,7 +42,7 @@ jobs:
   # resolve to a release commit fails here, before any manifest is judged.
   pin:
     name: fleet-pin
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -104,7 +104,7 @@ jobs:
   overlap:
     name: manifest-overlap
     needs: discover
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -118,7 +118,7 @@ jobs:
   validate:
     name: validate-manifest (${{ matrix.manifest }})
     needs: [discover, pin]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -164,7 +164,7 @@ jobs:
     name: manifests-checked
     needs: [pin, overlap, validate]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Fail if any manifest check failed or was cancelled
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
