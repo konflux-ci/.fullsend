@@ -452,7 +452,7 @@ class LocalFixture(unittest.TestCase):
     def whoami(self, seen):
         def operator(run):
             seen.append("who")
-            return "tester", "token"
+            return fleet.Identity("tester"), "token"
 
         return operator
 
@@ -464,6 +464,55 @@ class LocalFixture(unittest.TestCase):
             ("ls-tree", Result(0, RELATIVE + "\0")),
             ("show", Result(0, base_text)),
         ]
+
+
+class AuthenticationTests(unittest.TestCase):
+    def authenticate_with(self, login, out):
+        return fleet.authenticate(
+            None,
+            lambda run: (
+                fleet.identify("token", login),
+                "token",
+            ),
+            out.write,
+        )
+
+    def test_a_forbidden_login_lookup_still_returns_the_token(self):
+        def forbidden(token):
+            raise fleet.IdentityUnreadable("403")
+
+        out = io.StringIO()
+        token = self.authenticate_with(forbidden, out)
+        self.assertEqual(token, "token")
+        self.assertEqual(
+            out.getvalue(),
+            "carrying on with the token; "
+            "identity not readable from GET /user: 403",
+        )
+
+    def test_operator_token_still_rejects_a_missing_token(self):
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}
+        ):
+            with self.assertRaises(fleet.CannotRun) as caught:
+                fleet.operator_token(lambda command, **options: Result(1))
+        self.assertIn("GH_TOKEN", str(caught.exception))
+        self.assertIn("GITHUB_TOKEN", str(caught.exception))
+
+    def test_a_working_login_lookup_prints_the_login_unchanged(self):
+        out = io.StringIO()
+        token = self.authenticate_with(lambda token: "tester", out)
+        self.assertEqual(token, "token")
+        self.assertEqual(out.getvalue(), "authenticated as tester")
+
+    def test_an_unreadable_login_never_claims_the_token_is_authenticated(self):
+        def broken(token):
+            raise fleet.IdentityUnreadable("401 Bad credentials")
+
+        identity = fleet.identify("token", broken)
+        self.assertTrue(
+            identity.note.startswith("carrying on with the token;")
+        )
 
 
 class BuildCacheTests(LocalFixture):
@@ -768,6 +817,28 @@ class EntryTests(LocalFixture):
         self.assertTrue(out.getvalue().startswith("authenticated as tester"))
         self.assertIn("verdict: pass", out.getvalue())
 
+    def test_status_reaches_the_forge_when_the_login_is_unreadable(self):
+        responses = self.status_responses(Result(0, payload()))
+        out = io.StringIO()
+
+        def forbidden(token):
+            raise fleet.IdentityUnreadable("403")
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "token"}):
+            with mock.patch.object(fleet, "github_login", forbidden):
+                with redirect_stdout(out):
+                    code, result = fleet.live_status(
+                        self.repo_manifest,
+                        self.run_fake(responses),
+                        fleet.operator,
+                        print,
+                    )
+        self.assertEqual(code, fleet.EXIT_PASS, out.getvalue())
+        self.assertEqual(result, payload())
+        self.assertTrue(
+            out.getvalue().startswith("carrying on with the token")
+        )
+
     def test_status_uses_the_expected_drift_sidecar(self):
         with open(self.repo_manifest, "w", encoding="utf-8") as handle:
             handle.write(manifest(roles=["fullsend", "coder"]))
@@ -792,7 +863,7 @@ class EntryTests(LocalFixture):
             code = fleet.cmd_status(
                 self.repo_manifest,
                 run=self.run_fake(responses),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("declared expected", out.getvalue())
@@ -807,7 +878,7 @@ class EntryTests(LocalFixture):
             code = fleet.cmd_status(
                 self.repo_manifest,
                 run=self.run_fake(responses),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("origin/main", out.getvalue())
@@ -824,7 +895,7 @@ class EntryTests(LocalFixture):
             code = fleet.cmd_status(
                 self.repo_manifest,
                 run=self.run_fake(responses),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("cannot read", out.getvalue())
@@ -840,7 +911,7 @@ class EntryTests(LocalFixture):
             code = fleet.cmd_status(
                 self.repo_manifest,
                 run=self.run_fake(responses),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("new against origin/main", out.getvalue())
@@ -1278,7 +1349,7 @@ class ConvergeTests(LocalFixture):
                 NAME,
                 checkout,
                 run=self.run_fake(responses, calls),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 0, out.getvalue())
         flat = [" ".join(call) if isinstance(call, list) else call for call in calls]
@@ -1358,7 +1429,7 @@ class ConvergeTests(LocalFixture):
                 NAME,
                 self.pins_checkout(),
                 run=self.run_fake(responses, calls),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 1, out.getvalue())
         self.assertIn("reason=manifest-refused", out.getvalue())
@@ -1388,7 +1459,7 @@ class ConvergeTests(LocalFixture):
                 NAME,
                 self.pins_checkout(),
                 run=self.run_fake(responses, calls),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn(
@@ -1420,7 +1491,7 @@ class ConvergeTests(LocalFixture):
                 NAME,
                 self.pins_checkout(),
                 run=self.run_fake(responses, calls),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn(
@@ -1445,7 +1516,7 @@ class ConvergeTests(LocalFixture):
                 self.pins_checkout(),
                 dry_run=True,
                 run=self.run_fake(responses, calls),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 0, out.getvalue())
         flat = [" ".join(call) for call in calls]
@@ -1479,7 +1550,7 @@ class ConvergeTests(LocalFixture):
                 NAME,
                 self.pins_checkout(),
                 run=self.run_fake(responses, calls),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn(
@@ -1600,7 +1671,7 @@ class BumpReviewTests(LocalFixture):
                 "main",
                 "bump",
                 run=self.run_fake(calls, tag_revision),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=self.fetch_json,
                 get_text=self.fetch_text,
             )
@@ -1641,7 +1712,7 @@ class BumpReviewTests(LocalFixture):
                 "main",
                 "bump",
                 run=run,
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=self.fetch_json,
                 get_text=self.fetch_text,
             )
@@ -1663,7 +1734,7 @@ class BumpReviewTests(LocalFixture):
                 "v0.57.1",
                 "v0.59.0",
                 run=run,
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=lambda url, token: None,
                 get_text=lambda url, token: None,
             )
@@ -1683,7 +1754,7 @@ class BumpReviewTests(LocalFixture):
                 "main",
                 "bump",
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=self.fetch_json,
                 get_text=fetch_text,
             )
@@ -1704,7 +1775,7 @@ class BumpReviewTests(LocalFixture):
                 "main",
                 "bump",
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=fetch_json,
                 get_text=self.fetch_text,
             )
@@ -1723,7 +1794,7 @@ class BumpReviewTests(LocalFixture):
                 "main",
                 "bump",
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=fetch_json,
                 get_text=self.fetch_text,
             )
@@ -1916,7 +1987,7 @@ class ApplyEntryTests(LocalFixture):
             code = fleet.cmd_apply(
                 manifest_path,
                 run=run,
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
             )
         self.assertEqual(code, 1, out.getvalue())
         self.assertIn("changed during the dry run", out.getvalue())
@@ -2064,7 +2135,7 @@ class PreviewTests(LocalFixture):
                 self.repo_manifest,
                 NAME,
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 out=out.write,
             )
         self.assertEqual(code, 1)
@@ -2085,7 +2156,7 @@ class PreviewTests(LocalFixture):
                 self.repo_manifest,
                 NAME,
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 out=out.write,
             )
         self.assertEqual(code, 0)
@@ -2103,7 +2174,7 @@ class PreviewTests(LocalFixture):
                 self.repo_manifest,
                 NAME,
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 out=out.write,
             )
         self.assertEqual(code, 2)
@@ -2129,7 +2200,7 @@ class PreviewTests(LocalFixture):
                 NAME,
                 write=target,
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 out=out.write,
             )
         self.assertEqual(code, 1)
@@ -2255,7 +2326,7 @@ class PreviewTests(LocalFixture):
                 self.repo_manifest,
                 NAME,
                 run=self.run_fake([]),
-                operator=lambda run: ("tester", "token"),
+                operator=lambda run: (fleet.Identity("tester"), "token"),
                 out=out.write,
             )
         self.assertEqual(code, 1)

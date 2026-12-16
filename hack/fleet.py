@@ -14,6 +14,10 @@ I/O; the `cmd_*` functions do the reading, git and subprocess work and print.
 It does not replace the pull-request gate or the nightly report. Nothing here
 blocks a merge and nothing here runs on a schedule.
 
+Identity is advisory. `GET /user` is unavailable to installation tokens, so
+`authenticate()` prints the login when it can and otherwise carries on with
+the token; only the token's presence is required.
+
 usage:
   fleet.py validate [MANIFEST ...]
   fleet.py status MANIFEST
@@ -98,6 +102,20 @@ class Verdict(NamedTuple):
 
 class CannotRun(Exception):
     """A local condition the wrapper cannot judge; always exit 2, never a pass."""
+
+
+class IdentityUnreadable(Exception):
+    """`GET /user` did not reveal the token's owner; identity is advisory."""
+
+
+class Identity(NamedTuple):
+    """The best-effort owner of a token, or the note that replaces it.
+
+    Exactly one of `login` and `note` is set.
+    """
+
+    login: str | None
+    note: str | None = None
 
 
 class Decision(NamedTuple):
@@ -838,22 +856,39 @@ def github_login(token):
         with urllib.request.urlopen(request, timeout=30) as response:
             login = json.loads(response.read().decode()).get("login")
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise CannotRun(f"could not confirm who is authenticated: {exc}") from exc
+        raise IdentityUnreadable(
+            f"could not confirm who is authenticated: {exc}"
+        ) from exc
     if not login:
-        raise CannotRun("the GitHub API returned no login for this token")
+        raise IdentityUnreadable(
+            "the GitHub API returned no login for this token"
+        )
     return login
 
 
+def identify(token, login):
+    """Best-effort identity for `token`; no lookup failure blocks a run."""
+    fallback = "identity not readable from GET /user"
+    try:
+        return Identity(login(token))
+    except Exception as exc:
+        return Identity(None, f"carrying on with the token; {fallback}: {exc}")
+
+
 def operator(run=run_command):
-    """Who is authenticated and the token to hand the pinned CLI."""
+    """The best-effort identity and the token to hand the pinned CLI."""
     token = operator_token(run)
-    return github_login(token), token
+    return identify(token, github_login), token
 
 
 def authenticate(run, operator, out):
-    """Print who is authenticated and return the token for the child process."""
-    login, token = operator(run)
-    out(f"authenticated as {login}")
+    """Print the best-effort identity and return the token for the child process."""
+    identity, token = operator(run)
+    out(
+        f"authenticated as {identity.login}"
+        if identity.login
+        else identity.note
+    )
     return token
 
 
