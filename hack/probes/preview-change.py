@@ -14,26 +14,19 @@ The probes come from the pinned toolchain `hack/fleet.py` caches for the
 manifest's ref, beside the verified CLI built from that same commit. The
 preview refuses to run when the record beside the probes names another commit.
 
-    preview-change.py <manifest> <owner/repo> [--keep-runner] [--keep-events]
-                      [--write DIR]
+    preview-change.py <manifest> <owner/repo> [--write DIR]
 
-**--keep-runner** substitutes the runner image the repo uses today
-(`runner_image:` / `runs-on:`) into the rendered files. That is the option 2
-workflow: keep the real upgrade changes, drop the GitHub runner churn that comes
-from `config.DefaultGHRunner` being compiled in (fullsend-ai/fullsend#10015).
-
-**--keep-events** splices the repo's current `on:` block back into the rendered
-shim, so a repo that deliberately narrowed its workflow events keeps its
-subscription. The shim template always subscribes to issues, issue_comment,
-pull_request and pull_request_review, and no manifest field selects them yet.
-A repo using this is NOT converged: its bytes differ from the render, so
-`repos status` reports drift and `status-gate` stays red until the template
-learns to follow the config's triggers.
+A repository that deliberately differs from the render declares the difference
+in the `shim-policy.yaml` beside its manifest, paired with a shim field in
+`expected-drift.yaml`; `hack/keep_drift.py` applies it at the fix-up step, and
+`hack/fleet.py preview` shows the declared result.
 
 **--write DIR** writes the resulting files into DIR so they can be committed and
-pushed as a PR instead of accepting the installer's PR. It does not stage
-deletions: a managed Jira poller that must be removed is reported, and the
-operator removes it in the branch that applies DIR.
+pushed as a PR instead of accepting the installer's PR. The files are the raw
+render: a repository that declares a difference in `shim-policy.yaml` needs
+`hack/fleet.py preview --write` so the declaration is applied. It does not
+stage deletions: a managed Jira poller that must be removed is reported, and
+the operator removes it in the branch that applies DIR.
 
 Exit status: 0 when the resulting files match the repo, 1 when they differ.
 """
@@ -75,8 +68,6 @@ RENDER = "render"
 REMOVE = "remove"
 LEAVE_ALONE = "leave alone"
 POLLER_PATH = fullsend_ownership.POLLER_PATH
-RUNNER_PATTERNS = (re.compile(r"^(\s*runner_image:\s*)(\S+)\s*$"), re.compile(r"^(\s*runs-on:\s*)(\S+)\s*$"))
-TOP_LEVEL = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*:")
 
 
 def token() -> str:
@@ -281,69 +272,6 @@ def plan(managed, rendered_config: str, present: dict) -> list[tuple[str, str]]:
     return actions
 
 
-def runner_values(text: str | None, pattern: re.Pattern[str]) -> list[str]:
-    """The runner images a file sets for one key, in file order.
-
-    Per key, not per file: a repo can run `runner_image: ubuntu-24.04` for the
-    agent job and `runs-on: ubuntu-26.04` for a companion job, and keeping one
-    value for both would silently move one of them.
-    """
-    values = []
-    if not text:
-        return values
-    for line in text.splitlines():
-        match = pattern.match(line)
-        if match and match.group(2).startswith("ubuntu-"):
-            values.append(match.group(2))
-    return values
-
-
-def keep_runner(rendered: str, current: str | None, keep: bool) -> str:
-    """Re-apply the repo's current runner image(s) to the rendered text."""
-    if not keep:
-        return rendered
-    wanted = [runner_values(current, pattern) for pattern in RUNNER_PATTERNS]
-    if not any(wanted):
-        return rendered
-    seen = [0] * len(RUNNER_PATTERNS)
-    lines = []
-    for line in rendered.splitlines(keepends=True):
-        for index, pattern in enumerate(RUNNER_PATTERNS):
-            match = pattern.match(line.rstrip("\n"))
-            if not match or not match.group(2).startswith("ubuntu-"):
-                continue
-            values = wanted[index]
-            if values:
-                line = f"{match.group(1)}{values[min(seen[index], len(values) - 1)]}\n"
-            seen[index] += 1
-            break
-        lines.append(line)
-    return "".join(lines)
-
-
-def on_block(text: str) -> tuple[int, int] | None:
-    """Line range of the top-level `on:` block in a workflow, or None."""
-    lines = text.splitlines(keepends=True)
-    start = next((i for i, line in enumerate(lines) if line.startswith("on:")), None)
-    if start is None:
-        return None
-    end = start + 1
-    while end < len(lines) and not TOP_LEVEL.match(lines[end]):
-        end += 1
-    return start, end
-
-
-def keep_events(rendered: str, current: str | None, keep: bool) -> str:
-    """Re-apply the repo's current workflow `on:` block to the rendered shim."""
-    if not keep or not current:
-        return rendered
-    wanted, have = on_block(current), on_block(rendered)
-    if not wanted or not have:
-        return rendered
-    cur, ren = current.splitlines(keepends=True), rendered.splitlines(keepends=True)
-    return "".join(ren[: have[0]] + cur[wanted[0]: wanted[1]] + ren[have[1]:])
-
-
 def main() -> int:
     global tok, PROBE_BINARY
     parser = argparse.ArgumentParser()
@@ -351,8 +279,6 @@ def main() -> int:
     parser.add_argument("repo")
     parser.add_argument("--ref", default=None)
     parser.add_argument("--tag", default=None)
-    parser.add_argument("--keep-runner", action="store_true")
-    parser.add_argument("--keep-events", action="store_true")
     parser.add_argument("--write", default=None)
     args = parser.parse_args()
 
@@ -392,12 +318,6 @@ def main() -> int:
             desired = render_file(
                 path, rendered_config, current, args.manifest, args.repo, ref, tag
             )
-            # The fork stub deliberately runs on a GitHub-hosted runner, so the
-            # repo's runner image must not be substituted into it.
-            if path != FORK_PATH:
-                desired = keep_runner(desired, current, args.keep_runner)
-            if path == SHIM_PATH:
-                desired = keep_events(desired, current, args.keep_events)
         if args.write and action == REMOVE:
             print(
                 f"{args.repo}: --write does not stage deletions; "
@@ -421,9 +341,7 @@ def main() -> int:
             print(line)
         print()
     if not changed:
-        kept = [n for n, on in (("runner image preserved", args.keep_runner),
-                                ("workflow events preserved", args.keep_events)) if on]
-        print(f"{args.repo}: no changes" + (f" ({', '.join(kept)})" if kept else ""))
+        print(f"{args.repo}: no changes")
     return 1 if changed else 0
 
 

@@ -158,10 +158,11 @@ Two are the pinned installer's:
 
 - The renderer compiles in the default GitHub runner (`ubuntu-24.04`) and the
   shim's full event list. A repository that keeps another image or a narrower
-  `on:` block declares it in `shim-policy.yaml` beside its manifest, and
-  `fixup`/`converge` applies the declaration after install. To review bytes
-  before publishing, use `hack/probes/preview-change.py ... --keep-runner
-  --keep-events`; the declared path is the supported one.
+  `on:` block declares it in `shim-policy.yaml` beside its manifest, paired
+  with the shim field in `expected-drift.yaml` (see `docs/shim-policy.md`),
+  and `fixup`/`converge` applies the declaration after install. To review the
+  bytes before publishing, declare it in `shim-policy.yaml`, then `preview`
+  shows the result.
 - Install commits carry no `Signed-off-by`. Where a managed repository
   requires one, set `signoff: true` for that entry in the manifest (the pinned
   installer supports it as a manifest field), or amend the generated pull
@@ -310,8 +311,8 @@ unique `$TMPDIR/<owner>-<repo>-*` directory, renders the managed set from the
 manifest's `fullsend_ref`, runs the pins install does not write, applies the
 repository's `shim-policy.yaml` entry with `hack/keep_drift.py`, and prints
 the diff against the clone's origin default branch. The clone is removed when
-the command finishes. It never runs `repos install`, never passes
-`--keep-runner` or `--keep-events`, and never touches the working tree.
+the command finishes. It never runs `repos install` and never touches the
+working tree.
 
 `--write DIR` writes the changed files into DIR so they can be committed and
 pushed; it does not commit, and a planned removal is reported, not applied.

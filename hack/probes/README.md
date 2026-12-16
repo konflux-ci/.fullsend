@@ -11,7 +11,7 @@ sane. Nothing here is part of the shipped scaffold.
 | `main.go` | render the bytes `install` would write, for repos it refuses to touch | **Transitional** — retired once every repo is adopted; `repos status --json` and `install --dry-run` cover the same ground afterwards. `fullsend-ai/.fullsend` has no equivalent. |
 | `build.sh` | standalone builder for the probes; the driver no longer needs it, because it builds the same source into the ref's toolchain cache | **Transitional**, same as `main.go` |
 | `config-drift.py` | renders each manifest entry and compares it with the repo's live config; also flags configs that fail to parse (duplicate YAML keys) | **Transitional** — superseded by `manifest-check.yml` + `drift-report.yml` once the fleet repo's manifest plane is live. |
-| `preview-change.py` | shows exactly what `repos install` would change for one repo, before a PR exists; `--keep-runner` drops the GitHub runner churn, `--keep-events` keeps a repo's narrowed workflow triggers, and `--write DIR` produces commit-ready files | **Stays** while `config.DefaultGHRunner` cannot be declared per repo (fullsend-ai/fullsend#10015). |
+| `preview-change.py` | shows exactly what `repos install` would change for one repo, before a PR exists; `--write DIR` writes those bytes into a directory | **Stays** — the preview tool; preservation is the fix-up's job. |
 | `keep-drift.sh` | applies a repository's `shim-policy.yaml` declaration to the branch install opened; writes only the declared files that differ and deletes nothing | **Stays** until fullsend can declare the runner and the shim's events per entry. |
 | `commit-message.py`, `standardize-commits.sh` | force the 72-column title/body and a `Signed-off-by` on commits we push | **Stays** — every PR `fullsend repos install` opens carries `chore: update fullsend per-repo installation` with no sign-off, which fails gitlint wherever it is enabled. Applies to future installs, not just this migration. |
 | `update-harness-pins` (not written) | refresh `base: agents@<sha>#sha256=` in repo-owned harness files | **Deferred** — see `KFLUXDP-1448`; may not be needed at all if those files move into the manifest. |
@@ -91,38 +91,32 @@ sat broken on `main`.
 
 ## Previewing an install instead of accepting its PR
 
-`repos install` opens its own PR, and that PR carries whatever the renderer emits
-— including the GitHub runner image, which is compiled in (`ubuntu-24.04`) and
-cannot be declared per repo yet. When the PR contains a real upgrade plus that
-noise, prefer producing the change yourself:
+`repos install` opens its own PR, and that PR carries whatever the renderer
+emits. `preview-change.py` shows those bytes for one repository:
 
 ```
-./preview-change.py manifests/konflux-ci/repos.yaml konflux-ci/konflux-ci --keep-runner
-./preview-change.py manifests/konflux-ci/repos.yaml konflux-ci/konflux-ci --keep-runner --write /tmp/w
+./preview-change.py manifests/konflux-ci/integration/repos.yaml konflux-ci/clair-in-ci-db
+./preview-change.py manifests/konflux-ci/integration/repos.yaml konflux-ci/clair-in-ci-db --write /tmp/w
 ```
 
 The first form only diffs (nothing is written to the repo); the second leaves
-commit-ready files in `/tmp/w`, with the repo's current `runner_image:` /
-`runs-on:` values substituted back in, each key keeping its own value. `--write`
-stages files only: a planned removal is printed, not applied, so remove that
-path in the branch that takes the files. Commit and push those as a normal PR. Know what you are taking on: the result differs
-from the render, so `repos status` will report drift for those files and the
-next install will propose the runner change again — acceptable as a stopgap, not
-as a permanent state.
+the same bytes in `/tmp/w`. `--write` stages files only: a planned removal is
+printed, not applied, so remove that path in the branch that takes the files.
+This is the raw render: do not commit it for a repository that declares a
+difference in `shim-policy.yaml`.
 
-`--keep-events` does the same for the shim's `on:` block. The template always
-subscribes to `issues`, `issue_comment`, `pull_request` and
-`pull_request_review`, and no manifest field selects them yet, so a repo that
-deliberately went comment-only (`build-service`, `image-controller`) gets the
-full set back on converge. The flag splices the repo's current block over the
-rendered one, so the agents' own triggers — all `comment_added` — and the
-workflow subscription agree.
+A repository that deliberately keeps a runner image or a narrower `on:` block
+declares it in `shim-policy.yaml` beside its manifest, paired with the shim
+field in the manifest's `expected-drift.yaml`; the fix-up applies the
+declaration after install. Preview the declared result instead, adding
+`--write DIR` to stage the files it would deliver:
 
-Same bargain as `--keep-runner`, and sharper: the repo's bytes no longer match
-the render, so `repos status` reports drift and `status-gate` stays red for that
-repo. Use it only where the narrower subscription is deliberate policy, record
-the repo as not-yet-clean, and drop the flag when the template follows the
-config's triggers (ADR 0061, fullsend-ai/fullsend#2888).
+```
+skills/fullsend-fleet/fleet preview manifests/konflux-ci/vanguard/repos.yaml konflux-ci/konflux-ci
+```
+
+See [Holding a declared difference after
+install](#holding-a-declared-difference-after-install).
 
 ## Holding a declared difference after install
 
