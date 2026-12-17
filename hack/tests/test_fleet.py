@@ -976,6 +976,31 @@ class EntryTests(LocalFixture):
         self.assertIn('"action": "open"', out.getvalue())
 
 
+class LocalAgentsTests(unittest.TestCase):
+    """local_agents mirrors AgentEntry.DerivedName: the source names the agent."""
+
+    def test_a_source_without_a_name_derives_the_basename(self):
+        mapping = fleet.local_agents(
+            "agents:\n  - source: harness/review.yaml\n"
+        )
+        self.assertEqual(mapping, {"harness/review.yaml": "review"})
+
+    def test_a_source_fragment_is_not_part_of_the_derived_name(self):
+        source = "harness/review.yaml#sha256=" + "a" * 64
+        mapping = fleet.local_agents(f"agents:\n  - source: {source}\n")
+        self.assertEqual(mapping, {source: "review"})
+
+    def test_a_present_name_wins_over_the_source(self):
+        mapping = fleet.local_agents(
+            "agents:\n  - name: custom\n    source: harness/other.yaml\n"
+        )
+        self.assertEqual(mapping, {"harness/other.yaml": "custom"})
+
+    def test_an_entry_with_neither_name_nor_source_is_skipped(self):
+        mapping = fleet.local_agents("agents:\n  - trigger: event.x\n")
+        self.assertEqual(mapping, {})
+
+
 class PinsTests(LocalFixture):
     def test_pins_refuses_while_the_rewriter_is_absent(self):
         fleet.REWRITER = os.path.join(self.tmp.name, "missing.py")

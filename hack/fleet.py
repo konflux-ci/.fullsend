@@ -1193,7 +1193,13 @@ def local_agents(config_text):
             continue
         name = entry.get("name")
         source = entry.get("source")
-        if not isinstance(name, str) or not isinstance(source, str):
+        if not isinstance(source, str):
+            continue
+        if name is None or name == "":
+            # Mirror AgentEntry.DerivedName: a source names its agent.
+            path = source.rsplit("#", 1)[0]
+            name = os.path.splitext(os.path.basename(path))[0]
+        if not isinstance(name, str) or not name:
             continue
         if source.startswith(("http://", "https://")):
             continue
