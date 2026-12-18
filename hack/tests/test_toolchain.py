@@ -166,11 +166,13 @@ class Fixture(unittest.TestCase):
         self.hack = os.path.join(self.tmp.name, "hack")
         os.makedirs(os.path.join(self.hack, "manifest-validator"))
         os.makedirs(os.path.join(self.hack, "config-renderer"))
+        os.makedirs(os.path.join(self.hack, "release-facts"))
         os.makedirs(os.path.join(self.hack, "fleetmanifest"))
         for path, text in (
             ("build-fullsend.sh", "#!/bin/sh\n"),
             ("manifest-validator/main.go", "package main\n"),
             ("config-renderer/main.go", "package main\n"),
+            ("release-facts/main.go", "package main\n"),
             ("fleetmanifest/manifest.go", "package fleetmanifest\n"),
         ):
             with open(os.path.join(self.hack, path), "w") as handle:
@@ -418,7 +420,7 @@ class EnsureTests(Fixture):
         self.assertTrue(runner.calls)
         self.assertNotEqual(build.destination, self.destination())
 
-    def test_the_checkout_is_exported_for_managed_paths(self):
+    def test_the_checkout_is_exported(self):
         build = self.ensure(Runner())
         self.assertEqual(os.environ.get("FULLSEND_SRC"), build.source)
 

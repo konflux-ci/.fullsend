@@ -671,10 +671,11 @@ class RendererArtifactTests(unittest.TestCase):
         path = os.path.join(root, name)
         os.makedirs(path, mode=0o700)
         os.chmod(path, directory_mode)
-        binary = os.path.join(path, "config-renderer")
-        with open(binary, "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\n")
-        os.chmod(binary, binary_mode)
+        for name in ("config-renderer", "release-facts"):
+            binary = os.path.join(path, name)
+            with open(binary, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n")
+            os.chmod(binary, binary_mode)
         record = os.path.join(path, "fullsend-source-revision")
         with open(record, "w", encoding="utf-8") as handle:
             handle.write("a" * 40 + "\n")

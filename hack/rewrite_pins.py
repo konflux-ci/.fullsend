@@ -26,18 +26,23 @@ Everything is discovered from the files, never from a maintained list. The
 files are composed as YAML and only the scalar spans holding a pin are
 rewritten, so a quoted key, a flow mapping, or a `run: |` block cannot hide or
 fake one. A file that does not parse is reported, never guessed at. A path
-`hack/fullsend_ownership.py` calls managed is refused without exception: the
+`release-facts managed-paths` calls managed is refused without exception: the
 preview renders those files, this tool never edits them.
 
-The CLI asks `fullsend_ownership.managed_paths` which paths the release owns,
-and that reads the pinned fullsend source from `$FULLSEND_SRC`. The caller must
-point it at the checkout it built from the manifest's `fullsend_ref`; without
-it this tool cannot tell a managed path from a user file and exits 2. A
+The CLI asks the pinned toolchain's `release-facts managed-paths` (which
+reports `scaffold.CollectPerRepoInstallFiles`) which paths the release owns.
+The caller must pass the binary built from the manifest's `fullsend_ref`;
+without it this tool cannot tell a managed path from a user file and exits 2. A
 caller that already holds the managed set can pass it to
 `rewrite(..., managed=...)` and skip the lookup.
 
 usage:
   rewrite_pins.py CHECKOUT_DIR --tag TAG --commit SHA --sandbox-image REF
+                  --release-facts BINARY
+
+BINARY must sit in a verified toolchain: hack/fleet.py records the release
+revision beside every program it builds, and this tool requires that record to
+name SHA before it trusts the managed set.
 
 TAG and SHA are the fullsend release tag and the commit it resolves to; a
 prerelease suffix is accepted, as `hack/build-fullsend.sh` accepts one. REF is
@@ -71,6 +76,7 @@ import difflib
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from typing import NamedTuple
@@ -78,7 +84,6 @@ from typing import NamedTuple
 import yaml
 
 import check_fleet_pin
-import fullsend_ownership
 
 WORKFLOW_DIR = ".github/workflows/"
 HARNESS_DIRS = (".fullsend/harness", ".fullsend/customized/harness")
@@ -102,6 +107,10 @@ USES_VALUE_RE = re.compile(
     r"\A(?P<target>fullsend-ai/fullsend(?:/[^@\s]+)?)@(?P<ref>[^\s#]+)\Z"
 )
 COMMENT_RE = re.compile(r"[ \t]+#[ \t]*(\S+)")
+
+
+class CannotList(Exception):
+    """The release facts cannot name the managed paths for this commit."""
 
 
 class Change(NamedTuple):
@@ -565,6 +574,39 @@ def _write_all(contents):
         os.replace(temporary, target)
 
 
+def _managed_paths(binary, commit):
+    """The managed paths, from a facts binary built from `commit`.
+
+    `hack/fleet.py` records the release revision beside every program it
+    builds. Requiring that record to name `commit` keeps the set this tool
+    refuses bound to the release it is told to write, which is what the
+    scaffold read it replaced was bound to. A binary from another release
+    could omit a path that commit manages and let the rewriter edit it.
+    """
+    record = os.path.join(
+        os.path.dirname(os.path.abspath(binary)), "fullsend-source-revision"
+    )
+    try:
+        with open(record, encoding="utf-8") as handle:
+            built = handle.read().strip()
+    except OSError as exc:
+        raise CannotList(f"cannot read the revision beside {binary}: {exc}") from exc
+    if built.lower() != commit.lower():
+        raise CannotList(
+            f"the release facts at {binary} were built from "
+            f"{built or 'no revision'}, not {commit}"
+        )
+    try:
+        result = subprocess.run(
+            [binary, "managed-paths"], capture_output=True, text=True
+        )
+    except OSError as exc:
+        raise CannotList(str(exc)) from exc
+    if result.returncode != 0:
+        raise CannotList((result.stderr or result.stdout).strip())
+    return result.stdout.splitlines()
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Move the fullsend pins that repos install does not write"
@@ -576,6 +618,11 @@ def main(argv):
         "--sandbox-image",
         required=True,
         help="digest-pinned sandbox image of the same release",
+    )
+    parser.add_argument(
+        "--release-facts",
+        required=True,
+        help="the pinned toolchain's release-facts binary",
     )
     args = parser.parse_args(argv)
 
@@ -589,9 +636,12 @@ def main(argv):
         return 2
 
     try:
-        managed = fullsend_ownership.managed_paths(args.commit)
-    except (OSError, ValueError) as exc:
-        print(f"error: cannot list the release's managed paths: {exc}", file=sys.stderr)
+        managed = _managed_paths(args.release_facts, args.commit)
+    except CannotList as exc:
+        print(
+            f"error: cannot list the release's managed paths: {exc}",
+            file=sys.stderr,
+        )
         return 2
 
     try:

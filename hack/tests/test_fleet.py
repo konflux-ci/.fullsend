@@ -340,7 +340,7 @@ class LocalFixture(unittest.TestCase):
         with open(self.repo_manifest, "w", encoding="utf-8") as handle:
             handle.write(self.repo_text)
 
-    def prebuild(self, pin, revision):
+    def prebuild(self, pin, revision, fields=("fullsend_ref",)):
         destination = os.path.join(fleet.BUILD_ROOT, fleet.cache_key(pin))
         os.makedirs(destination, mode=0o700, exist_ok=True)
         for name in ("fullsend", "validate-manifest", "config-renderer"):
@@ -348,19 +348,22 @@ class LocalFixture(unittest.TestCase):
             with open(path, "w", encoding="utf-8"):
                 pass
             os.chmod(path, 0o755)
+        facts = os.path.join(destination, "release-facts")
+        with open(facts, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  sandbox-image) echo "
+                "'ghcr.io/fullsend-ai/fullsend-sandbox@sha256:" + "a" * 64 + "';;\n"
+                "  schema-fields) " + " ".join(
+                    f"echo {name};" for name in fields
+                ) + ";;\n"
+                "  *) exit 1;;\n"
+                "esac\n"
+            )
+        os.chmod(facts, 0o755)
         source = os.path.join(destination, "source")
         os.makedirs(source, mode=0o700, exist_ok=True)
-        source_config = os.path.join(source, "internal", "config")
-        os.makedirs(source_config, exist_ok=True)
-        with open(
-            os.path.join(source_config, "config.go"), "w", encoding="utf-8"
-        ) as handle:
-            handle.write(
-                "package config\n\nconst DefaultSandboxImage = "
-                '"ghcr.io/fullsend-ai/fullsend-sandbox@sha256:'
-                + "a" * 64
-                + '"\n'
-            )
         for name in (
             "fullsend-source-revision",
             "config-renderer-source-revision",
@@ -414,6 +417,9 @@ class LocalFixture(unittest.TestCase):
                 )
                 if matched:
                     return result(command) if callable(result) else result
+            if command[0].endswith("release-facts"):
+                return Result(0, "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:"
+                              + "a" * 64 + "\n")
             return Result()
 
         return run
@@ -619,7 +625,7 @@ class BuildCacheTests(LocalFixture):
                 "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lambda *a: None
             )
 
-    def test_ensure_exports_the_pinned_checkout_for_managed_paths(self):
+    def test_ensure_exports_the_pinned_checkout(self):
         lines = []
         build = fleet.ensure(
             "v0.57.1", "manifest.yaml", run=lambda *a, **k: Result(), out=lines.append
@@ -1263,18 +1269,31 @@ class PinsTests(LocalFixture):
         )
         self.assertEqual(fleet.parse_tag(remote, "v1"), commit)
 
-    def test_resolve_sandbox_image_requires_a_digest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            config = os.path.join(tmp, "internal", "config")
-            os.makedirs(config)
-            path = os.path.join(config, "config.go")
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(
-                    'const DefaultSandboxImage = '
-                    '"ghcr.io/fullsend-ai/fullsend-sandbox:latest"\n'
+    def test_a_tag_only_sandbox_image_is_refused_before_any_update(self):
+        self.fake_rewriter()
+        checkout = os.path.join(self.tmp.name, "empty")
+        os.makedirs(checkout)
+        calls = []
+        run = self.run_fake([], calls)
+
+        def tag_only(command, **kwargs):
+            if command[0].endswith("release-facts"):
+                calls.append(list(command))
+                return Result(
+                    0, "ghcr.io/fullsend-ai/fullsend-sandbox:latest\n"
                 )
-            with self.assertRaises(fleet.CannotRun):
-                fleet.resolve_sandbox_image(tmp)
+            return run(command, **kwargs)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_pins(
+                self.repo_manifest, NAME, checkout, run=tag_only
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("digest-pinned", out.getvalue())
+        self.assertFalse(
+            any("agent" in call and "update" in call for call in calls)
+        )
 
 
 class ConvergeTests(LocalFixture):
@@ -1684,13 +1703,6 @@ class BumpMaterialTests(unittest.TestCase):
             ["v0.58.0-rc1", "v0.58.0"],
         )
 
-    def test_schema_delta_reads_yaml_tags(self):
-        before = 'yaml:"fullsend_ref"\nyaml:"old_field"\n'
-        after = 'yaml:"fullsend_ref"\nyaml:"new_field"\n'
-        self.assertEqual(
-            fleet.schema_delta(before, after), (["new_field"], ["old_field"])
-        )
-
     def test_breaking_subjects_are_filtered(self):
         commits = [
             {"sha": "a" * 40, "commit": {"message": "feat!: drop a key\n"}},
@@ -1717,7 +1729,8 @@ class BumpMaterialTests(unittest.TestCase):
 class BumpReviewTests(LocalFixture):
     def setUp(self):
         super().setUp()
-        self.prebuild("v0.58.0", "d" * 40)
+        self.prebuild("v0.57.1", "abc", fields=("fullsend_ref", "old_field"))
+        self.prebuild("v0.58.0", "d" * 40, fields=("fullsend_ref", "new_field"))
 
     def fetch_json(self, url, token):
         if "agents/releases" in url:
@@ -1733,13 +1746,6 @@ class BumpReviewTests(LocalFixture):
                     }
                 ]
             }
-        raise AssertionError(url)
-
-    def fetch_text(self, url, token):
-        if "/v0.57.1/" in url:
-            return 'yaml:"fullsend_ref"\nyaml:"old_field"\n'
-        if "/v0.58.0/" in url:
-            return 'yaml:"fullsend_ref"\nyaml:"new_field"\n'
         raise AssertionError(url)
 
     def run_fake(self, calls, tag_revision="d" * 40):
@@ -1765,6 +1771,10 @@ class BumpReviewTests(LocalFixture):
                 return Result(0, "manifests/konflux-ci/repos.yaml\0")
             if "--dry-run" in command:
                 return Result(0, "dry run output")
+            if command[0].endswith("release-facts"):
+                if "/v0.58.0-" in command[0]:
+                    return Result(0, "fullsend_ref\nnew_field\n")
+                return Result(0, "fullsend_ref\nold_field\n")
             return Result()
 
         return run
@@ -1778,7 +1788,6 @@ class BumpReviewTests(LocalFixture):
                 run=self.run_fake(calls, tag_revision),
                 operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=self.fetch_json,
-                get_text=self.fetch_text,
             )
         return code, out.getvalue()
 
@@ -1819,7 +1828,6 @@ class BumpReviewTests(LocalFixture):
                 run=run,
                 operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=self.fetch_json,
-                get_text=self.fetch_text,
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn(
@@ -1841,30 +1849,30 @@ class BumpReviewTests(LocalFixture):
                 run=run,
                 operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=lambda url, token: None,
-                get_text=lambda url, token: None,
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("bad revision", out.getvalue())
         self.assertIn("release tags are not revisions here", out.getvalue())
 
-    def test_a_missing_schema_stops_the_material(self):
-        def fetch_text(url, token):
-            if "/v0.58.0/internal/config/config.go" in url:
-                return None
-            return self.fetch_text(url, token)
+    def test_a_release_that_cannot_report_its_fields_stops_the_material(self):
+        base = self.run_fake([])
+
+        def run(command, **kwargs):
+            if command[0].endswith("release-facts") and "/v0.58.0-" in command[0]:
+                return Result(1, "", "the manifest structs would not load")
+            return base(command, **kwargs)
 
         out = io.StringIO()
         with redirect_stdout(out):
             code = fleet.cmd_bump_review(
                 "main",
                 "bump",
-                run=self.run_fake([]),
+                run=run,
                 operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=self.fetch_json,
-                get_text=fetch_text,
             )
         self.assertEqual(code, 2, out.getvalue())
-        self.assertIn("internal/config/config.go at v0.58.0", out.getvalue())
+        self.assertIn("cannot read schema-fields", out.getvalue())
 
     def test_a_missing_agents_link_is_reported_not_guessed(self):
         def fetch_json(url, token):
@@ -1882,7 +1890,6 @@ class BumpReviewTests(LocalFixture):
                 run=self.run_fake([]),
                 operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=fetch_json,
-                get_text=self.fetch_text,
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("### fullsend-ai/agents (no link)", out.getvalue())
@@ -1901,7 +1908,6 @@ class BumpReviewTests(LocalFixture):
                 run=self.run_fake([]),
                 operator=lambda run: (fleet.Identity("tester"), "token"),
                 get_json=fetch_json,
-                get_text=self.fetch_text,
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("cannot compare", out.getvalue())

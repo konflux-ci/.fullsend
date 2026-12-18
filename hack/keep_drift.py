@@ -326,6 +326,14 @@ def _preview():
     return _PREVIEW
 
 
+def _managed_paths(preview):
+    """The release's own install set, from the facts beside the renderer."""
+    try:
+        return preview.fact("managed-paths").splitlines()
+    except SystemExit as exc:
+        raise CannotKeep(str(exc.code)) from None
+
+
 def render_managed(manifest, repo, checkout, run, out, renderer_dir=None):
     """Render the managed set from the manifest's release, as install would.
 
@@ -334,10 +342,7 @@ def render_managed(manifest, repo, checkout, run, out, renderer_dir=None):
     nothing, so callers carry the removals as a report instead.
     """
     preview, tag, commit, _ = _release_inputs(manifest, run, renderer_dir)
-    try:
-        managed = fullsend_ownership.managed_paths(commit)
-    except ValueError as exc:
-        raise CannotKeep(str(exc)) from exc
+    managed = _managed_paths(preview)
     rendered_config = preview.run(
         preview.renderer_command("render", [manifest, repo])
     )
@@ -388,6 +393,7 @@ def _verify_renderer_dir(directory):
     """Refuse a renderer installation another user could read or modify."""
     _require_operator_file(directory, directory=True)
     _require_operator_file(os.path.join(directory, "config-renderer"), execute=True)
+    _require_operator_file(os.path.join(directory, "release-facts"), execute=True)
     _require_operator_file(os.path.join(directory, "fullsend-source-revision"))
 
 

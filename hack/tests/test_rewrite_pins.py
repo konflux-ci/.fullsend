@@ -12,7 +12,6 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest import mock
 
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HACK)
@@ -391,15 +390,33 @@ class CliTests(unittest.TestCase):
         with open(os.path.join(self.root, path), encoding="utf-8") as fh:
             return fh.read()
 
-    def invoke(self, managed=(), tag=TAG, commit=COMMIT, image=IMAGE):
+    def toolchain(self, managed=(), revision=COMMIT, name="toolchain"):
+        """A facts binary with the revision record the real toolchain writes."""
+        directory = os.path.join(self.root, name)
+        os.makedirs(directory, exist_ok=True)
+        facts = os.path.join(directory, "release-facts")
+        with open(facts, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n" + "".join(f"echo '{path}'\n" for path in managed))
+        os.chmod(facts, 0o755)
+        with open(
+            os.path.join(directory, "fullsend-source-revision"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(revision + "\n")
+        return facts
+
+    def invoke(self, managed=(), tag=TAG, commit=COMMIT, image=IMAGE, facts=None):
+        facts = facts or self.toolchain(managed)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(
-            rp.fullsend_ownership, "managed_paths", return_value=list(managed)
-        ) as managed_paths, redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err):
             code = rp.main(
-                [self.root, "--tag", tag, "--commit", commit, "--sandbox-image", image]
+                [
+                    self.root,
+                    "--tag", tag,
+                    "--commit", commit,
+                    "--sandbox-image", image,
+                    "--release-facts", facts,
+                ]
             )
-        self.managed_paths = managed_paths
         return code, out.getvalue(), err.getvalue()
 
     def test_changed_checkout_writes_the_pins_and_prints_one_diff(self):
@@ -464,10 +481,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.read(path), image_text(IMAGE))
 
-    def test_managed_paths_are_read_from_the_commit(self):
+    def test_a_missing_release_facts_binary_exits_two(self):
         self.write(WORKFLOW, workflow_text())
-        self.invoke()
-        self.managed_paths.assert_called_once_with(COMMIT)
+        facts = self.toolchain()
+        os.unlink(facts)
+        code, out, err = self.invoke(facts=facts)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cannot list the release's managed paths", err)
+
+    def test_release_facts_from_another_commit_is_refused(self):
+        self.write(WORKFLOW, workflow_text())
+        code, out, err = self.invoke(
+            facts=self.toolchain(revision="e" * 40, name="other")
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("were built from", err)
+        self.assertIn("e" * 40, err)
+        self.assertEqual(self.read(WORKFLOW), workflow_text())
 
     def test_a_branch_name_is_not_a_release_tag(self):
         self.write(WORKFLOW, workflow_text())
