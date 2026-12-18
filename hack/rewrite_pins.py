@@ -40,6 +40,10 @@ usage:
   rewrite_pins.py CHECKOUT_DIR --tag TAG --commit SHA --sandbox-image REF
                   --release-facts BINARY
 
+BINARY must sit in a verified toolchain: hack/fleet.py records the release
+revision beside every program it builds, and this tool requires that record to
+name SHA before it trusts the managed set.
+
 TAG and SHA are the fullsend release tag and the commit it resolves to; a
 prerelease suffix is accepted, as `hack/build-fullsend.sh` accepts one. REF is
 the digest-pinned fleet sandbox image of the same release, fetched by the
@@ -103,6 +107,10 @@ USES_VALUE_RE = re.compile(
     r"\A(?P<target>fullsend-ai/fullsend(?:/[^@\s]+)?)@(?P<ref>[^\s#]+)\Z"
 )
 COMMENT_RE = re.compile(r"[ \t]+#[ \t]*(\S+)")
+
+
+class CannotList(Exception):
+    """The release facts cannot name the managed paths for this commit."""
 
 
 class Change(NamedTuple):
@@ -566,6 +574,39 @@ def _write_all(contents):
         os.replace(temporary, target)
 
 
+def _managed_paths(binary, commit):
+    """The managed paths, from a facts binary built from `commit`.
+
+    `hack/fleet.py` records the release revision beside every program it
+    builds. Requiring that record to name `commit` keeps the set this tool
+    refuses bound to the release it is told to write, which is what the
+    scaffold read it replaced was bound to. A binary from another release
+    could omit a path that commit manages and let the rewriter edit it.
+    """
+    record = os.path.join(
+        os.path.dirname(os.path.abspath(binary)), "fullsend-source-revision"
+    )
+    try:
+        with open(record, encoding="utf-8") as handle:
+            built = handle.read().strip()
+    except OSError as exc:
+        raise CannotList(f"cannot read the revision beside {binary}: {exc}") from exc
+    if built.lower() != commit.lower():
+        raise CannotList(
+            f"the release facts at {binary} were built from "
+            f"{built or 'no revision'}, not {commit}"
+        )
+    try:
+        result = subprocess.run(
+            [binary, "managed-paths"], capture_output=True, text=True
+        )
+    except OSError as exc:
+        raise CannotList(str(exc)) from exc
+    if result.returncode != 0:
+        raise CannotList((result.stderr or result.stdout).strip())
+    return result.stdout.splitlines()
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Move the fullsend pins that repos install does not write"
@@ -594,17 +635,14 @@ def main(argv):
             print(f"error: {problem}", file=sys.stderr)
         return 2
 
-    facts = subprocess.run(
-        [args.release_facts, "managed-paths"], capture_output=True, text=True
-    )
-    if facts.returncode != 0:
-        detail = (facts.stderr or facts.stdout).strip()
+    try:
+        managed = _managed_paths(args.release_facts, args.commit)
+    except CannotList as exc:
         print(
-            f"error: cannot list the release's managed paths: {detail}",
+            f"error: cannot list the release's managed paths: {exc}",
             file=sys.stderr,
         )
         return 2
-    managed = facts.stdout.splitlines()
 
     try:
         paths, problems = _checkout_files(args.checkout)
