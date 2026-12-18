@@ -26,6 +26,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/validate-manifest`, so validation uses the installer's own rules. |
 | `hack/fleetmanifest/` | The manifest loader both programs are built with, placed in the pinned checkout so neither restates how a manifest is read. |
 | `hack/config-renderer/` | The renderer: `render`, `shim`, `template`, `poll`. Its preview, fix-up and commit helpers live in `hack/`. |
+| `hack/release-facts/` | Answers what the pinned release says: `managed-paths`, `install-file`, `sandbox-image`, `schema-fields`. Built in the same checkout and cache entry as the validator and renderer. |
 | `hack/README.md` | Those helpers: the preview, the kept-drift fix-up, the commit standardiser, and each one's lifetime. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
 | `hack/review.py` | Classifies a fleet review: the axis from whether the diff moves `github.fullsend_ref`, and per repository `same` / `changes` / `breaks` / `could-not-check`, plus the pin-only `regression` / `repaired` / `both-fail`. Inputs are two parsed manifest (and shim-policy) sets and two render sets; it reads no forge. |

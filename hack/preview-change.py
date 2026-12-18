@@ -4,11 +4,12 @@
 Renders the files the pinned release owns from a manifest and diffs them
 against the repo's default branch. Nothing is written to the repo.
 
-The owned files come from `hack/fullsend_ownership.py`, not a list here, so a
-release that adds or drops a template changes the preview. The managed Jira
-poller is planned from the rendered config: it is rendered while
-`tracker.jira.poll.enabled` is true, removed when the file carries the
-`# fullsend-component: jira-poll` marker, and left alone otherwise.
+The owned files come from the release's own install collector
+(`release-facts managed-paths`), not a list here, so a release that adds or
+drops a template changes the preview. The managed Jira poller is planned from
+the rendered config: it is rendered while `tracker.jira.poll.enabled` is true,
+removed when the file carries the `# fullsend-component: jira-poll` marker,
+and left alone otherwise.
 
 The renderer comes from the pinned toolchain `hack/fleet.py` caches for the
 manifest's ref, beside the verified CLI built from that same commit. The
@@ -48,9 +49,6 @@ import fleet  # noqa: E402
 import fullsend_ownership  # noqa: E402
 
 CONFIG_PATH = fullsend_ownership.CONFIG_PATH
-SHIM_PATH = fullsend_ownership.TEMPLATE_DESTINATIONS["templates/shim-per-repo.yaml"]
-FORK_TEMPLATE = "templates/fork-pr-per-repo.yaml"
-FORK_PATH = fullsend_ownership.TEMPLATE_DESTINATIONS[FORK_TEMPLATE]
 JIRA_CREDENTIAL_SECRETS = {
     "FULLSEND_JIRA_TOKEN",
     "FULLSEND_JIRA_EMAIL",
@@ -95,6 +93,18 @@ def renderer_command(kind: str, args: list[str]) -> list[str]:
     if RENDERER_BINARY is None:
         raise SystemExit("the pinned toolchain carries no verified renderer")
     return [RENDERER_BINARY, kind, *args]
+
+
+def fact(question: str, *args: str) -> str:
+    """One answer from the pinned release's own symbols.
+
+    The facts program sits beside the renderer in the same verified
+    installation, so one path names the whole toolchain.
+    """
+    if RENDERER_BINARY is None:
+        raise SystemExit("the pinned toolchain carries no release facts")
+    binary = os.path.join(os.path.dirname(RENDERER_BINARY), "release-facts")
+    return run([binary, question, *args])
 
 
 def built_revision() -> str | None:
@@ -203,12 +213,6 @@ def render_file(
         if current:
             marker = "\n".join(current.splitlines()[:2]) + "\n"
             text = marker + text
-    elif path == SHIM_PATH:
-        text = run(renderer_command("shim", [ref, tag]))
-    elif path == FORK_PATH:
-        text = run(
-            renderer_command("template", [path, FORK_TEMPLATE, ref, tag])
-        )
     elif path == POLLER_PATH:
         email, oauth, authorization = poller_inputs(current)
         text = run(
@@ -223,10 +227,8 @@ def render_file(
                 ],
             )
         )
-    elif path.startswith(fullsend_ownership.WORKFLOW_DIR):
-        text = run(renderer_command("template", [path, path, ref, tag]))
     else:
-        raise SystemExit(f"no renderer for managed path {path}")
+        text = fact("install-file", path, ref, tag)
     return text
 
 
@@ -288,10 +290,7 @@ def main() -> int:
     if args.ref:
         ref = resolve_ref(args.ref)
         require_renderer_revision(ref)
-    try:
-        managed = fullsend_ownership.managed_paths(ref)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
+    managed = fact("managed-paths").splitlines()
     rendered_config = run(
         renderer_command("render", [args.manifest, args.repo])
     )

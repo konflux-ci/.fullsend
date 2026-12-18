@@ -1,19 +1,9 @@
-"""Which files a pinned fullsend release owns in a per-repo install.
+"""Whether a file at a managed path is the release's.
 
-`managed_paths(pin_or_checkout)` returns the repository-relative paths the
-pinned release renders for a GitHub per-repo installation. The set is derived
-from that release's own scaffold tree, not maintained by hand: every template
-under `internal/scaffold/fullsend-repo/templates/` maps to its install path,
-and every thin stage caller under
-`internal/scaffold/fullsend-repo/.github/workflows/` (recognized by its
-`# fullsend-stage:` marker, which is what install renders it through) is
-installed at the same path. The rendered `.fullsend/config.yaml` is included
-because `repos install` generates it from the manifest rather than a template.
-A template with no known destination is an error: previewing or editing a
-release cannot silently skip a file it renders.
-
-`is_owned(path, text)` reports whether an existing file at a managed path is
-the release's, judged by the marker that release writes for the path:
+The set of paths a pinned release owns comes from that release itself:
+`release-facts managed-paths` reports `scaffold.CollectPerRepoInstallFiles`
+(and the `.fullsend/config.yaml` install generates) rather than a table here.
+This module only reads the marker the release writes:
 
   .fullsend/config.yaml          the "managed by 'fullsend repos'" header
   fullsend-poll-jira.yml         the line "# fullsend-component: jira-poll"
@@ -21,20 +11,14 @@ the release's, judged by the marker that release writes for the path:
                                  including the Upstream line naming the path
 
 A file without its marker is user-owned: install never rewrites or deletes
-it. `managed_paths` decides which paths are managed; `is_owned` only reads the
-marker. A caller that edits repository files (KFLUXDP-1482) must refuse every
-path `managed_paths` returns and use `is_owned` only to recognize the
+it. A caller that edits repository files (KFLUXDP-1482) must refuse every path
+`release-facts managed-paths` returns and use `is_owned` only to recognize the
 user-owned file the release itself leaves alone at the Jira poller path.
 """
 
-import os
-import subprocess
-
-SCAFFOLD = os.path.join("internal", "scaffold", "fullsend-repo")
 CONFIG_PATH = ".fullsend/config.yaml"
 POLLER_PATH = ".github/workflows/fullsend-poll-jira.yml"
 WORKFLOW_DIR = ".github/workflows/"
-THIN_CALLER_MARKER = "# fullsend-stage: "
 UPSTREAM_BASE = (
     "https://github.com/fullsend-ai/fullsend/blob/main/"
     "internal/scaffold/fullsend-repo/"
@@ -50,40 +34,8 @@ MANAGED_WORKFLOW_HEADER = (
 )
 POLLER_MARKER = "# fullsend-component: jira-poll"
 
-# The install path of each template the release knows how to place. The
-# template tree decides which of these exist at a given pin; this table only
-# names where each one goes.
-TEMPLATE_DESTINATIONS = {
-    "templates/shim-per-repo.yaml": ".github/workflows/fullsend.yaml",
-    "templates/jira-poll-per-repo.yaml": POLLER_PATH,
-    "templates/fork-pr-per-repo.yaml": ".github/workflows/fullsend-fork-pr.yaml",
-}
-
 # The release checkout searched when FULLSEND_SRC is unset.
 DEFAULT_FULLSEND_SRC = "~/Projects/cve-rollout/sources/fullsend"
-
-
-def managed_paths(pin_or_checkout):
-    """The paths the pinned release owns, sorted.
-
-    `pin_or_checkout` is either a fullsend checkout directory or a git ref
-    read from `$FULLSEND_SRC` (default `~/Projects/cve-rollout/sources/fullsend`).
-    """
-    names = _scaffold_names(pin_or_checkout)
-    paths = {CONFIG_PATH}
-    for name in names:
-        if name.startswith("templates/"):
-            try:
-                paths.add(TEMPLATE_DESTINATIONS[name])
-            except KeyError:
-                raise ValueError(
-                    f"template {name!r} has no known install destination"
-                ) from None
-        elif name.startswith(WORKFLOW_DIR) and THIN_CALLER_MARKER in _scaffold_text(
-            pin_or_checkout, name
-        ):
-            paths.add(name)
-    return sorted(paths)
 
 
 def is_owned(path, text):
@@ -95,65 +47,3 @@ def is_owned(path, text):
     if path.startswith(WORKFLOW_DIR):
         return text.startswith(MANAGED_WORKFLOW_HEADER + path + "\n")
     return False
-
-
-def _scaffold_names(source):
-    """Every file path under the release's fullsend-repo scaffold."""
-    root = os.path.expanduser(source)
-    if os.path.isdir(root):
-        scaffold = os.path.join(root, SCAFFOLD)
-        if not os.path.isdir(scaffold):
-            raise ValueError(f"{source!r} is not a fullsend checkout: no {SCAFFOLD}")
-        names = []
-        for directory, _, files in os.walk(scaffold):
-            for name in files:
-                names.append(os.path.relpath(os.path.join(directory, name), scaffold))
-        return names
-
-    repo = _git_repo()
-    result = subprocess.run(
-        [
-            "git", "-C", repo, "ls-tree", "-r", "-z", "--name-only",
-            source, "--", SCAFFOLD,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise ValueError(
-            f"cannot read {SCAFFOLD} at {source!r} from {repo}: "
-            f"{result.stderr.strip()}"
-        )
-    prefix = SCAFFOLD + os.sep
-    names = [
-        line[len(prefix):]
-        for line in result.stdout.split("\0")
-        if line.startswith(prefix)
-    ]
-    if not names:
-        raise ValueError(f"{source!r} has no {SCAFFOLD} tree in {repo}")
-    return names
-
-
-def _scaffold_text(source, name):
-    """The content of one scaffold file at the checkout or git ref."""
-    root = os.path.expanduser(source)
-    if os.path.isdir(root):
-        with open(os.path.join(root, SCAFFOLD, name), encoding="utf-8") as fh:
-            return fh.read()
-    repo = _git_repo()
-    result = subprocess.run(
-        ["git", "-C", repo, "show", f"{source}:{SCAFFOLD}/{name}"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise ValueError(
-            f"cannot read {SCAFFOLD}/{name} at {source!r} from {repo}: "
-            f"{result.stderr.strip()}"
-        )
-    return result.stdout
-
-
-def _git_repo():
-    return os.path.expanduser(os.environ.get("FULLSEND_SRC", DEFAULT_FULLSEND_SRC))

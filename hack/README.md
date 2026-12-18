@@ -1,11 +1,12 @@
 # hack: the operator helpers around the fleet programs
 
 The programs live in their own directories — `config-renderer/`,
-`manifest-validator/`, `fleetmanifest/` — and [`../README.md`](../README.md)
-maps every file here. `hack/build-fullsend.sh` builds the validator in a pinned
-release checkout beside the cosign-verified CLI, and `hack/fleet.py` adds the
-renderer to that same cache entry; both programs read a manifest through
-`fleetmanifest/`, so neither restates how one is loaded.
+`manifest-validator/`, `release-facts/`, `fleetmanifest/` — and
+[`../README.md`](../README.md) maps every file here. `hack/build-fullsend.sh`
+builds the validator in a pinned release checkout beside the cosign-verified
+CLI, and `hack/fleet.py` adds the renderer and the release facts to that same
+cache entry; the programs that read a manifest do so through `fleetmanifest/`,
+so none restates how one is loaded.
 
 This file documents the three operator jobs the scripts here do.
 
@@ -13,6 +14,7 @@ This file documents the three operator jobs the scripts here do.
 
 | file | purpose | lifetime |
 |---|---|---|
+| `release-facts/main.go` | answer what the pinned release itself says: its per-repo install set, the bytes it renders for one path, its sandbox image, and the fields its manifest structs declare | **Stays** — it is how the driver reads the release instead of keeping a second copy of its rules. |
 | `config-renderer/main.go` | render the bytes `install` would write, for repos it refuses to touch | **Transitional** — retired once every repo is adopted; `repos status --json` and `install --dry-run` cover the same ground afterwards. `fullsend-ai/.fullsend` has no equivalent. |
 | `preview-change.py` | shows exactly what `repos install` would change for one repo, before a PR exists; `--write DIR` writes those bytes into a directory | **Stays** — the preview tool; preservation is the fix-up's job. |
 | `keep_drift.py` | applies a repository's `shim-policy.yaml` declaration to the branch install opened; writes only the declared files that differ and deletes nothing | **Stays** until fullsend can declare the runner and the shim's events per entry. |

@@ -89,7 +89,7 @@ class RendererBytesTests(unittest.TestCase):
             )
         staging = os.path.join(cls.tmp.name, "toolchain")
         os.makedirs(staging, mode=0o700)
-        fleet._build_renderer(fleet.run_command, staging, tree, commit)
+        fleet._build_programs(fleet.run_command, staging, tree, commit)
         cls.renderer = os.path.join(staging, "config-renderer")
         cls.previous = cls.build_previous(tree, staging)
 

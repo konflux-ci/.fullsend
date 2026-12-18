@@ -12,7 +12,6 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest import mock
 
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HACK)
@@ -392,14 +391,21 @@ class CliTests(unittest.TestCase):
             return fh.read()
 
     def invoke(self, managed=(), tag=TAG, commit=COMMIT, image=IMAGE):
+        facts = os.path.join(self.root, "release-facts")
+        with open(facts, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n" + "".join(f"echo '{path}'\n" for path in managed))
+        os.chmod(facts, 0o755)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(
-            rp.fullsend_ownership, "managed_paths", return_value=list(managed)
-        ) as managed_paths, redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err):
             code = rp.main(
-                [self.root, "--tag", tag, "--commit", commit, "--sandbox-image", image]
+                [
+                    self.root,
+                    "--tag", tag,
+                    "--commit", commit,
+                    "--sandbox-image", image,
+                    "--release-facts", facts,
+                ]
             )
-        self.managed_paths = managed_paths
         return code, out.getvalue(), err.getvalue()
 
     def test_changed_checkout_writes_the_pins_and_prints_one_diff(self):
@@ -463,11 +469,6 @@ class CliTests(unittest.TestCase):
         code, _, _ = self.invoke()
         self.assertEqual(code, 1)
         self.assertEqual(self.read(path), image_text(IMAGE))
-
-    def test_managed_paths_are_read_from_the_commit(self):
-        self.write(WORKFLOW, workflow_text())
-        self.invoke()
-        self.managed_paths.assert_called_once_with(COMMIT)
 
     def test_a_branch_name_is_not_a_release_tag(self):
         self.write(WORKFLOW, workflow_text())

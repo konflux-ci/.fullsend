@@ -86,7 +86,6 @@ def _default_build_root():
 BUILD_ROOT = _default_build_root()
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
-SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
 SANDBOX_IMAGE_RE = re.compile(
     r"ghcr\.io/fullsend-ai/fullsend-sandbox@sha256:[0-9a-f]{64}"
 )
@@ -162,6 +161,7 @@ class Build(NamedTuple):
     fullsend: str
     validator: str
     renderer: str
+    facts: str
 
 
 class ToolchainError(CannotRun):
@@ -189,7 +189,7 @@ class CertificateIdentityMismatch(ToolchainError):
 
 
 class RendererBuildFailed(ToolchainError):
-    """The renderer would not compile against the release checkout."""
+    """A local program would not compile against the release checkout."""
 
 
 class NetworkFailure(ToolchainError):
@@ -334,7 +334,7 @@ RELEASE_IDENTITY = (
     "release.yml@refs/tags/{ref}"
 )
 TOOLCHAIN_TOOLS = ("go", "cosign")
-PROGRAMS = ("fullsend", "validate-manifest", "config-renderer")
+PROGRAMS = ("fullsend", "validate-manifest", "config-renderer", "release-facts")
 RELEASE_TAG_RE = re.compile(
     r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$"
 )
@@ -368,6 +368,7 @@ def build_inputs_digest(root=None):
         os.path.join(root, "build-fullsend.sh"),
         os.path.join(root, "manifest-validator"),
         os.path.join(root, "config-renderer"),
+        os.path.join(root, "release-facts"),
         os.path.join(root, "fleetmanifest"),
     ]
     try:
@@ -614,11 +615,11 @@ def _unpack(run, ref, staging, archive):
     os.chmod(os.path.join(staging, "fullsend"), 0o755)
 
 
-def _build_renderer(run, staging, source, revision):
-    """Build the renderer and the loader it imports beside the CLI.
+def _build_programs(run, staging, source, revision):
+    """Build the renderer and the release facts, and the loader they import.
 
-    The source and the commit it built from are recorded so
-    `require_renderer_pair` can prove the two programs are one release.
+    The source and the commit they built from are recorded so
+    `require_renderer_pair` can prove the renderer is the CLI's release.
     """
     checkout = run(["git", "-C", source, "rev-parse", "HEAD"])
     head = checkout.stdout.strip()
@@ -628,7 +629,7 @@ def _build_renderer(run, staging, source, revision):
         )
     if head != revision:
         raise RendererBuildFailed(
-            f"the renderer checkout is {head}, not the release's {revision}"
+            f"the release checkout is {head}, not the release's {revision}"
         )
     with open(
         os.path.join(staging, "config-renderer-source-revision"),
@@ -636,31 +637,33 @@ def _build_renderer(run, staging, source, revision):
         encoding="utf-8",
     ) as handle:
         handle.write(head + "\n")
-    target = os.path.join(source, "cmd", "config-renderer")
-    os.makedirs(target, exist_ok=True)
-    shutil.copyfile(
-        os.path.join(HACK, "config-renderer", "main.go"),
-        os.path.join(target, "main.go"),
-    )
     shutil.copytree(
         os.path.join(HACK, "fleetmanifest"),
         os.path.join(source, "cmd", "fleetmanifest"),
         dirs_exist_ok=True,
     )
-    result = run(
-        [
-            "go",
-            "build",
-            "-o",
-            os.path.join(staging, "config-renderer"),
-            "./cmd/config-renderer",
-        ],
-        cwd=source,
-    )
-    if result.returncode != EXIT_PASS:
-        raise RendererBuildFailed(
-            f"the renderer would not build from {revision}: " + _detail(result)
+    for name in ("config-renderer", "release-facts"):
+        target = os.path.join(source, "cmd", name)
+        os.makedirs(target, exist_ok=True)
+        shutil.copyfile(
+            os.path.join(HACK, name, "main.go"),
+            os.path.join(target, "main.go"),
         )
+        result = run(
+            [
+                "go",
+                "build",
+                "-o",
+                os.path.join(staging, name),
+                "./cmd/" + name,
+            ],
+            cwd=source,
+        )
+        if result.returncode != EXIT_PASS:
+            raise RendererBuildFailed(
+                f"the {name} would not build from {revision}: "
+                + _detail(result)
+            )
 
 
 def require_renderer_pair(destination):
@@ -719,6 +722,7 @@ def _open_toolchain(destination, out=print):
         paths["fullsend"],
         paths["validate-manifest"],
         paths["config-renderer"],
+        paths["release-facts"],
     )
 
 
@@ -798,7 +802,7 @@ def ensure(ref, manifest, run=run_command, out=print):
                     f"{ref} resolved to {revision}, but the checkout is "
                     f"{recorded}"
                 )
-            _build_renderer(run, staging, source, revision)
+            _build_programs(run, staging, source, revision)
             require_renderer_pair(staging)
             for name in PROGRAMS:
                 path = os.path.join(staging, name)
@@ -1165,18 +1169,21 @@ def resolve_agents_sha(tag, run=run_command):
     return resolve_tag(tag, run, remote=AGENTS_REMOTE)
 
 
-def resolve_sandbox_image(source):
-    path = os.path.join(source, "internal", "config", "config.go")
-    match = SANDBOX_RE.search(read_text(path))
-    if match is None:
-        raise CannotRun(f"cannot find DefaultSandboxImage in {path}")
-    image = match.group(1)
-    if not SANDBOX_IMAGE_RE.fullmatch(image):
+def release_fact(run, build, question):
+    """One answer from the toolchain's release-facts program.
+
+    Each question is answered by the release's own symbols: the install file
+    set, the sandbox image, the manifest fields. A release that cannot answer
+    stops the caller instead of falling back to a second definition here.
+    """
+    result = run([build.facts, question])
+    if result.returncode != EXIT_PASS:
+        detail = (result.stderr or result.stdout).strip()
         raise CannotRun(
-            f"DefaultSandboxImage in {path} is not a digest-pinned fleet "
-            f"image: {image}"
+            f"cannot read {question} from the {build.revision} release: "
+            f"{detail}"
         )
-    return image
+    return result.stdout.strip()
 
 
 def local_agents(config_text):
@@ -1279,7 +1286,12 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print, build=None):
     try:
         tag = read_manifest_ref(manifest)
         build = build or ensure(tag, manifest, run, out)
-        image = resolve_sandbox_image(build.source)
+        image = release_fact(run, build, "sandbox-image")
+        if not SANDBOX_IMAGE_RE.fullmatch(image):
+            raise CannotRun(
+                f"DefaultSandboxImage in the {build.revision} release is not "
+                f"a digest-pinned fleet image: {image}"
+            )
         pairs = harnesses_with_base(checkout)
         agents_sha = resolve_agents_sha(tag, run) if pairs else None
     except (CannotRun, ValueError) as exc:
@@ -1331,6 +1343,8 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print, build=None):
             build.revision,
             "--sandbox-image",
             image,
+            "--release-facts",
+            build.facts,
         ]
     )
     out("rewriter diff:")
@@ -1352,14 +1366,9 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print, build=None):
 
 
 FULLSEND_REMOTE = "https://github.com/fullsend-ai/fullsend.git"
-SCHEMA_PATHS = (
-    "internal/repos/manifest.go",
-    "internal/config/config.go",
-)
 TAG_KEY_RE = re.compile(
     r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$"
 )
-SCHEMA_FIELD_RE = re.compile(r'yaml:"([^",]+)')
 BREAKING_RE = re.compile(r"^[A-Za-z]+(?:\([^)]*\))?!:")
 AGENTS_LINK_RE = re.compile(
     r"fullsend-ai/agents[^\n]{0,80}?(v\d+\.\d+\.\d+)"
@@ -1401,21 +1410,6 @@ def tags_in_range(tags, from_tag, to_tag):
         tag for tag in tags if (key := tag_key(tag)) and low < key <= high
     ]
     return sorted(selected, key=tag_key)
-
-
-def schema_fields(text):
-    """The repos.yaml field names a fullsend manifest source declares."""
-    return {
-        match.group(1)
-        for match in SCHEMA_FIELD_RE.finditer(text)
-        if match.group(1) != "-"
-    }
-
-
-def schema_delta(from_text, to_text):
-    before = schema_fields(from_text)
-    after = schema_fields(to_text)
-    return sorted(after - before), sorted(before - after)
 
 
 def breaking_subjects(commits):
@@ -1523,25 +1517,6 @@ def github_json(url, token):
         raise CannotRun(f"GitHub API {url}: {exc}") from exc
 
 
-def github_text(url, token):
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github.raw",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read().decode()
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return None
-        raise CannotRun(f"GitHub raw {url}: HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise CannotRun(f"GitHub raw {url}: {exc}") from exc
-
-
 def bump_material(
     from_ref,
     to_ref,
@@ -1602,7 +1577,6 @@ def cmd_bump_review(
     operator=operator,
     out=print,
     get_json=github_json,
-    get_text=github_text,
 ):
     token = authenticate(run, operator, out)
     try:
@@ -1647,6 +1621,7 @@ def cmd_bump_review(
         range_tags = tags_in_range(
             parse_remote_tags(tags_result.stdout), from_pin, to_pin
         )
+        from_build = ensure(from_pin, head_manifest, run, lambda *a: None)
         build = ensure(to_pin, head_manifest, run, lambda *a: None)
         to_commit = resolve_tag(to_pin, run)
         if build.revision == to_commit:
@@ -1698,21 +1673,10 @@ def cmd_bump_review(
             agents.append(
                 (agents_tag, (agent_release or {}).get("body") or "")
             )
-        from_parts = []
-        to_parts = []
-        for path in SCHEMA_PATHS:
-            for tag, parts in ((from_pin, from_parts), (to_pin, to_parts)):
-                text = get_text(
-                    f"https://raw.githubusercontent.com/fullsend-ai/fullsend/"
-                    f"{tag}/{path}",
-                    token,
-                )
-                if not text:
-                    raise CannotRun(f"cannot read {path} at {tag}")
-                parts.append(text)
-        added, removed = schema_delta(
-            "\n".join(from_parts), "\n".join(to_parts)
-        )
+        from_fields = release_fact(run, from_build, "schema-fields").splitlines()
+        to_fields = release_fact(run, build, "schema-fields").splitlines()
+        added = sorted(set(to_fields) - set(from_fields))
+        removed = sorted(set(from_fields) - set(to_fields))
         compare = get_json(
             "https://api.github.com/repos/fullsend-ai/fullsend/compare/"
             f"{from_pin}...{to_pin}",

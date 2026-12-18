@@ -26,18 +26,19 @@ Everything is discovered from the files, never from a maintained list. The
 files are composed as YAML and only the scalar spans holding a pin are
 rewritten, so a quoted key, a flow mapping, or a `run: |` block cannot hide or
 fake one. A file that does not parse is reported, never guessed at. A path
-`hack/fullsend_ownership.py` calls managed is refused without exception: the
+`release-facts managed-paths` calls managed is refused without exception: the
 preview renders those files, this tool never edits them.
 
-The CLI asks `fullsend_ownership.managed_paths` which paths the release owns,
-and that reads the pinned fullsend source from `$FULLSEND_SRC`. The caller must
-point it at the checkout it built from the manifest's `fullsend_ref`; without
-it this tool cannot tell a managed path from a user file and exits 2. A
+The CLI asks the pinned toolchain's `release-facts managed-paths` (which
+reports `scaffold.CollectPerRepoInstallFiles`) which paths the release owns.
+The caller must pass the binary built from the manifest's `fullsend_ref`;
+without it this tool cannot tell a managed path from a user file and exits 2. A
 caller that already holds the managed set can pass it to
 `rewrite(..., managed=...)` and skip the lookup.
 
 usage:
   rewrite_pins.py CHECKOUT_DIR --tag TAG --commit SHA --sandbox-image REF
+                  --release-facts BINARY
 
 TAG and SHA are the fullsend release tag and the commit it resolves to; a
 prerelease suffix is accepted, as `hack/build-fullsend.sh` accepts one. REF is
@@ -71,6 +72,7 @@ import difflib
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from typing import NamedTuple
@@ -78,7 +80,6 @@ from typing import NamedTuple
 import yaml
 
 import check_fleet_pin
-import fullsend_ownership
 
 WORKFLOW_DIR = ".github/workflows/"
 HARNESS_DIRS = (".fullsend/harness", ".fullsend/customized/harness")
@@ -577,6 +578,11 @@ def main(argv):
         required=True,
         help="digest-pinned sandbox image of the same release",
     )
+    parser.add_argument(
+        "--release-facts",
+        required=True,
+        help="the pinned toolchain's release-facts binary",
+    )
     args = parser.parse_args(argv)
 
     if not os.path.isdir(args.checkout):
@@ -588,11 +594,17 @@ def main(argv):
             print(f"error: {problem}", file=sys.stderr)
         return 2
 
-    try:
-        managed = fullsend_ownership.managed_paths(args.commit)
-    except (OSError, ValueError) as exc:
-        print(f"error: cannot list the release's managed paths: {exc}", file=sys.stderr)
+    facts = subprocess.run(
+        [args.release_facts, "managed-paths"], capture_output=True, text=True
+    )
+    if facts.returncode != 0:
+        detail = (facts.stderr or facts.stdout).strip()
+        print(
+            f"error: cannot list the release's managed paths: {detail}",
+            file=sys.stderr,
+        )
         return 2
+    managed = facts.stdout.splitlines()
 
     try:
         paths, problems = _checkout_files(args.checkout)
