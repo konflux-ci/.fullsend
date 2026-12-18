@@ -126,6 +126,12 @@ class ReleaseFactsTests(unittest.TestCase):
             if isinstance(node, dict):
                 for key, value in node.items():
                     used.add(str(key))
+                    if key == "harness":
+                        # An agents entry's harness: block (ADR 0162) is
+                        # harness YAML, not manifest fields; the installer's
+                        # own loader validates it. Record the key, do not
+                        # descend into harness field names.
+                        continue
                     walk(value)
             elif isinstance(node, list):
                 for value in node:
