@@ -68,9 +68,11 @@ Assumed status payload (internal/repos/status.go, pinned release):
 This check judges repos[].owner, repo, installed, error, drifts[].field and
 config_compatibility; each drift's expected and actual are carried for the
 drift report, and config_compatibility_reason explains an incompatible or
-unknown result. Every other field -- summary, and config_schema_ref and the
-forge-specific blocks in a row -- is carried untouched in each row's `extra`
-so a consumer can display it without editing this parser. A payload that is
+unknown result. Every other field is carried untouched: row fields such as
+config_schema_ref and the forge-specific blocks ride in each row's `extra`,
+and the payload-level fields such as summary and warnings ride in the `extra`
+returned alongside the rows, so a consumer can display them without editing
+this parser. A payload that is
 not JSON, omits a declared repo, mentions an undeclared repo, carries a drift
 without a field, or carries a known field this check cannot read cannot be
 checked.
@@ -105,6 +107,9 @@ KNOWN = frozenset(
     }
 )
 CONFIG_COMPATIBILITY = ("compatible", "incompatible", "unknown")
+
+# The payload-level fields this check reads. Everything else it carries.
+DOC_KNOWN = frozenset({"repos"})
 
 # Fields apply rewrites, so a change to one of them does not block drift.
 REPAIRED_FIELDS = (
@@ -196,7 +201,11 @@ def declared_entries(doc, label):
 
 
 def parse_payload(text):
-    """Judge the known fields and carry the rest of each row untouched."""
+    """Judge the known fields and carry the rest untouched.
+
+    Returns (rows, extra): rows is one dict per repository; extra carries the
+    payload-level fields this check does not judge.
+    """
     try:
         doc = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -225,17 +234,20 @@ def parse_payload(text):
             raise CannotCheck(
                 f"status payload entry {name} has an error that is not text"
             )
-        compatibility = row.get("config_compatibility", "")
-        if not isinstance(compatibility, str):
-            raise CannotCheck(
-                f"status payload entry {name} has a config compatibility "
-                "that is not text"
-            )
-        if compatibility and compatibility not in CONFIG_COMPATIBILITY:
-            raise CannotCheck(
-                f"status payload entry {name} has config compatibility "
-                f"{compatibility!r}, which this check cannot read"
-            )
+        if "config_compatibility" in row:
+            compatibility = row["config_compatibility"]
+            if not isinstance(compatibility, str):
+                raise CannotCheck(
+                    f"status payload entry {name} has a config compatibility "
+                    "that is not text"
+                )
+            if compatibility not in CONFIG_COMPATIBILITY:
+                raise CannotCheck(
+                    f"status payload entry {name} has config compatibility "
+                    f"{compatibility!r}, which this check cannot read"
+                )
+        else:
+            compatibility = ""
         compatibility_reason = row.get("config_compatibility_reason", "")
         if not isinstance(compatibility_reason, str):
             raise CannotCheck(
@@ -275,7 +287,8 @@ def parse_payload(text):
                 },
             }
         )
-    return rows
+    doc_extra = {k: v for k, v in doc.items() if k not in DOC_KNOWN}
+    return rows, doc_extra
 
 
 def name_matches(pattern, name):
@@ -482,7 +495,7 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
     """
     head = parse_manifest(head_text, "the head manifest")
     base = None if base_text is None else parse_manifest(base_text, "the base manifest")
-    rows = parse_payload(payload_text)
+    rows, _doc_extra = parse_payload(payload_text)
     declared = declared_entries(head, "the head manifest")
     base_entries = (
         declared_entries(base, "the base manifest") if base is not None else {}
@@ -495,7 +508,7 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
     for row, entry_name in pairs:
         name = row["name"]
         if row["config_compatibility"] == "unknown":
-            reason = row["config_compatibility_reason"]
+            reason = " ".join(row["config_compatibility_reason"].split())
             raise CannotCheck(
                 f"config compatibility is unknown for {name}"
                 + (f": {reason}" if reason else "")
@@ -526,7 +539,7 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
             )
 
         if row["config_compatibility"] == "incompatible":
-            reason = row["config_compatibility_reason"]
+            reason = " ".join(row["config_compatibility_reason"].split())
             problems.append(
                 f"problem: {name} cannot read its installed config"
                 + (f": {reason}" if reason else "")

@@ -587,19 +587,21 @@ def _report_rows(reports):
     rows = {}
     docs = []
     issues = []
+    doc_extras = []
     for report in reports:
         if report.payload is None:
             if report.issue:
                 issues.append(report.issue)
             continue
         try:
-            parsed = check_status.parse_payload(report.payload)
+            parsed, doc_extra = check_status.parse_payload(report.payload)
         except check_status.CannotCheck as exc:
             issues.append(
                 f"the payload for {report.manifest} could not be read: {exc}"
             )
             continue
         docs.append(json.loads(report.payload))
+        doc_extras.append((report.manifest, doc_extra))
         for row in parsed:
             if row["config_compatibility"] == "unknown":
                 verdict = "cannot check"
@@ -619,13 +621,26 @@ def _report_rows(reports):
                 "drift": ", ".join(row["fields"]) or "-",
                 "unread": row["extra"],
             }
-    return rows, docs, issues
+    return rows, docs, issues, doc_extras
 
 
-def _unread_lines(rows):
+_FIELD_LIMIT = 200
+_SECTION_LIMIT = 4000
+
+
+def _clip(text, limit=_FIELD_LIMIT):
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _unread_lines(rows, doc_extras):
     """A muted section for fields the gate carried and this review does not judge."""
     reported = sorted(
         (name, row["unread"]) for name, row in rows.items() if row.get("unread")
+    )
+    reported += sorted(
+        (f"payload ({manifest})", extra)
+        for manifest, extra in doc_extras
+        if extra
     )
     if not reported:
         return []
@@ -636,13 +651,19 @@ def _unread_lines(rows):
         "judge</summary>",
         "",
     ]
-    for name, unread in reported:
+    used = 0
+    for label, unread in reported:
         fields = ", ".join(
-            f"{drift_report.code_span(key)} = "
-            f"{drift_report.code_span(json.dumps(value, sort_keys=True))}"
+            f"{drift_report.code_span(_clip(str(key)))} = "
+            f"{drift_report.code_span(_clip(json.dumps(value, sort_keys=True)))}"
             for key, value in sorted(unread.items())
         )
-        lines.append(f"- {drift_report.code_span(name)}: {fields}")
+        line = f"- {drift_report.code_span(label)}: {fields}"
+        if used + len(line) > _SECTION_LIMIT:
+            lines.append("- ... (the rest is too large to show)")
+            break
+        lines.append(line)
+        used += len(line)
     lines += ["", "</details>"]
     return lines
 
@@ -760,7 +781,7 @@ def compose_comment(artifact, health, axis, head_sha):
     the release changes per repository, a config edit with what the edit
     re-renders. A missing artifact says so; it never becomes a second query.
     """
-    rows, docs, issues = _report_rows(artifact)
+    rows, docs, issues, doc_extras = _report_rows(artifact)
     for name in list(health.findings) + list(health.unchecked):
         rows.setdefault(
             name, {"name": name, "verdict": "-", "drift": "-"}
@@ -860,5 +881,5 @@ def compose_comment(artifact, health, axis, head_sha):
         lines.append(
             "Clean: " + ", ".join(f"`{name}`" for name in clean) + "."
         )
-    lines += _unread_lines(rows)
+    lines += _unread_lines(rows, doc_extras)
     return "\n".join(lines).rstrip() + "\n"

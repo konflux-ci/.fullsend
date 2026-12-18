@@ -806,6 +806,31 @@ class CommentTests(unittest.TestCase):
         self.assertIn("cannot read the installed config of `konflux-ci/a`", comment)
         self.assertNotIn("already matches", comment)
 
+    def test_a_payload_level_warning_is_displayed_without_judging(self):
+        carrier = payload(row("konflux-ci/a"))
+        doc = json.loads(carrier)
+        doc["warnings"] = ["deprecated payload shape"]
+        artifact = [report(payload_text=json.dumps(doc))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("<details>", comment)
+        self.assertIn("payload (", comment)
+        self.assertIn("warnings", comment)
+        self.assertIn("deprecated payload shape", comment)
+        self.assertIn("| konflux-ci/a | same | - | - |", comment)
+
+    def test_an_oversized_carried_value_is_clipped(self):
+        big = row("konflux-ci/a")
+        big["future_field"] = "x" * 5000
+        artifact = [report(payload_text=payload(big))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("<details>", comment)
+        self.assertNotIn("x" * 5000, comment)
+        self.assertIn("...", comment)
+
     def test_an_unknown_compatibility_is_not_reported_as_converged(self):
         unknown = row("konflux-ci/a")
         unknown["config_compatibility"] = "unknown"

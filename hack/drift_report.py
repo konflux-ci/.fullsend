@@ -265,7 +265,7 @@ def record(name, action, issue, body):
 def build_report(manifest_text, payload_text, run_url, issues, expected_drift=None):
     """One record per repository, decided from the manifest, payload and issues."""
     doc = parse_manifest(manifest_text, "the manifest")
-    rows = parse_payload(payload_text)
+    rows, _doc_extra = parse_payload(payload_text)
     declared = declared_entries(doc, "the manifest")
     attach_rows(rows, declared, "the manifest")
     grouped = parse_issues(issues)
@@ -278,6 +278,14 @@ def build_report(manifest_text, payload_text, run_url, issues, expected_drift=No
         repo_issues = grouped.get(key, [])
         name = row["name"] if row is not None else newest(repo_issues)["repo"]
         if row is not None and row["error"]:
+            records.append(record(name, "none", None, None))
+            continue
+        if row is not None and row["config_compatibility"] in (
+            "incompatible",
+            "unknown",
+        ):
+            # The release cannot read this configuration, so the payload is
+            # not evidence either way: leave any open issue alone.
             records.append(record(name, "none", None, None))
             continue
         drifts, declared = split_drifts(row, name, expected_drift)
