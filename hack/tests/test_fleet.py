@@ -274,26 +274,26 @@ class ApplyGuardTests(unittest.TestCase):
             self.assertNotIn("--direct", command)
             self.assertIn("install", command)
 
-    def test_probes_that_record_another_revision_are_refused(self):
+    def test_a_renderer_that_records_another_revision_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             os.chmod(root, 0o700)
-            with open(os.path.join(root, "probes"), "w") as handle:
+            with open(os.path.join(root, "config-renderer"), "w") as handle:
                 handle.write("binary\n")
             with open(
                 os.path.join(root, "fullsend-source-revision"), "w"
             ) as handle:
                 handle.write("abc\n")
             with open(
-                os.path.join(root, "probes-source-revision"), "w"
+                os.path.join(root, "config-renderer-source-revision"), "w"
             ) as handle:
                 handle.write("def\n")
             with self.assertRaises(fleet.ToolchainError):
-                fleet.require_probe_pair(root)
+                fleet.require_renderer_pair(root)
             with open(
-                os.path.join(root, "probes-source-revision"), "w"
+                os.path.join(root, "config-renderer-source-revision"), "w"
             ) as handle:
                 handle.write("abc\n")
-            self.assertEqual(fleet.require_probe_pair(root), "abc")
+            self.assertEqual(fleet.require_renderer_pair(root), "abc")
 
 class Result:
     def __init__(self, code=0, out="", err=""):
@@ -315,7 +315,6 @@ class LocalFixture(unittest.TestCase):
             os.environ.get("FULLSEND_SRC"),
             os.environ.get("GITHUB_ENV"),
             fleet.REWRITER,
-            fleet.kept_drift_ready,
             fleet.kept_drift,
             fleet.find_tool,
             os.environ.get("GITHUB_OUTPUT"),
@@ -344,7 +343,7 @@ class LocalFixture(unittest.TestCase):
     def prebuild(self, pin, revision):
         destination = os.path.join(fleet.BUILD_ROOT, fleet.cache_key(pin))
         os.makedirs(destination, mode=0o700, exist_ok=True)
-        for name in ("fullsend", "validate-manifest", "probes"):
+        for name in ("fullsend", "validate-manifest", "config-renderer"):
             path = os.path.join(destination, name)
             with open(path, "w", encoding="utf-8"):
                 pass
@@ -364,7 +363,7 @@ class LocalFixture(unittest.TestCase):
             )
         for name in (
             "fullsend-source-revision",
-            "probes-source-revision",
+            "config-renderer-source-revision",
         ):
             with open(
                 os.path.join(destination, name),
@@ -381,7 +380,6 @@ class LocalFixture(unittest.TestCase):
             fullsend_src,
             github_env,
             rewriter,
-            drift_ready,
             drift,
             find_tool,
             github_output,
@@ -395,7 +393,6 @@ class LocalFixture(unittest.TestCase):
         else:
             os.environ["GITHUB_ENV"] = github_env
         fleet.REWRITER = rewriter
-        fleet.kept_drift_ready = drift_ready
         fleet.kept_drift = drift
         fleet.find_tool = find_tool
         if github_output is None:
@@ -1192,17 +1189,20 @@ class ConvergeTests(LocalFixture):
 
     def ready(self, calls, decision=None):
         rewriter = self.fake_rewriter()
-        fleet.kept_drift_ready = lambda: True
-        original = fleet.keep_drift.require_probes
-        self.addCleanup(setattr, fleet.keep_drift, "require_probes", original)
-        probe_dir = os.path.join(self.tmp.name, "verified-probes")
-        os.makedirs(probe_dir, exist_ok=True)
+        original = fleet.keep_drift.require_renderer
+        self.addCleanup(
+            setattr, fleet.keep_drift, "require_renderer", original
+        )
+        renderer_dir = os.path.join(self.tmp.name, "verified-renderer")
+        os.makedirs(renderer_dir, exist_ok=True)
         with open(
-            os.path.join(probe_dir, "fullsend-source-revision"), "w",
+            os.path.join(renderer_dir, "fullsend-source-revision"), "w",
             encoding="utf-8",
         ) as handle:
             handle.write("abc\n")
-        fleet.keep_drift.require_probes = lambda manifest, **kwargs: probe_dir
+        fleet.keep_drift.require_renderer = (
+            lambda manifest, **kwargs: renderer_dir
+        )
         original = fleet.keep_drift.require_targets
         self.addCleanup(setattr, fleet.keep_drift, "require_targets", original)
         fleet.keep_drift.require_targets = (
@@ -1235,23 +1235,6 @@ class ConvergeTests(LocalFixture):
             )
         self.assertEqual(code, 2, out.getvalue())
         self.assertIn("KFLUXDP-1482", out.getvalue())
-        self.assertNotIn("KFLUXDP-1479", out.getvalue())
-        self.assertEqual(calls, [])
-
-    def test_converge_refuses_until_the_kept_drift_fix_up_is_present(self):
-        self.fake_rewriter()
-        fleet.kept_drift_ready = lambda: False
-        calls = []
-        out = io.StringIO()
-        with redirect_stdout(out):
-            code = fleet.cmd_converge(
-                self.repo_manifest,
-                NAME,
-                self.pins_checkout(),
-                run=self.run_fake([], calls),
-            )
-        self.assertEqual(code, 2, out.getvalue())
-        self.assertIn("keep-drift.sh missing", out.getvalue())
         self.assertNotIn("KFLUXDP-1479", out.getvalue())
         self.assertEqual(calls, [])
 
@@ -1335,8 +1318,8 @@ class ConvergeTests(LocalFixture):
         out = io.StringIO()
         with mock.patch.object(
             fleet.keep_drift,
-            "require_probes",
-            side_effect=fleet.keep_drift.CannotKeep("no probe build"),
+            "require_renderer",
+            side_effect=fleet.keep_drift.CannotKeep("no renderer build"),
         ):
             with redirect_stdout(out):
                 code = fleet.cmd_converge(
@@ -2384,11 +2367,11 @@ class PreviewTests(LocalFixture):
         )
         self.assertIn(cause, verdict.detail)
 
-    def test_a_probe_failure_is_a_render_rejection(self):
+    def test_a_renderer_failure_is_a_render_rejection(self):
         with mock.patch.object(
             fleet.keep_drift,
             "render_managed",
-            side_effect=SystemExit("probe failed"),
+            side_effect=SystemExit("renderer failed"),
         ):
             result = fleet.preview_tree(
                 self.repo_manifest,
@@ -2398,7 +2381,7 @@ class PreviewTests(LocalFixture):
             )
         self.assertTrue(result.parsed)
         self.assertTrue(result.checked)
-        self.assertIn("probe failed", result.error)
+        self.assertIn("renderer failed", result.error)
         verdict = fleet.review.classify(
             fleet.review.AXIS_CONFIG,
             fleet.review.RenderSet(True, True, {}),

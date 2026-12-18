@@ -3,12 +3,11 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
 
-	"github.com/fullsend-ai/fullsend/internal/repos"
+	"github.com/fullsend-ai/fullsend/cmd/fleetmanifest"
 )
 
 func run(args []string, output io.Writer) int {
@@ -24,7 +23,7 @@ func run(args []string, output io.Writer) int {
 		fmt.Fprintln(output, err)
 		return 1
 	}
-	manifest, err := repos.LoadManifest(context.Background(), args[0])
+	manifest, err := fleetmanifest.Load(args[0])
 	if err == nil {
 		err = manifest.Validate()
 	}

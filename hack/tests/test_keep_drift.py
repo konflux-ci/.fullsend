@@ -602,7 +602,9 @@ repos:
     def test_an_unreadable_manifest_is_cannot_keep(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift.require_probes(os.path.join(root, "missing.yaml"))
+                keep_drift.require_renderer(
+                    os.path.join(root, "missing.yaml")
+                )
 
     def test_an_unreadable_policy_is_cannot_keep(self):
         with tempfile.TemporaryDirectory() as root:
@@ -664,12 +666,12 @@ class ResolveCommitTests(unittest.TestCase):
             )
 
 
-class ProbeArtifactTests(unittest.TestCase):
-    def probe_dir(self, root, name="bin", directory_mode=0o700, binary_mode=0o700):
+class RendererArtifactTests(unittest.TestCase):
+    def renderer_dir(self, root, name="bin", directory_mode=0o700, binary_mode=0o700):
         path = os.path.join(root, name)
         os.makedirs(path, mode=0o700)
         os.chmod(path, directory_mode)
-        binary = os.path.join(path, "probes")
+        binary = os.path.join(path, "config-renderer")
         with open(binary, "w", encoding="utf-8") as handle:
             handle.write("#!/bin/sh\n")
         os.chmod(binary, binary_mode)
@@ -679,53 +681,55 @@ class ProbeArtifactTests(unittest.TestCase):
         os.chmod(record, 0o600)
         return path
 
-    def test_a_private_probe_dir_passes(self):
+    def test_a_private_renderer_dir_passes(self):
         with tempfile.TemporaryDirectory() as root:
-            keep_drift._verify_probe_dir(self.probe_dir(root))
+            keep_drift._verify_renderer_dir(self.renderer_dir(root))
 
     def test_a_directory_readable_by_others_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
-            path = self.probe_dir(root, directory_mode=0o755)
+            path = self.renderer_dir(root, directory_mode=0o755)
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift._verify_probe_dir(path)
+                keep_drift._verify_renderer_dir(path)
 
     def test_a_directory_writable_by_others_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
-            path = self.probe_dir(root, directory_mode=0o777)
+            path = self.renderer_dir(root, directory_mode=0o777)
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift._verify_probe_dir(path)
+                keep_drift._verify_renderer_dir(path)
 
     def test_a_binary_writable_by_others_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
-            path = self.probe_dir(root, binary_mode=0o666)
+            path = self.renderer_dir(root, binary_mode=0o666)
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift._verify_probe_dir(path)
+                keep_drift._verify_renderer_dir(path)
 
     def test_a_binary_without_execute_access_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
-            path = self.probe_dir(root, binary_mode=0o600)
+            path = self.renderer_dir(root, binary_mode=0o600)
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift._verify_probe_dir(path)
+                keep_drift._verify_renderer_dir(path)
 
     def test_a_symlinked_binary_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
-            path = self.probe_dir(root)
-            binary = os.path.join(path, "probes")
+            path = self.renderer_dir(root)
+            binary = os.path.join(path, "config-renderer")
             os.unlink(binary)
             os.symlink(os.path.join(path, "fullsend-source-revision"), binary)
             with self.assertRaises(keep_drift.CannotKeep):
-                keep_drift._verify_probe_dir(path)
+                keep_drift._verify_renderer_dir(path)
 
-    def test_probe_install_skips_an_incomplete_candidate(self):
+    def test_the_install_skips_an_incomplete_candidate(self):
         with tempfile.TemporaryDirectory() as root:
-            incomplete = self.probe_dir(root, name="incomplete")
+            incomplete = self.renderer_dir(root, name="incomplete")
             os.unlink(os.path.join(incomplete, "fullsend-source-revision"))
-            complete = self.probe_dir(root, name="complete")
-            self.addCleanup(os.environ.pop, "FULLSEND_PROBE_DIR", None)
-            fake = type("Preview", (), {"PROBES": incomplete})()
-            chosen = keep_drift._probe_install(fake, [incomplete, complete])
+            complete = self.renderer_dir(root, name="complete")
+            fake = type("Preview", (), {})()
+            chosen = keep_drift._renderer_install(fake, [incomplete, complete])
             self.assertEqual(chosen, complete)
-            self.assertEqual(fake.PROBE_BINARY, os.path.join(complete, "probes"))
+            self.assertEqual(
+                fake.RENDERER_BINARY,
+                os.path.join(complete, "config-renderer"),
+            )
 
 
 class EntryPointTests(unittest.TestCase):
@@ -746,7 +750,9 @@ class EntryPointTests(unittest.TestCase):
                 code = keep_drift.main([manifest, "konflux-ci/x", root])
             self.assertEqual(code, 0)
             ensure.assert_called_once_with("v0.57.1", manifest)
-            self.assertEqual(decision.call_args.kwargs["probes"], build.destination)
+            self.assertEqual(
+                decision.call_args.kwargs["renderer_dir"], build.destination
+            )
             self.assertIn(
                 "keep-drift: repo=konflux-ci/x decision=close", out.getvalue()
             )

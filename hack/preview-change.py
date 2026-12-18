@@ -10,9 +10,10 @@ poller is planned from the rendered config: it is rendered while
 `tracker.jira.poll.enabled` is true, removed when the file carries the
 `# fullsend-component: jira-poll` marker, and left alone otherwise.
 
-The probes come from the pinned toolchain `hack/fleet.py` caches for the
+The renderer comes from the pinned toolchain `hack/fleet.py` caches for the
 manifest's ref, beside the verified CLI built from that same commit. The
-preview refuses to run when the record beside the probes names another commit.
+preview refuses to run when the record beside the renderer names another
+commit.
 
     preview-change.py <manifest> <owner/repo> [--write DIR]
 
@@ -41,16 +42,8 @@ import urllib.request
 
 import yaml
 
-PROBES = os.path.dirname(os.path.abspath(__file__))
-PROBE_BINARY = None
-SUBCOMMANDS = {
-    "renderprobe": "render",
-    "shimprobe": "shim",
-    "scaffoldprobe": "scaffold",
-    "templateprobe": "template",
-    "pollprobe": "poll",
-}
-sys.path.insert(0, os.path.dirname(PROBES))
+RENDERER_BINARY = None
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet  # noqa: E402
 import fullsend_ownership  # noqa: E402
 
@@ -97,18 +90,20 @@ def fetch(repo: str, path: str, ref: str) -> str | None:
         raise SystemExit(f"reading {repo}/{path}: {exc}") from None
 
 
-def probe_command(name: str, args: list[str]) -> list[str]:
-    """The command for a probe in the pinned toolchain."""
-    if PROBE_BINARY is None:
-        raise SystemExit("the pinned toolchain carries no verified probes")
-    return [PROBE_BINARY, SUBCOMMANDS[name], *args]
+def renderer_command(kind: str, args: list[str]) -> list[str]:
+    """The command for one renderer subcommand in the pinned toolchain."""
+    if RENDERER_BINARY is None:
+        raise SystemExit("the pinned toolchain carries no verified renderer")
+    return [RENDERER_BINARY, kind, *args]
 
 
 def built_revision() -> str | None:
-    """The release commit recorded beside the probe binary, if any."""
-    if PROBE_BINARY is None:
+    """The release commit recorded beside the renderer binary, if any."""
+    if RENDERER_BINARY is None:
         return None
-    path = os.path.join(os.path.dirname(PROBE_BINARY), "fullsend-source-revision")
+    path = os.path.join(
+        os.path.dirname(RENDERER_BINARY), "fullsend-source-revision"
+    )
     try:
         with open(path, encoding="utf-8") as fh:
             return fh.read().strip() or None
@@ -133,14 +128,14 @@ def resolve_ref(ref: str) -> str:
     return out.stdout.strip().lower()
 
 
-def require_probe_revision(ref: str) -> None:
-    """Refuse to preview with probes built from a different release."""
+def require_renderer_revision(ref: str) -> None:
+    """Refuse to preview with a renderer built from a different release."""
     built = built_revision()
     if built is None:
-        raise SystemExit(f"the probes record no release revision for {ref}")
+        raise SystemExit(f"the renderer records no release revision for {ref}")
     wanted = resolve_ref(ref)
     if built.lower() != wanted:
-        raise SystemExit(f"the probes record {built}, not {wanted}")
+        raise SystemExit(f"the renderer records {built}, not {wanted}")
 
 
 def failure_message(cmd: list[str], out: subprocess.CompletedProcess) -> str:
@@ -159,20 +154,6 @@ def run(cmd: list[str]) -> str:
     if out.returncode != 0:
         raise SystemExit(failure_message(cmd, out))
     return out.stdout
-
-
-def probe(
-    kind: str, manifest: str, repo: str, ref: str, tag: str, path: str | None = None
-) -> str:
-    if kind == "render":
-        return run(probe_command("renderprobe", [manifest, repo]))
-    if kind == "shim":
-        return run(probe_command("shimprobe", [ref, tag]))
-    if kind == "scaffold":
-        if path is None:
-            raise SystemExit("scaffold probe needs a path")
-        return run(probe_command("scaffoldprobe", [path, ref, tag]))
-    raise SystemExit(f"unknown probe {kind}")
 
 
 def poller_inputs(current: str | None) -> tuple[bool, bool, list[str]]:
@@ -223,16 +204,16 @@ def render_file(
             marker = "\n".join(current.splitlines()[:2]) + "\n"
             text = marker + text
     elif path == SHIM_PATH:
-        text = probe("shim", manifest, repo, ref, tag)
+        text = run(renderer_command("shim", [ref, tag]))
     elif path == FORK_PATH:
         text = run(
-            probe_command("templateprobe", [path, FORK_TEMPLATE, ref, tag])
+            renderer_command("template", [path, FORK_TEMPLATE, ref, tag])
         )
     elif path == POLLER_PATH:
         email, oauth, authorization = poller_inputs(current)
         text = run(
-            probe_command(
-                "pollprobe",
+            renderer_command(
+                "poll",
                 [
                     ref,
                     tag,
@@ -243,7 +224,7 @@ def render_file(
             )
         )
     elif path.startswith(fullsend_ownership.WORKFLOW_DIR):
-        text = probe("scaffold", manifest, repo, ref, tag, path)
+        text = run(renderer_command("template", [path, path, ref, tag]))
     else:
         raise SystemExit(f"no renderer for managed path {path}")
     return text
@@ -284,7 +265,7 @@ def plan(managed, rendered_config: str, present: dict) -> list[tuple[str, str]]:
 
 
 def main() -> int:
-    global tok, PROBE_BINARY
+    global tok, RENDERER_BINARY
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest")
     parser.add_argument("repo")
@@ -302,16 +283,18 @@ def main() -> int:
         build = fleet.ensure(tag, args.manifest)
     except fleet.CannotRun as exc:
         raise SystemExit(str(exc)) from None
-    PROBE_BINARY = build.probes
+    RENDERER_BINARY = build.renderer
     ref = build.revision
     if args.ref:
         ref = resolve_ref(args.ref)
-        require_probe_revision(ref)
+        require_renderer_revision(ref)
     try:
         managed = fullsend_ownership.managed_paths(ref)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    rendered_config = probe("render", args.manifest, args.repo, ref, tag)
+    rendered_config = run(
+        renderer_command("render", [args.manifest, args.repo])
+    )
     present = {path: fetch(args.repo, path, "main") for path in managed}
 
     changed = False

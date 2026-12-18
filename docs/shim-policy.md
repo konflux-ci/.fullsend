@@ -148,7 +148,7 @@ if: >-
 
 ```bash
 # apply one repository's declaration to an install checkout
-hack/probes/keep-drift.sh <manifest> <owner/repo> <checkout>
+hack/keep_drift.py <manifest> <owner/repo> <checkout>
 
 # through the driver
 skills/fullsend-fleet/fleet fixup <manifest> <owner/repo> <checkout>
@@ -159,7 +159,7 @@ python3 hack/check_shim_policy.py --manifest <manifest>
 python3 hack/check_expected_drift.py --manifest <manifest>
 ```
 
-`keep-drift.sh` exits 0 when it reaches a verdict (`close` or `leave-open`) and
+`keep_drift.py` exits 0 when it reaches a verdict (`close` or `leave-open`) and
 2 when it cannot map the declaration. `fixup` reports the decision line:
 
 ```
@@ -167,7 +167,7 @@ fixup: repo=OWNER/REPO decision=close reason=nothing-to-deliver
 fixup: repo=OWNER/REPO decision=leave-open reason=kept-differences
 ```
 
-`keep-drift.sh` also prints its own line before exiting:
+`keep_drift.py` also prints its own line before exiting:
 
 ```
 keep-drift: repo=OWNER/REPO decision=close reason=nothing-to-deliver
@@ -190,7 +190,7 @@ The fix-up refuses:
 - a policy that is not paired or does not validate;
 - a policy that names a file the pinned render does not produce, such as a
   Jira poller while polling is disabled;
-- a probe installation that is not private, complete and operator-owned;
+- a renderer installation that is not private, complete and operator-owned;
 - a runner slot or event it cannot map.
 
 `converge` additionally refuses a manifest that is not tracked in this
@@ -221,7 +221,7 @@ The `validate-manifest` CI job runs this check and
   (`konflux-ci/renovate-config` disables updates for the four managed files).
   Dependabot is per repository and can still bump the fullsend `uses:` ref;
   KFLUXDP-1497 adds the ignore rules.
-- **Probe trust.** The fix-up uses the probes in the pinned toolchain's
+- **Renderer trust.** The fix-up uses the renderer in the pinned toolchain's
   private (`0700`) cache entry, beside the verified CLI from the same release,
   and runs that binary directly.
 - **Checkout trust.** The checkout must carry an `origin` naming the same

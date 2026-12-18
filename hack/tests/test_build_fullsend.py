@@ -127,7 +127,7 @@ class BuildRefTests(unittest.TestCase):
             os.path.exists(os.path.join(built, "validate-manifest"))
         )
         self.assertNotIn("./cmd/fullsend", self.logged(self.go_log))
-        self.assertIn("./cmd/fleet-manifest-validate", self.logged(self.go_log))
+        self.assertIn("./cmd/validate-manifest", self.logged(self.go_log))
 
     def test_no_ref_builds_the_manifests_own_ref(self):
         out = self.build()

@@ -85,7 +85,6 @@ def _default_build_root():
 
 BUILD_ROOT = _default_build_root()
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
-KEEP_DRIFT = os.path.join(HACK, "probes", "keep-drift.sh")
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
 SANDBOX_RE = re.compile(r'DefaultSandboxImage\s*=\s*"([^"]+)"')
 SANDBOX_IMAGE_RE = re.compile(
@@ -162,7 +161,7 @@ class Build(NamedTuple):
     source: str
     fullsend: str
     validator: str
-    probes: str
+    renderer: str
 
 
 class ToolchainError(CannotRun):
@@ -189,8 +188,8 @@ class CertificateIdentityMismatch(ToolchainError):
     """The signature was made by something other than the release workflow."""
 
 
-class ProbeBuildFailed(ToolchainError):
-    """The probes would not compile against the release checkout."""
+class RendererBuildFailed(ToolchainError):
+    """The renderer would not compile against the release checkout."""
 
 
 class NetworkFailure(ToolchainError):
@@ -335,25 +334,9 @@ RELEASE_IDENTITY = (
     "release.yml@refs/tags/{ref}"
 )
 TOOLCHAIN_TOOLS = ("go", "cosign")
-PROGRAMS = ("fullsend", "validate-manifest", "probes")
+PROGRAMS = ("fullsend", "validate-manifest", "config-renderer")
 RELEASE_TAG_RE = re.compile(
     r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$"
-)
-PROBE_WRAPPERS = {
-    "renderprobe": "render",
-    "shimprobe": "shim",
-    "scaffoldprobe": "scaffold",
-    "templateprobe": "template",
-    "pollprobe": "poll",
-}
-PROBE_GENERATED = frozenset(
-    [
-        *PROGRAMS,
-        "fullsend-source-ref",
-        "fullsend-source-revision",
-        "probes-source-revision",
-        *PROBE_WRAPPERS,
-    ]
 )
 
 
@@ -384,7 +367,8 @@ def build_inputs_digest(root=None):
     inputs = [
         os.path.join(root, "build-fullsend.sh"),
         os.path.join(root, "manifest-validator"),
-        os.path.join(root, "probes"),
+        os.path.join(root, "config-renderer"),
+        os.path.join(root, "fleetmanifest"),
     ]
     try:
         for path in inputs:
@@ -397,7 +381,7 @@ def build_inputs_digest(root=None):
                         name for name in dirnames if name != "__pycache__"
                     )
                     for name in sorted(filenames):
-                        if name in PROBE_GENERATED or name.endswith(".pyc"):
+                        if name.endswith(".pyc"):
                             continue
                         files.append(os.path.join(dirpath, name))
             for file in files:
@@ -630,59 +614,70 @@ def _unpack(run, ref, staging, archive):
     os.chmod(os.path.join(staging, "fullsend"), 0o755)
 
 
-def _build_probes(run, staging, source, revision):
+def _build_renderer(run, staging, source, revision):
+    """Build the renderer and the loader it imports beside the CLI.
+
+    The source and the commit it built from are recorded so
+    `require_renderer_pair` can prove the two programs are one release.
+    """
     checkout = run(["git", "-C", source, "rev-parse", "HEAD"])
     head = checkout.stdout.strip()
     if checkout.returncode != EXIT_PASS or not head:
-        raise ProbeBuildFailed(
+        raise RendererBuildFailed(
             "cannot read the release checkout's commit: " + _detail(checkout)
         )
     if head != revision:
-        raise ProbeBuildFailed(
-            f"the probe checkout is {head}, not the release's {revision}"
+        raise RendererBuildFailed(
+            f"the renderer checkout is {head}, not the release's {revision}"
         )
     with open(
-        os.path.join(staging, "probes-source-revision"), "w", encoding="utf-8"
+        os.path.join(staging, "config-renderer-source-revision"),
+        "w",
+        encoding="utf-8",
     ) as handle:
         handle.write(head + "\n")
-    target = os.path.join(source, "cmd", "probes")
+    target = os.path.join(source, "cmd", "config-renderer")
     os.makedirs(target, exist_ok=True)
     shutil.copyfile(
-        os.path.join(HACK, "probes", "main.go"), os.path.join(target, "main.go")
+        os.path.join(HACK, "config-renderer", "main.go"),
+        os.path.join(target, "main.go"),
+    )
+    shutil.copytree(
+        os.path.join(HACK, "fleetmanifest"),
+        os.path.join(source, "cmd", "fleetmanifest"),
+        dirs_exist_ok=True,
     )
     result = run(
-        ["go", "build", "-o", os.path.join(staging, "probes"), "./cmd/probes"],
+        [
+            "go",
+            "build",
+            "-o",
+            os.path.join(staging, "config-renderer"),
+            "./cmd/config-renderer",
+        ],
         cwd=source,
     )
     if result.returncode != EXIT_PASS:
-        raise ProbeBuildFailed(
-            f"probes would not build from {revision}: " + _detail(result)
+        raise RendererBuildFailed(
+            f"the renderer would not build from {revision}: " + _detail(result)
         )
-    for name, subcommand in PROBE_WRAPPERS.items():
-        path = os.path.join(staging, name)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(
-                '#!/bin/sh\nexec "$(dirname "$0")/probes" '
-                f'{subcommand} "$@"\n'
-            )
-        os.chmod(path, 0o755)
 
 
-def require_probe_pair(destination):
-    """The probes' own record must name the revision their CLI came from."""
-    if not os.path.isfile(os.path.join(destination, "probes")):
-        raise ToolchainError(f"the toolchain at {destination} has no probes")
+def require_renderer_pair(destination):
+    """The renderer's own record must name the revision the CLI came from."""
+    if not os.path.isfile(os.path.join(destination, "config-renderer")):
+        raise ToolchainError(f"the toolchain at {destination} has no renderer")
     cli = read_text(
         os.path.join(destination, "fullsend-source-revision")
     ).strip()
-    probes = read_text(
-        os.path.join(destination, "probes-source-revision")
+    renderer = read_text(
+        os.path.join(destination, "config-renderer-source-revision")
     ).strip()
-    if not cli or not probes:
+    if not cli or not renderer:
         raise ToolchainError(f"the toolchain at {destination} records no revision")
-    if probes != cli:
+    if renderer != cli:
         raise ToolchainError(
-            f"the probes at {destination} record {probes!r}, not the CLI's "
+            f"the renderer at {destination} records {renderer!r}, not the CLI's "
             f"{cli!r}"
         )
     return cli
@@ -699,7 +694,7 @@ def _toolchain_complete(destination):
     ):
         return False
     try:
-        require_probe_pair(destination)
+        require_renderer_pair(destination)
     except (CannotRun, OSError):
         return False
     return True
@@ -713,7 +708,7 @@ def _open_toolchain(destination, out=print):
         _require_private(path, directory=False)
         paths[name] = path
     _require_private(source, directory=True)
-    revision = require_probe_pair(destination)
+    revision = require_renderer_pair(destination)
     export_fullsend_src(source)
     out(f"toolchain from {revision}")
     out(f"pinned checkout: {source}")
@@ -723,7 +718,7 @@ def _open_toolchain(destination, out=print):
         source,
         paths["fullsend"],
         paths["validate-manifest"],
-        paths["probes"],
+        paths["config-renderer"],
     )
 
 
@@ -746,7 +741,7 @@ def ensure(ref, manifest, run=run_command, out=print):
     verify against the release workflow's signature — the recipe
     RedHatInsights/hcc-fullsend uses in
     `.github/actions/install-fullsend-cli/action.yml`. The validator and the
-    probes build from the checkout at that same release commit. Everything is
+    renderer build from the checkout at that same release commit. Everything is
     written to a temporary directory and moved into the cache only when every
     step succeeded, so a failure cannot leave a half-toolchain a later run
     would trust.
@@ -803,8 +798,8 @@ def ensure(ref, manifest, run=run_command, out=print):
                     f"{ref} resolved to {revision}, but the checkout is "
                     f"{recorded}"
                 )
-            _build_probes(run, staging, source, revision)
-            require_probe_pair(staging)
+            _build_renderer(run, staging, source, revision)
+            require_renderer_pair(staging)
             for name in PROGRAMS:
                 path = os.path.join(staging, name)
                 if not os.access(path, os.X_OK):
@@ -1748,16 +1743,14 @@ def cmd_bump_review(
     return EXIT_PASS
 
 
-def kept_drift_ready():
-    """True when the fix-up's operator script is present."""
-    return os.path.isfile(KEEP_DRIFT)
-
-
-def kept_drift(manifest, repo, checkout, run=run_command, out=print, probes=None):
+def kept_drift(
+    manifest, repo, checkout, run=run_command, out=print, renderer_dir=None
+):
     """The kept-drift decision for one repository, from `hack/keep_drift.py`."""
     try:
         value, reason = keep_drift.keep_drift(
-            manifest, repo, checkout, run=run, out=out, probes=probes
+            manifest, repo, checkout, run=run, out=out,
+            renderer_dir=renderer_dir,
         )
     except keep_drift.CannotKeep as exc:
         raise CannotRun(str(exc)) from exc
@@ -1776,8 +1769,6 @@ def cmd_converge(
     pending = []
     if not os.path.isfile(REWRITER):
         pending.append("KFLUXDP-1482 (the pin rewriter)")
-    if not kept_drift_ready():
-        pending.append("the kept-drift fix-up (hack/probes/keep-drift.sh missing)")
     if pending:
         out("converge is not available yet: it depends on " + ", ".join(pending))
         return EXIT_CANNOT_CHECK
@@ -1799,9 +1790,9 @@ def cmd_converge(
         return verdict.exit_status
     try:
         build = ensure(read_manifest_ref(manifest), manifest, run, out)
-        keep_drift.require_probes(manifest, probes=build.destination)
+        keep_drift.require_renderer(manifest, renderer_dir=build.destination)
         keep_drift.require_targets(
-            manifest, repo, checkout, run, out, probes=build.destination
+            manifest, repo, checkout, run, out, renderer_dir=build.destination
         )
     except (CannotRun, ValueError, keep_drift.CannotKeep) as exc:
         out(f"problem: {exc}")
@@ -1839,7 +1830,8 @@ def cmd_converge(
     try:
         build = ensure(read_manifest_ref(manifest), manifest, run, out)
         decision = kept_drift(
-            manifest, repo, checkout, run=run, out=out, probes=build.destination
+            manifest, repo, checkout, run=run, out=out,
+            renderer_dir=build.destination,
         )
     except CannotRun as exc:
         out(f"problem: {exc}")
@@ -1949,7 +1941,8 @@ def cmd_fixup(manifest, repo, checkout, run=run_command, out=print):
     try:
         build = ensure(read_manifest_ref(manifest), manifest, run, out)
         decision = kept_drift(
-            manifest, repo, checkout, run=run, out=out, probes=build.destination
+            manifest, repo, checkout, run=run, out=out,
+            renderer_dir=build.destination,
         )
     except CannotRun as exc:
         out(f"problem: {exc}")
@@ -2250,7 +2243,7 @@ def preview_tree(
                 checkout,
                 run=run,
                 out=note,
-                probes=build.destination,
+                renderer_dir=build.destination,
             )
         except SystemExit as exc:
             return failure(str(exc.code), parsed=True, checked=True)
@@ -2284,7 +2277,7 @@ def preview_tree(
                 checkout,
                 run=run,
                 out=note,
-                probes=build.destination,
+                renderer_dir=build.destination,
             )
         except CannotRun as exc:
             return failure(str(exc), parsed=True, checked=False)
@@ -2602,7 +2595,8 @@ def main(argv):
     pins.add_argument("repo")
     pins.add_argument("checkout")
     toolchain = commands.add_parser(
-        "toolchain", help="download and verify the CLI, build the validator and probes"
+        "toolchain",
+        help="download and verify the CLI, build the validator and renderer",
     )
     toolchain.add_argument("manifest")
     fixup = commands.add_parser(

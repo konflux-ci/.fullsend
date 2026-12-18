@@ -17,13 +17,16 @@ manifest edit here, reviewed as a pull request.
 | `manifests/konflux-ci/repos.yaml` | The fleet staging ground: repositories no team owns yet, and ones whose owner is still being settled. |
 | `manifests/konflux-ci/expected-drift.yaml` | Drift this manifest's reviewer has declared structural, per repository and field with a reason; one sits beside each manifest. A field not named here is reported normally. |
 | `manifests/konflux-ci/<team>/shim-policy.yaml` | The job-level `runs-on`, optional `runner_image` and shim events a repository keeps where fullsend cannot express them yet, declared beside the manifest that owns it; each entry names one managed file. Read by the fix-up; each entry is paired with an `expected-drift.yaml` declaration for the shim. |
-| `hack/build-fullsend.sh` | Builds `validate-manifest` from a release checkout (`--ref --without-cli`), which is what `hack/fleet.py` does beside the release's verified CLI and the probes. Without `--ref` it builds the CLI and validator from a manifest's own `github.fullsend_ref`. |
+| `hack/build-fullsend.sh` | Builds `validate-manifest` from a release checkout (`--ref --without-cli`), which is what `hack/fleet.py` does beside the release's verified CLI and the renderer. Without `--ref` it builds the CLI and validator from a manifest's own `github.fullsend_ref`. |
 | `hack/check_fleet_pin.py` | Fails a fleet whose manifests disagree on `github.fullsend_ref` (`agreement`), and a reusable-workflow reference whose rendered `# vX.Y.Z` comment or ref does not match the agreed tag. |
 | `hack/check_expected_drift.py` | Checks the `expected-drift.yaml` beside a manifest: only concrete projects that manifest declares, each field once per project, every field with a reason. Exit 0 clean, 1 problems, 2 could not check. |
 | `hack/check_shim_policy.py` | Checks the `shim-policy.yaml` beside a manifest: only concrete repositories that manifest declares, one runner label, real workflow events, and the pair invariant with `expected-drift.yaml`. Exit 0 clean, 1 problems, 2 could not check. |
 | `hack/check_status.py` | Classifies one manifest change against a `repos status --json` payload: drift is judged per entry; repaired fields, and fields the classification function is given from a reviewed `expected-drift.yaml`, are reported rather than blocking; and an input it cannot judge exits 2. The job that supplies the payload is KFLUXDP-1472. |
 | `hack/drift_report.py` | Decides the nightly drift issues for one manifest: one record per repository (`open`, `update`, `reopen`, `close`, `none`) plus the stable issue body, from a `repos status --json` payload and the existing issues. The decision function closes an open issue when drift is made only of fields a reviewed `expected-drift.yaml` declares, and lists only the undeclared fields in a mixed report. The job that acts on the records is KFLUXDP-1474. |
-| `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/fleet-manifest-validate`, so validation uses the installer's own rules. |
+| `hack/manifest-validator/` | Copied into the pinned fullsend checkout and built as `cmd/validate-manifest`, so validation uses the installer's own rules. |
+| `hack/fleetmanifest/` | The manifest loader both programs are built with, placed in the pinned checkout so neither restates how a manifest is read. |
+| `hack/config-renderer/` | The renderer: `render`, `shim`, `template`, `poll`. Its preview, fix-up and commit helpers live in `hack/`. |
+| `hack/README.md` | Those helpers: the preview, the kept-drift fix-up, the commit standardiser, and each one's lifetime. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
 | `hack/review.py` | Classifies a fleet review: the axis from whether the diff moves `github.fullsend_ref`, and per repository `same` / `changes` / `breaks` / `could-not-check`, plus the pin-only `regression` / `repaired` / `both-fail`. Inputs are two parsed manifest (and shim-policy) sets and two render sets; it reads no forge. |
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
@@ -40,7 +43,7 @@ manifest edit here, reviewed as a pull request.
   toolchain exactly once from the first manifest in sorted order:
   `hack/fleet.py` downloads the release's `fullsend` archive, verifies its
   checksums against the release workflow's cosign signature, and builds
-  `validate-manifest` and the probes from the same commit. Every job that runs
+  the validator and the renderer from the same commit. Every job that runs
   the CLI downloads that one artifact, so both sides of a comparison can never
   be different programs.
 - `manifest-overlap` rejects a repository declared in two manifests.
@@ -85,8 +88,8 @@ Until apply lands (KFLUXDP-1462), convergence is manual:
    you changed>` locally, with a token that can write the targets.
 3. Scaffold changes arrive as pull requests in each managed repository. On
    each branch install opened, run
-   `hack/probes/keep-drift.sh <manifest> <owner/repo> <checkout>` (it gets
-   its probes from the pinned toolchain) before
+   `hack/keep_drift.py <manifest> <owner/repo> <checkout>` (it
+   renders with the pinned toolchain's verified renderer) before
    merging, so a declared runner or event difference is applied instead of
    reverted. Then `repos status -f <the same manifest>` to confirm.
 4. The pull requests take effect when they merge.
