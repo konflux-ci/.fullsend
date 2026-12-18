@@ -59,7 +59,7 @@ TEMPLATE_DESTINATIONS = {
     "templates/fork-pr-per-repo.yaml": ".github/workflows/fullsend-fork-pr.yaml",
 }
 
-# Mirrors hack/probes/build.sh's FULLSEND_SRC default.
+# The release checkout searched when FULLSEND_SRC is unset.
 DEFAULT_FULLSEND_SRC = "~/Projects/cve-rollout/sources/fullsend"
 
 

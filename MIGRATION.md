@@ -110,7 +110,7 @@ breaks the repositories still using the org shim.
   repository that keeps a different runner image, or a narrower shim `on:`
   block, declares it in `shim-policy.yaml` beside its manifest.
   `hack/check_shim_policy.py` keeps that declaration paired with
-  `expected-drift.yaml` in CI, and `hack/probes/keep-drift.sh` applies it after
+  `expected-drift.yaml` in CI, and `hack/keep_drift.py` applies it after
   install. See
   [Shim policy](docs/shim-policy.md).
 
@@ -165,7 +165,7 @@ line plus the team's own settings (`REVIEW_SKIP_AUTHORS`, `JIRA_*_TRANSITION`,
 
 `fullsend repos install` never writes `.fullsend/harness/`, so those base pins
 are invisible to the manifest and have to be refreshed by hand on every agents
-release. That is what `hack/probes/` exists to make survivable, not what it
+release. That is what `hack/config-renderer/` exists to make survivable, not what it
 solves.
 
 Two ways to retire the maintenance, in increasing order of ambition:
@@ -189,5 +189,5 @@ Before choosing: render a scratch manifest entry with option 2 for one repo and
 diff it against the file committed today, to confirm the default harness
 resolves to the same content at `github.fullsend_ref`. Until then, sequence any
 agents bump per release with
-`hack/probes/`-style tooling and keep the digests in the PR body so the change
+`hack/config-renderer/`-style tooling and keep the digests in the PR body so the change
 is reviewable.

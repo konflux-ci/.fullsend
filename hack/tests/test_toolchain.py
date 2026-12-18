@@ -1,8 +1,8 @@
-"""The one toolchain: a verified CLI and probes from the same release.
+"""The one toolchain: a verified CLI and renderer from the same release.
 
 The seam is `ensure(ref, manifest)`, which takes the command runner as a
 parameter so every command it builds (the download, the cosign verification,
-the checksum check, the probe build) is asserted offline. `cache_key(ref)` is
+the checksum check, the renderer build) is asserted offline. `cache_key(ref)` is
 the pure cache identity. Expected command lines come from the recipe
 RedHatInsights/hcc-fullsend documents in
 `.github/actions/install-fullsend-cli/action.yml`, not from this driver.
@@ -28,13 +28,6 @@ IDENTITY = (
     f"release.yml@refs/tags/{REF}"
 )
 MANIFEST = "manifests/konflux-ci/repos.yaml"
-PROBE_WRAPPERS = (
-    "renderprobe",
-    "shimprobe",
-    "scaffoldprobe",
-    "templateprobe",
-    "pollprobe",
-)
 
 
 class Result:
@@ -172,11 +165,13 @@ class Fixture(unittest.TestCase):
         fleet.BUILD_ROOT = os.path.join(self.tmp.name, "cache")
         self.hack = os.path.join(self.tmp.name, "hack")
         os.makedirs(os.path.join(self.hack, "manifest-validator"))
-        os.makedirs(os.path.join(self.hack, "probes"))
+        os.makedirs(os.path.join(self.hack, "config-renderer"))
+        os.makedirs(os.path.join(self.hack, "fleetmanifest"))
         for path, text in (
             ("build-fullsend.sh", "#!/bin/sh\n"),
             ("manifest-validator/main.go", "package main\n"),
-            ("probes/main.go", "package main\n"),
+            ("config-renderer/main.go", "package main\n"),
+            ("fleetmanifest/manifest.go", "package fleetmanifest\n"),
         ):
             with open(os.path.join(self.hack, path), "w") as handle:
                 handle.write(text)
@@ -235,11 +230,15 @@ class CacheKeyTests(Fixture):
                 "fullsend_0.57.1_linux_arm64.tar.gz",
             )
 
-    def test_the_key_tracks_the_probe_source(self):
+    def test_the_key_tracks_the_renderer_and_loader_sources(self):
         before = fleet.cache_key(REF)
-        with open(os.path.join(self.hack, "probes", "main.go"), "w") as handle:
+        with open(os.path.join(self.hack, "config-renderer", "main.go"), "w") as handle:
             handle.write("package main\n// changed\n")
         self.assertNotEqual(before, fleet.cache_key(REF))
+        renderer = fleet.cache_key(REF)
+        with open(os.path.join(self.hack, "fleetmanifest", "manifest.go"), "w") as fh:
+            fh.write("package fleetmanifest\n// changed\n")
+        self.assertNotEqual(renderer, fleet.cache_key(REF))
 
     def test_the_key_tracks_the_validator_and_build_script(self):
         seen = {fleet.cache_key(REF)}
@@ -249,15 +248,12 @@ class CacheKeyTests(Fixture):
             seen.add(fleet.cache_key(REF))
         self.assertEqual(len(seen), 3)
 
-    def test_generated_probe_artifacts_do_not_move_the_key(self):
+    def test_python_cache_files_do_not_move_the_key(self):
         before = fleet.cache_key(REF)
-        for name in ("renderprobe", "fullsend-source-revision", "__pycache__"):
-            path = os.path.join(self.hack, "probes", name)
-            if name == "__pycache__":
-                os.makedirs(path)
-                path = os.path.join(path, "main.cpython-312.pyc")
-            with open(path, "w") as handle:
-                handle.write("generated\n")
+        path = os.path.join(self.hack, "config-renderer", "__pycache__")
+        os.makedirs(path)
+        with open(os.path.join(path, "main.cpython-312.pyc"), "w") as handle:
+            handle.write("generated\n")
         self.assertEqual(before, fleet.cache_key(REF))
 
 
@@ -318,13 +314,13 @@ class EnsureTests(Fixture):
         self.assertLess(order.index("cosign"), order.index("sha256sum"))
         self.assertLess(order.index("sha256sum"), order.index("tar"))
 
-    def test_a_cached_probe_that_lost_its_execute_bit_is_rebuilt(self):
+    def test_a_cached_renderer_that_lost_its_execute_bit_is_rebuilt(self):
         build = self.ensure(Runner())
-        os.chmod(build.probes, 0o644)
+        os.chmod(build.renderer, 0o644)
         second = Runner()
         again = self.ensure(second)
         self.assertTrue(second.calls)
-        self.assertTrue(os.access(again.probes, os.X_OK))
+        self.assertTrue(os.access(again.renderer, os.X_OK))
 
     def test_two_publishers_build_one_toolchain(self):
         import threading
@@ -358,7 +354,7 @@ class EnsureTests(Fixture):
         self.assertEqual(len(built), 1)
         self.assertEqual(results[0].destination, results[1].destination)
         for build in results:
-            self.assertTrue(os.access(build.probes, os.X_OK))
+            self.assertTrue(os.access(build.renderer, os.X_OK))
 
     def test_the_cli_is_downloaded_rather_than_built_from_source(self):
         runner = Runner()
@@ -371,18 +367,20 @@ class EnsureTests(Fixture):
         )
         self.assertEqual(script[-1], MANIFEST)
 
-    def test_the_probes_build_in_the_same_checkout_and_cache(self):
+    def test_the_renderer_builds_in_the_same_checkout_and_cache(self):
         runner = Runner()
         build = self.ensure(runner)
-        go = runner.named("./cmd/probes")[0]
+        go = runner.named("./cmd/config-renderer")[0]
         self.assertEqual(go[0:3], ["go", "build", "-o"])
-        self.assertEqual(go[3], os.path.join(runner.staging, "probes"))
+        self.assertEqual(go[3], os.path.join(runner.staging, "config-renderer"))
         cwd = next(
             kwargs["cwd"] for command, kwargs in runner.calls if command == go
         )
         self.assertEqual(cwd, runner.source)
-        self.assertEqual(build.probes, os.path.join(build.destination, "probes"))
-        self.assertTrue(os.path.exists(build.probes))
+        self.assertEqual(
+            build.renderer, os.path.join(build.destination, "config-renderer")
+        )
+        self.assertTrue(os.path.exists(build.renderer))
 
     def test_the_returned_paths_are_the_cached_toolchain(self):
         build = self.ensure(Runner())
@@ -391,18 +389,16 @@ class EnsureTests(Fixture):
         self.assertEqual(
             build.validator, os.path.join(build.destination, "validate-manifest")
         )
-        self.assertEqual(build.probes, os.path.join(build.destination, "probes"))
+        self.assertEqual(
+            build.renderer, os.path.join(build.destination, "config-renderer")
+        )
         self.assertEqual(build.revision, COMMIT)
-        for name in PROBE_WRAPPERS:
-            self.assertTrue(
-                os.path.exists(os.path.join(build.destination, name))
-            )
         with open(
             os.path.join(build.destination, "fullsend-source-revision")
         ) as handle:
             self.assertEqual(handle.read().strip(), COMMIT)
         with open(
-            os.path.join(build.destination, "probes-source-revision")
+            os.path.join(build.destination, "config-renderer-source-revision")
         ) as handle:
             self.assertEqual(handle.read().strip(), COMMIT)
         with open(os.path.join(build.destination, "fullsend-source-ref")) as handle:
@@ -563,10 +559,12 @@ class FailClosedTests(Fixture):
         message = self.assert_fails(runner, fleet.ChecksumMismatch)
         self.assertIn("checksum", message)
 
-    def test_a_probe_build_failure_is_named(self):
-        runner = Runner(fail="go build", detail="./cmd/probes: build failed")
-        message = self.assert_fails(runner, fleet.ProbeBuildFailed)
-        self.assertIn("probes", message)
+    def test_a_renderer_build_failure_is_named(self):
+        runner = Runner(
+            fail="go build", detail="./cmd/config-renderer: build failed"
+        )
+        message = self.assert_fails(runner, fleet.RendererBuildFailed)
+        self.assertIn("config-renderer", message)
 
     def test_a_failed_checkout_is_named(self):
         runner = Runner(fail="build-fullsend.sh", detail="could not fetch")
@@ -600,7 +598,7 @@ class FailClosedTests(Fixture):
         marker = os.path.join(destination, "keep-me")
         with open(marker, "w") as handle:
             handle.write("incomplete\n")
-        with self.assertRaises(fleet.ProbeBuildFailed):
+        with self.assertRaises(fleet.RendererBuildFailed):
             fleet.ensure(
                 REF, MANIFEST, run=Runner(fail="go build"), out=lambda *a: None
             )

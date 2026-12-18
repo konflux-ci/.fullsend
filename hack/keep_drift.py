@@ -159,7 +159,13 @@ def load_entries(manifest, repo):
 
 
 def keep_drift(
-    manifest, repo, checkout, run=run_command, out=print, render=None, probes=None
+    manifest,
+    repo,
+    checkout,
+    run=run_command,
+    out=print,
+    render=None,
+    renderer_dir=None,
 ):
     """Enforce the policy on one checkout; return the converge decision.
 
@@ -178,7 +184,7 @@ def keep_drift(
         out(f"{repo}: no shim-policy entry; left untouched")
     render = render or (
         lambda path, name, branch: render_managed(
-            path, name, branch, run, out, probes
+            path, name, branch, run, out, renderer_dir
         )
     )
     try:
@@ -201,17 +207,17 @@ def keep_drift(
     return "leave-open", "kept-differences"
 
 
-def require_probes(manifest, run=run_command, probes=None):
-    """Refuse when the toolchain's probes are not the manifest's release."""
+def require_renderer(manifest, run=run_command, renderer_dir=None):
+    """Refuse when the toolchain's renderer is not the manifest's release."""
     try:
-        _, _, _, directory = _release_inputs(manifest, run, probes)
+        _, _, _, directory = _release_inputs(manifest, run, renderer_dir)
     except (OSError, UnicodeDecodeError, check_shim_policy.CannotCheck) as exc:
         raise CannotKeep(f"cannot read the shim policy: {exc}") from exc
     return directory
 
 
 def require_targets(
-    manifest, repo, checkout, run=run_command, out=print, probes=None
+    manifest, repo, checkout, run=run_command, out=print, renderer_dir=None
 ):
     """Refuse a policy the pinned render cannot satisfy, before install."""
     try:
@@ -222,7 +228,7 @@ def require_targets(
         return
     try:
         rendered, _ = render_managed(
-            manifest, repo, checkout, run, out, probes
+            manifest, repo, checkout, run, out, renderer_dir
         )
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
@@ -237,7 +243,7 @@ def require_targets(
     apply_policy(rendered, entries)
 
 
-def _release_inputs(manifest, run=run_command, probes=None):
+def _release_inputs(manifest, run=run_command, renderer_dir=None):
     with open(manifest, encoding="utf-8") as handle:
         text = handle.read()
     try:
@@ -245,14 +251,16 @@ def _release_inputs(manifest, run=run_command, probes=None):
     except ValueError as exc:
         raise CannotKeep(f"{manifest}: {exc}") from exc
     preview = _preview()
-    directory = _probe_install(preview, [probes] if probes else [])
+    directory = _renderer_install(
+        preview, [renderer_dir] if renderer_dir else []
+    )
     commit = _resolve_commit(preview, tag, run)
     try:
-        preview.require_probe_revision(commit)
+        preview.require_renderer_revision(commit)
     except SystemExit as exc:
         raise CannotKeep(str(exc.code)) from None
     except OSError as exc:
-        raise CannotKeep(f"cannot read the probe revision: {exc}") from exc
+        raise CannotKeep(f"cannot read the renderer's revision: {exc}") from exc
     return preview, tag, commit, directory
 
 
@@ -309,7 +317,7 @@ def _preview():
     global _PREVIEW
     if _PREVIEW is None:
         path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "probes", "preview-change.py"
+            os.path.dirname(os.path.abspath(__file__)), "preview-change.py"
         )
         spec = importlib.util.spec_from_file_location("preview_change", path)
         module = importlib.util.module_from_spec(spec)
@@ -318,19 +326,21 @@ def _preview():
     return _PREVIEW
 
 
-def render_managed(manifest, repo, checkout, run, out, probes=None):
+def render_managed(manifest, repo, checkout, run, out, renderer_dir=None):
     """Render the managed set from the manifest's release, as install would.
 
     Returns `(files, removals)`: the bytes install would write for each managed
     path, and the managed paths install would delete. The fix-up deletes
     nothing, so callers carry the removals as a report instead.
     """
-    preview, tag, commit, _ = _release_inputs(manifest, run, probes)
+    preview, tag, commit, _ = _release_inputs(manifest, run, renderer_dir)
     try:
         managed = fullsend_ownership.managed_paths(commit)
     except ValueError as exc:
         raise CannotKeep(str(exc)) from exc
-    rendered_config = preview.probe("render", manifest, repo, commit, tag)
+    rendered_config = preview.run(
+        preview.renderer_command("render", [manifest, repo])
+    )
     present = {}
     for path in managed:
         try:
@@ -354,31 +364,30 @@ def render_managed(manifest, repo, checkout, run, out, probes=None):
     return rendered, removals
 
 
-def _probe_install(preview, directories=()):
+def _renderer_install(preview, directories=()):
     """Bind every render subprocess to one complete, verified installation."""
     problems = []
     for directory in directories:
-        binary = os.path.join(directory, "probes")
+        binary = os.path.join(directory, "config-renderer")
         record = os.path.join(directory, "fullsend-source-revision")
         if not os.path.exists(binary) or not os.path.exists(record):
             continue
         try:
-            _verify_probe_dir(directory)
+            _verify_renderer_dir(directory)
         except CannotKeep as exc:
             problems.append(str(exc))
             continue
-        preview.PROBES = directory
-        preview.PROBE_BINARY = binary
+        preview.RENDERER_BINARY = binary
         return directory
     if problems:
-        raise CannotKeep("no usable probe installation: " + "; ".join(problems))
-    raise CannotKeep("the pinned toolchain carries no verified probes")
+        raise CannotKeep("no usable renderer installation: " + "; ".join(problems))
+    raise CannotKeep("the pinned toolchain carries no verified renderer")
 
 
-def _verify_probe_dir(directory):
-    """Refuse a probe installation another user could read or modify."""
+def _verify_renderer_dir(directory):
+    """Refuse a renderer installation another user could read or modify."""
     _require_operator_file(directory, directory=True)
-    _require_operator_file(os.path.join(directory, "probes"), execute=True)
+    _require_operator_file(os.path.join(directory, "config-renderer"), execute=True)
     _require_operator_file(os.path.join(directory, "fullsend-source-revision"))
 
 
@@ -638,7 +647,7 @@ def main(argv):
             args.manifest,
             args.repo,
             args.checkout,
-            probes=build.destination,
+            renderer_dir=build.destination,
         )
     except (
         CannotKeep,

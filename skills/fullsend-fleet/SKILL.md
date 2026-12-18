@@ -28,7 +28,7 @@ skills/fullsend-fleet/fleet <command> ...
 ## Prerequisites
 
 `go` and `cosign` are the two tools the pinned toolchain needs. `go` builds
-`validate-manifest` and the probes from the pinned release checkout; `cosign`
+the validator and the renderer from the pinned release checkout; `cosign`
 verifies the release CLI's signature before anything runs it. Both are looked
 up on `PATH`, and `cosign` may instead be named by `COSIGN`. The driver names
 the tool it cannot find and stops; it never falls back to an unsigned download
@@ -59,7 +59,7 @@ Linux (a macOS host stops with that reason before downloading).
 | `fixup MANIFEST OWNER/REPO CHECKOUT` | apply the shim policy and report the kept-drift verdict | `hack/keep_drift.py` |
 | `preview MANIFEST OWNER/REPO [--write DIR]` | render what converge would deliver for one repository, into a throwaway clone | `hack/keep_drift.py`'s renderer, `hack/rewrite_pins.py`, and the kept-drift fix-up |
 | `review BASE HEAD [--format md\|json]` | render two revisions and classify the change per repository | `hack/plan_apply.py`, `preview`, and `hack/review.py` |
-| `toolchain MANIFEST` | produce (or reuse) the manifest's ref toolchain and print where it is | the verified release CLI, `validate-manifest`, and the probes |
+| `toolchain MANIFEST` | produce (or reuse) the manifest's ref toolchain and print where it is | the verified release CLI, the validator, and the renderer |
 
 Command notes:
 
@@ -92,7 +92,7 @@ passed to the pinned CLI, which does not read the git credential store itself.
 
 `plan` is offline and uses no token. `validate` uses no token either, but its
 first run downloads and verifies the selected ref's release CLI and builds
-`validate-manifest` and the probes beside it; after that the whole toolchain is
+the validator and the renderer beside it; after that the whole toolchain is
 cached by ref, architecture, and the local sources it compiles.
 
 ## Guardrails the driver enforces
@@ -109,11 +109,11 @@ These are not advice; the driver refuses without them:
   checks out, so a tag moved after signing fails instead of pairing old
   assets with new sources. It checks the archive against those checksums and
   extracts it — the recipe RedHatInsights/hcc-fullsend documents in
-  `.github/actions/install-fullsend-cli/action.yml`. It then builds
-  `validate-manifest` and the probes from the same release commit. The
+  `.github/actions/install-fullsend-cli/action.yml`. It then builds the
+  validator and the renderer from the same release commit. The
   toolchain is cached under `~/.cache/fullsend-fleet/` (or
   `$XDG_CACHE_HOME/fullsend-fleet/`), keyed by the ref, the architecture, and
-  a digest of the local validator, probe, and build sources. It is written to
+  a digest of the local validator, renderer, loader, and build sources. It is written to
   a temporary directory and moved into place only when every step succeeded;
   publishers of one key are serialized, so a second run waits and reuses the
   winner. A failure leaves no half-toolchain and never falls back. The cache
@@ -125,11 +125,11 @@ These are not advice; the driver refuses without them:
   the CLI was built from. In a workflow it is also written to `$GITHUB_ENV`,
   so a later step inherits it without parsing output; locally the driver
   prints `pinned checkout: <path>`.
-- **The probes are the cache's, from the CLI's commit.** A mismatch is
-  impossible by construction: `ensure` builds the probes in the release
-  checkout it already fetched for the validator, writes them beside the CLI,
-  and records that commit. `fixup` and `converge` render with that `probes`
-  binary directly, never a wrapper or a `/tmp/bin` copy.
+- **The renderer is the cache's, from the CLI's commit.** A mismatch is
+  impossible by construction: `ensure` builds the renderer in the release
+  checkout it already fetched for the validator, writes it beside the CLI, and
+  records that commit. `fixup` and `converge` render with that
+  `config-renderer` binary directly, never a wrapper or a `/tmp/bin` copy.
 - **A manifest without a ref stops the run.** Every command that reads a
   manifest requires its `github.fullsend_ref` first; that manifest's own ref
   selects the CLI, and `validate`'s `pin-agreement` rule is what keeps every
@@ -145,9 +145,10 @@ These are not advice; the driver refuses without them:
   Changes arrive as pull requests in the managed repositories.
 - **`apply` is a dry run first.** The real install runs only after
   `install --dry-run` succeeds.
-- **The probe binary must be operator-owned.** Before it executes anything,
-  `fixup`/`converge` checks the toolchain: the directory must be private
-  (`0700`) and owned by you; the `probes` binary and the revision record must
+- **The renderer binary must be operator-owned.** Before it executes
+  anything, `fixup`/`converge` checks the toolchain: the directory must be
+  private (`0700`) and owned by you; the `config-renderer` binary and the
+  revision record must
   be owned by you, not symlinks, not group- or world-writable, and the binary
   must be executable. Render calls run that binary directly, never a wrapper
   script.
@@ -300,8 +301,8 @@ request"**. A pin change or an install deletion on the branch keeps it open,
 so closing never drops a change. The checkout must carry an `origin` naming
 the same repository, and `converge` checks that before install and pins. A
 repository with no policy entry is left untouched. A slot or event the render
-cannot map is exit 2. The same function is `converge`'s last step; the shell
-wrapper is `hack/probes/keep-drift.sh`.
+cannot map is exit 2. The same function is `converge`'s last step; the
+fix-up is `hack/keep_drift.py`.
 
 ## preview
 

@@ -20,7 +20,7 @@ HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HACK)
 
 _spec = importlib.util.spec_from_file_location(
-    "preview_change", os.path.join(HACK, "probes", "preview-change.py")
+    "preview_change", os.path.join(HACK, "preview-change.py")
 )
 preview = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(preview)

@@ -9,8 +9,8 @@
 #                                                        # validator only; the
 #                                                        # caller verified the CLI
 #
-# Manifest mode reads github.fullsend_ref from MANIFEST; the preview probes
-# still use it to render one manifest before a PR exists. --ref builds TAG
+# Manifest mode reads github.fullsend_ref from MANIFEST; the preview still
+# uses it to render one manifest before a PR exists. --ref builds TAG
 # instead, so a person can say "build me v0.58.0" and CI can build the ref
 # every manifest agreed on, without editing anything. It proves TAG is a
 # release tag that resolves to a commit before anything is built, so a ref
@@ -98,13 +98,16 @@ fi
 git -C "$source_dir" checkout --quiet --detach "$revision"
 printf '%s\n' "$fullsend_ref" > "$destination/fullsend-source-ref"
 printf '%s\n' "$revision" > "$destination/fullsend-source-revision"
-cp -R "$root/hack/manifest-validator" "$source_dir/cmd/fleet-manifest-validate"
+cp -R "$root/hack/manifest-validator" "$source_dir/cmd/validate-manifest"
+# Both programs load a manifest through this package, so it is placed once for
+# the validator here and for the renderer by hack/fleet.py.
+cp -R "$root/hack/fleetmanifest" "$source_dir/cmd/fleetmanifest"
 (
   cd "$source_dir"
   if [[ -z $without_cli ]]; then
     go build -o "$destination/fullsend" ./cmd/fullsend
   fi
-  go build -o "$destination/validate-manifest" ./cmd/fleet-manifest-validate
+  go build -o "$destination/validate-manifest" ./cmd/validate-manifest
 )
 if [[ -n $without_cli ]]; then
   echo "Built validator from $revision (fullsend ref=$fullsend_ref)"
