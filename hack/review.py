@@ -612,8 +612,45 @@ def _report_rows(reports):
                 "name": row["name"],
                 "verdict": verdict,
                 "drift": ", ".join(row["fields"]) or "-",
+                "extra": row["extra"],
             }
     return rows, docs, issues
+
+
+def _code_span(value):
+    text = " ".join(str(value).splitlines())
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = (
+        " "
+        if text.strip() and (text[:1] in ("`", " ") or text[-1:] in ("`", " "))
+        else ""
+    )
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _extra_lines(rows):
+    """A muted section for fields the gate carried and this review does not read."""
+    reported = sorted(
+        (name, row["extra"]) for name, row in rows.items() if row.get("extra")
+    )
+    if not reported:
+        return []
+    lines = [
+        "",
+        "<details>",
+        "<summary>Fields `repos status` reported that this review does not "
+        "read</summary>",
+        "",
+    ]
+    for name, extra in reported:
+        fields = ", ".join(
+            f"{_code_span(key)} = {_code_span(json.dumps(value, sort_keys=True))}"
+            for key, value in sorted(extra.items())
+        )
+        lines.append(f"- {_code_span(name)}: {fields}")
+    lines += ["", "</details>"]
+    return lines
 
 
 def _health_summary(health):
@@ -807,4 +844,5 @@ def compose_comment(artifact, health, axis, head_sha):
         lines.append(
             "Clean: " + ", ".join(f"`{name}`" for name in clean) + "."
         )
+    lines += _extra_lines(rows)
     return "\n".join(lines).rstrip() + "\n"

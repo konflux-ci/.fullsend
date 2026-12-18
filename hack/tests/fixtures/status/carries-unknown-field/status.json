@@ -1,0 +1,24 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "config_schema_ref": "v0.59.0",
+      "future_field": {
+        "nested": [
+          1,
+          2
+        ]
+      },
+      "config_compatibility": "compatible"
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "installed": 1,
+    "not_installed": 0,
+    "drifted": 0,
+    "errored": 0
+  }
+}

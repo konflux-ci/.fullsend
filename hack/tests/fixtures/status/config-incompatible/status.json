@@ -1,0 +1,19 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "config_compatibility": "incompatible",
+      "config_compatibility_reason": "uses the tracker mapping",
+      "config_schema_ref": "v0.59.0"
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "installed": 1,
+    "not_installed": 0,
+    "drifted": 0,
+    "errored": 0
+  }
+}

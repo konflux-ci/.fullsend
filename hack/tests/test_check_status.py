@@ -39,6 +39,10 @@ REQUIRED = {
     "unparseable-head",
     "unparseable-payload",
     "missing-from-payload",
+    "carries-unknown-field",
+    "config-incompatible",
+    "config-unknown",
+    "malformed-installed",
 }
 
 
@@ -195,6 +199,61 @@ class RuleTests(unittest.TestCase):
         report = cs.classify(head, head, payload)
         self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
         self.assertEqual(report.problems, [])
+
+    def test_an_unknown_field_is_carried_untouched(self):
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "config_schema_ref": "v0.59.0",
+                        "future_field": {"nested": [1, 2]},
+                    }
+                ]
+            }
+        )
+        rows = cs.parse_payload(payload)
+        self.assertEqual(
+            rows[0]["extra"],
+            {"config_schema_ref": "v0.59.0", "future_field": {"nested": [1, 2]}},
+        )
+
+    def test_an_unknown_field_does_not_change_the_verdict(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "future_field": "kept",
+                    }
+                ]
+            }
+        )
+        report = cs.classify(head, head, payload)
+        self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
+        self.assertEqual(report.problems, [])
+
+    def test_a_config_compatibility_value_the_check_cannot_read_fails_closed(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "config_compatibility": "partial",
+                    }
+                ]
+            }
+        )
+        with self.assertRaises(cs.CannotCheck):
+            cs.classify(head, head, payload)
 
 HEAD_CHANGED = """\
 version: 1

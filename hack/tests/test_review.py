@@ -776,6 +776,20 @@ class CommentTests(unittest.TestCase):
         self.assertNotIn("No findings", comment)
         self.assertIn("| konflux-ci/a | same | - | could not check |", comment)
 
+    def test_a_field_the_review_does_not_read_is_displayed(self):
+        unknown = row("konflux-ci/a")
+        unknown["config_schema_ref"] = "v0.59.0"
+        artifact = [report(payload_text=payload(unknown))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("<details>", comment)
+        self.assertIn("does not read", comment)
+        self.assertIn("config_schema_ref", comment)
+        self.assertIn("v0.59.0", comment)
+        self.assertIn("| konflux-ci/a | same | - | - |", comment)
+        self.assertNotIn("problem:", comment)
+
     def test_the_sticky_marker_is_exact(self):
         comment = self.pin_comment()
         self.assertTrue(comment.startswith("<!-- fleet-review head=abc123 -->"))

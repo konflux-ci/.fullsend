@@ -1,0 +1,19 @@
+{
+  "repos": [
+    {
+      "owner": "konflux-ci",
+      "repo": "one",
+      "installed": true,
+      "config_compatibility": "unknown",
+      "config_compatibility_reason": "the ref cannot be resolved",
+      "config_schema_ref": "v9.9.9"
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "installed": 1,
+    "not_installed": 0,
+    "drifted": 0,
+    "errored": 0
+  }
+}
