@@ -964,6 +964,27 @@ class EntryTests(LocalFixture):
             {"manifest": RELATIVE, "base": "base-sha", "head": "head-sha"},
         )
 
+    def test_status_writes_the_new_manifest_note_it_prints(self):
+        artifact = os.path.join(self.tmp.name, "status")
+        responses = [
+            ("merge-base", Result(0, "base-sha\n")),
+            ("ls-tree", Result(0, "")),
+            ("rev-parse", Result(0, "head-sha\n")),
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(responses),
+                operator=lambda run: self.fail("the driver asked for a token"),
+                payload_path=self.write_payload(payload()),
+                write=artifact,
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        table = fleet.read_text(os.path.join(artifact, "table.txt"))
+        self.assertIn("new against origin/main", table)
+        self.assertEqual(table.rstrip("\n"), out.getvalue().rstrip("\n"))
+
     def test_status_cannot_check_a_payload_that_will_not_parse(self):
         out = io.StringIO()
         with redirect_stdout(out):

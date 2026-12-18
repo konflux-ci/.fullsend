@@ -1149,10 +1149,15 @@ def cmd_status(
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
+    lines = []
     if base is None:
-        out("note: the manifest is new against origin/main; judged as an addition")
+        lines.append(
+            "note: the manifest is new against origin/main; judged as an addition"
+        )
     verdict = judge_status(read_text(manifest), base, payload_text, expected)
-    out(verdict.text)
+    lines.append(verdict.text)
+    table = "\n".join(lines)
+    out(table)
     if write is not None:
         try:
             write_status_artifact(
@@ -1161,7 +1166,7 @@ def cmd_status(
                 base_revision,
                 head_revision(run),
                 payload_text,
-                verdict.text,
+                table,
             )
         except CannotRun as exc:
             out(f"problem: {exc}")
