@@ -3,7 +3,7 @@
 version: 1
 github:
     mint_url: https://mint.fullsend.sh
-    fullsend_ref: v0.57.1
+    fullsend_ref: v0.59.0
     inference:
         auth: vertex-wif
     repos:
