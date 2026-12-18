@@ -32,7 +32,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
 | `hack/keep_drift.py` | Renders the managed set from the manifest's `fullsend_ref` and applies a `shim-policy.yaml` entry after install: the parameterised `runs-on:` slot takes `runs_on`, every `runner_image:` slot takes the optional `runner_image`, and the shim's `on:` keeps the declared events with the release's `types:`. Writes only the declared files that differ from the checkout; deletes nothing. |
 | `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
-| `.github/workflows/manifest-check.yml` | `fleet-pin` proves every manifest names the same `fullsend_ref` and produces one cosign-verified toolchain from it; `manifest-overlap` and `validate-manifest (<manifest>)` — which also check that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. `fleet-review` posts `hack/fleet.py review`'s verdict as one comment on a pull request that changes `manifests/`, on one named by a `workflow_dispatch`, or on one a maintainer's `/fleet-review` comment names; it is advisory, holds only the workflow token, and is skipped on a fork pull request event. |
+| `.github/workflows/manifest-check.yml` | `fleet-pin` proves every manifest names the same `fullsend_ref` and produces one cosign-verified toolchain from it; `manifest-overlap` and `validate-manifest (<manifest>)` — which also check that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. Those need no credential, so fork pull requests are checked the same way. `fleet-review` posts `hack/fleet.py review`'s verdict as one comment on a pull request that changes `manifests/`, on one named by a `workflow_dispatch`, or on one a maintainer's `/fleet-review` comment names; it is advisory, holds only the workflow token, and is skipped on a fork pull request event. `status-gate` runs `repos status` once for each changed manifest, judges the payload with `hack/fleet.py status` on a token minted from the read-only gate app, fails on a fail verdict or a could-not-check, and publishes the table, the payload and both revisions as the `status-gate` artifact. A fork pull request cannot mint that token, so it fails this check rather than passing it unchecked. |
 | `docs/shim-policy.md` | How a repository declares a job-level `runs-on` or shim event list that fullsend cannot express yet, how the fix-up applies it after install, and how the expected-drift declaration pairs with it. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
@@ -66,11 +66,23 @@ manifest edit here, reviewed as a pull request.
   say so instead of leaving a stale verdict. A comment that is not that command
   skips the toolchain, and a bot's comment is ignored so the posted review
   cannot trigger another.
+- `status-gate` answers "does the live fleet match the entries this change
+  touches". For each manifest the pull request changes it runs
+  `fullsend repos status --json` once, on a token minted from the read-only
+  gate app (`FULLSEND_GATE_APP_ID`, `FULLSEND_GATE_PRIVATE_KEY`), and hands
+  the payload to `hack/fleet.py status`, which judges drift per entry: a
+  changed entry that drifts fails, fields a reviewed `expected-drift.yaml`
+  declares are reported, and an input it cannot judge exits 2. A fail verdict
+  or a could-not-check — a missing credential included — fails the job. It
+  publishes the rendered table, the raw payload and both revisions as the
+  `status-gate` artifact, so the review comment reads them instead of asking
+  the fleet again. A fork pull request has no secret to mint that token from,
+  so it fails this check rather than passing it unchecked.
 - All of it is rolled up into `manifests-checked`, which is the name to require:
   the matrix gives each manifest its own `validate-manifest (...)` check, so
   requiring those by name would leave a manifest added later unrequired.
-- **Nothing else yet.** There is no live drift check against a repository, no
-  nightly job and no apply workflow in this repository.
+- **Nothing else yet.** There is no nightly job and no apply workflow in this
+  repository.
 
 ## Not here yet
 
@@ -79,7 +91,6 @@ is committed today:
 
 | gap | ticket |
 |---|---|
-| `status-gate`: change-scoped drift check on a pull request | KFLUXDP-1461 |
 | `Apply Manifest`: install on merge, opening pull requests in the targets | KFLUXDP-1462 |
 | Nightly drift issues, one per repo, closed on converge | KFLUXDP-1463 |
 | Bump automation with release notes | KFLUXDP-1465 |
@@ -95,8 +106,9 @@ not replace the pull-request gate or the nightly report.
 
 Until apply lands (KFLUXDP-1462), convergence is manual:
 
-1. Merge the manifest pull request. Only shape and uniqueness are checked, so a
-   merge does not mean the fleet matches the manifest.
+1. Merge the manifest pull request. Shape, uniqueness and the drift of the
+   entries it changes are checked, so a merge does not mean the fleet matches
+   the manifest: an entry it does not touch may still drift.
 2. Run `fullsend repos install -f <the manifest that declares the repositories
    you changed>` locally, with a token that can write the targets.
 3. Scaffold changes arrive as pull requests in each managed repository. On

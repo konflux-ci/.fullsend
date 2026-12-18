@@ -453,13 +453,14 @@ class LocalFixture(unittest.TestCase):
 
         return operator
 
-    def status_responses(self, status_result, base_text=None):
+    def status_responses(self, status_result=None, base_text=None):
         base_text = self.repo_text if base_text is None else base_text
-        return [
-            ("status", status_result),
+        responses = [] if status_result is None else [("status", status_result)]
+        return responses + [
             ("merge-base", Result(0, "base-sha\n")),
             ("ls-tree", Result(0, RELATIVE + "\0")),
             ("show", Result(0, base_text)),
+            ("rev-parse", Result(0, "head-sha\n")),
         ]
 
 
@@ -912,6 +913,81 @@ class EntryTests(LocalFixture):
             )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("new against origin/main", out.getvalue())
+
+    def write_payload(self, body):
+        path = os.path.join(self.tmp.name, "payload.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        return path
+
+    def test_status_judges_a_saved_payload_without_querying_the_fleet(self):
+        calls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(self.status_responses(), calls),
+                operator=lambda run: self.fail("the driver asked for a token"),
+                payload_path=self.write_payload(payload(["roles"])),
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("verdict: pass", out.getvalue())
+        self.assertFalse(
+            [call for call in calls if "repos" in call and "status" in call], calls
+        )
+        self.assertNotIn("authenticated as", out.getvalue())
+
+    def test_status_writes_table_payload_and_both_revisions(self):
+        payload_text = payload(["roles"])
+        artifact = os.path.join(self.tmp.name, "status")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(self.status_responses()),
+                operator=lambda run: self.fail("the driver asked for a token"),
+                payload_path=self.write_payload(payload_text),
+                write=artifact,
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        table = fleet.read_text(os.path.join(artifact, "table.txt"))
+        self.assertEqual(table.rstrip("\n"), out.getvalue().rstrip("\n"))
+        self.assertIn("verdict: pass", table)
+        self.assertEqual(
+            fleet.read_text(os.path.join(artifact, "payload.json")), payload_text
+        )
+        revisions = json.loads(
+            fleet.read_text(os.path.join(artifact, "revisions.json"))
+        )
+        self.assertEqual(
+            revisions,
+            {"manifest": RELATIVE, "base": "base-sha", "head": "head-sha"},
+        )
+
+    def test_status_cannot_check_a_payload_that_will_not_parse(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(self.status_responses()),
+                operator=lambda run: self.fail("the driver asked for a token"),
+                payload_path=self.write_payload("not json\n"),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("problem:", out.getvalue())
+        self.assertNotIn("verdict: pass", out.getvalue())
+
+    def test_status_cannot_check_a_missing_payload(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = fleet.cmd_status(
+                self.repo_manifest,
+                run=self.run_fake(self.status_responses()),
+                operator=lambda run: self.fail("the driver asked for a token"),
+                payload_path=os.path.join(self.tmp.name, "absent.json"),
+            )
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("cannot read", out.getvalue())
 
     def test_plan_entry_reads_both_revisions(self):
         responses = [
