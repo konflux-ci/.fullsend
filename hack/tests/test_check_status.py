@@ -255,6 +255,7 @@ class RuleTests(unittest.TestCase):
         with self.assertRaises(cs.CannotCheck):
             cs.classify(head, head, payload)
 
+
 HEAD_CHANGED = """\
 version: 1
 github:

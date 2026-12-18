@@ -39,6 +39,7 @@ from typing import NamedTuple
 
 import check_shim_policy
 import check_status
+import drift_report
 import plan_apply
 
 AXIS_PIN = "pin"
@@ -600,7 +601,11 @@ def _report_rows(reports):
             continue
         docs.append(json.loads(report.payload))
         for row in parsed:
-            if row["error"]:
+            if row["config_compatibility"] == "unknown":
+                verdict = "cannot check"
+            elif row["config_compatibility"] == "incompatible":
+                verdict = "cannot read config"
+            elif row["error"]:
                 verdict = "error"
             elif row["fields"]:
                 verdict = VERDICT_CHANGES
@@ -612,27 +617,15 @@ def _report_rows(reports):
                 "name": row["name"],
                 "verdict": verdict,
                 "drift": ", ".join(row["fields"]) or "-",
-                "extra": row["extra"],
+                "unread": row["extra"],
             }
     return rows, docs, issues
 
 
-def _code_span(value):
-    text = " ".join(str(value).splitlines())
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    fence = "`" * (longest + 1)
-    pad = (
-        " "
-        if text.strip() and (text[:1] in ("`", " ") or text[-1:] in ("`", " "))
-        else ""
-    )
-    return f"{fence}{pad}{text}{pad}{fence}"
-
-
-def _extra_lines(rows):
-    """A muted section for fields the gate carried and this review does not read."""
+def _unread_lines(rows):
+    """A muted section for fields the gate carried and this review does not judge."""
     reported = sorted(
-        (name, row["extra"]) for name, row in rows.items() if row.get("extra")
+        (name, row["unread"]) for name, row in rows.items() if row.get("unread")
     )
     if not reported:
         return []
@@ -640,15 +633,16 @@ def _extra_lines(rows):
         "",
         "<details>",
         "<summary>Fields `repos status` reported that this review does not "
-        "read</summary>",
+        "judge</summary>",
         "",
     ]
-    for name, extra in reported:
+    for name, unread in reported:
         fields = ", ".join(
-            f"{_code_span(key)} = {_code_span(json.dumps(value, sort_keys=True))}"
-            for key, value in sorted(extra.items())
+            f"{drift_report.code_span(key)} = "
+            f"{drift_report.code_span(json.dumps(value, sort_keys=True))}"
+            for key, value in sorted(unread.items())
         )
-        lines.append(f"- {_code_span(name)}: {fields}")
+        lines.append(f"- {drift_report.code_span(name)}: {fields}")
     lines += ["", "</details>"]
     return lines
 
@@ -703,6 +697,26 @@ def _config_lead(rows, docs):
     drifted = sorted(
         name for name, row in rows.items() if row["verdict"] == VERDICT_CHANGES
     )
+    unreadable = sorted(
+        name
+        for name, row in rows.items()
+        if row["verdict"] == "cannot read config"
+    )
+    unchecked = sorted(
+        name for name, row in rows.items() if row["verdict"] == "cannot check"
+    )
+    if unreadable:
+        sentences.append(
+            "`repos status` cannot read the installed config of "
+            + ", ".join(f"`{name}`" for name in unreadable)
+            + "; the release cannot render it until it is re-installed."
+        )
+    if unchecked:
+        sentences.append(
+            "`repos status` cannot determine config compatibility for "
+            + ", ".join(f"`{name}`" for name in unchecked)
+            + "; whether the fleet matches this revision is unknown."
+        )
     if errored:
         sentences.append(
             "`repos status` could not read "
@@ -791,9 +805,11 @@ def compose_comment(artifact, health, axis, head_sha):
     lines.append("|---|---|---|---|")
     order = {
         "error": 0,
-        VERDICT_CHANGES: 1,
-        "not installed": 2,
-        VERDICT_SAME: 3,
+        "cannot read config": 1,
+        "cannot check": 2,
+        VERDICT_CHANGES: 3,
+        "not installed": 4,
+        VERDICT_SAME: 5,
     }
     for name in sorted(
         rows, key=lambda name: (order.get(rows[name]["verdict"], 3), name)
@@ -844,5 +860,5 @@ def compose_comment(artifact, health, axis, head_sha):
         lines.append(
             "Clean: " + ", ".join(f"`{name}`" for name in clean) + "."
         )
-    lines += _extra_lines(rows)
+    lines += _unread_lines(rows)
     return "\n".join(lines).rstrip() + "\n"
