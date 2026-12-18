@@ -30,6 +30,7 @@ usage:
   fleet.py fixup MANIFEST OWNER/REPO CHECKOUT
   fleet.py preview MANIFEST OWNER/REPO [--write DIR]
   fleet.py review BASE HEAD [--format md|json]
+  fleet.py health MANIFEST [OWNER/REPO ...]
 
 Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
 2 could not check.
@@ -53,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import NamedTuple
 
@@ -67,6 +69,7 @@ import check_fleet_pin  # noqa: E402
 import check_shim_policy  # noqa: E402
 import check_status  # noqa: E402
 import drift_report  # noqa: E402
+import fullsend_ownership  # noqa: E402
 import keep_drift  # noqa: E402
 import plan_apply  # noqa: E402
 import review  # noqa: E402
@@ -85,6 +88,11 @@ def _default_build_root():
 
 BUILD_ROOT = _default_build_root()
 REWRITER = os.path.join(HACK, "rewrite_pins.py")
+HEALTH_HARNESS = ".fullsend/harness"
+# One Contents listing returns at most 1000 entries; a full page may be cut.
+HEALTH_LISTING_LIMIT = 1000
+HEALTH_HARNESS_SUFFIXES = (".yaml", ".yml")
+HEALTH_WORKFLOWS = ".github/workflows"
 AGENTS_REMOTE = "https://github.com/fullsend-ai/agents.git"
 SANDBOX_IMAGE_RE = re.compile(
     r"ghcr\.io/fullsend-ai/fullsend-sandbox@sha256:[0-9a-f]{64}"
@@ -1434,6 +1442,249 @@ def cmd_pins(manifest, repo, checkout, run=run_command, out=print, build=None):
     return EXIT_PASS
 
 
+class Finding(NamedTuple):
+    """One unmanaged file that needs a human, and the rule that named it."""
+
+    path: str
+    reason: str
+    detail: str = ""
+
+
+def comments_only(text):
+    """True for a file whose every line is blank or a comment, even if empty."""
+    return all(
+        not line.strip() or line.strip().startswith("#")
+        for line in text.splitlines()
+    )
+
+
+def unattributable_ref(line):
+    """The `target@ref` a fullsend `uses:` line names with no release tag.
+
+    Not `check_fleet_pin.check_workflow_text`, which compares the ref with the
+    fleet pin; this asks only whether any release attributes it, so a ref to
+    another release is clean.
+    """
+    match = check_fleet_pin.REF_RE.match(line)
+    if not match:
+        return None
+    ref = match.group("ref")
+    if RELEASE_TAG_RE.match(ref):
+        return None
+    if check_fleet_pin.FULL_SHA_RE.match(ref) or check_fleet_pin.SHORT_SHA_RE.match(
+        ref
+    ):
+        comment = check_fleet_pin.COMMENT_RE.search(match.group("rest"))
+        if comment and RELEASE_TAG_RE.match(comment.group(1)):
+            return None
+    return f"{match.group('target')}@{ref}"
+
+
+def loaded(path, text):
+    """`text` as YAML, naming `path` when it does not parse."""
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise yaml.YAMLError(f"{path} does not parse as YAML: {exc}") from exc
+
+
+def health_findings(files):
+    """Every unmanaged file in one repository that a human must fix.
+
+    `files` maps a repository-relative path to its text: the harness files,
+    the workflows, and `.fullsend/config.yaml` when the repository has one. A
+    path absent from the map was not there. Nothing is fetched here, so the
+    checks run without a token.
+
+    A harness or config that does not parse is a YAMLError, and a config
+    that is not a mapping is CannotRun: whether a harness is registered cannot
+    then be decided, and guessing "no" would hide it.
+    """
+    config = files.get(fullsend_ownership.CONFIG_PATH)
+    registered = set()
+    if config is not None:
+        doc = loaded(fullsend_ownership.CONFIG_PATH, config)
+        if doc is not None and not isinstance(doc, dict):
+            raise CannotRun(
+                f"{fullsend_ownership.CONFIG_PATH} is not a mapping, so no "
+                "agent in it can register a harness"
+            )
+        registered = set(local_agents(config))
+    findings = []
+    for path in sorted(files):
+        text = files[path]
+        if path.startswith(HEALTH_HARNESS + "/") and path.endswith(
+            HEALTH_HARNESS_SUFFIXES
+        ):
+            doc = loaded(path, text)
+            if not isinstance(doc, dict) or not isinstance(doc.get("base"), str):
+                continue
+            source = os.path.normpath(os.path.relpath(path, ".fullsend"))
+            if source not in registered:
+                findings.append(Finding(path, "orphan-harness"))
+        elif path.startswith(HEALTH_WORKFLOWS + "/") and path.endswith(
+            check_fleet_pin.WORKFLOW_SUFFIXES
+        ):
+            if comments_only(text):
+                findings.append(Finding(path, "comment-only-workflow"))
+                continue
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                ref = unattributable_ref(line)
+                if ref is not None:
+                    findings.append(
+                        Finding(
+                            path, "unattributable-ref", f"line={lineno} ref={ref}"
+                        )
+                    )
+    return findings
+
+
+def contents_url(repo, path):
+    return (
+        f"https://api.github.com/repos/{repo}/contents/"
+        + urllib.parse.quote(path, safe="/")
+    )
+
+
+def read_contents(repo, path, token):
+    """One file's text from `repo`'s default branch, or None when absent.
+
+    The read `hack/preview-change.py` makes: the contents API with the raw
+    media type, so a file over 1 MiB still comes back as text.
+    """
+    request = urllib.request.Request(
+        contents_url(repo, path),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github.raw",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise CannotRun(f"GitHub raw {path} in {repo}: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise CannotRun(f"GitHub raw {path} in {repo}: {exc}") from exc
+
+
+def read_unmanaged(repo, token):
+    """Every unmanaged file `health` judges in `repo`, by path.
+
+    Five to eight calls on a normal repository: the root listing (so a name
+    that does not exist, or a repository whose contents this token cannot
+    read, is not mistaken for a clean one), the config, a listing and a read
+    for each harness file, and a listing and a read for each workflow. A
+    directory that is not there is empty; any other failure is CannotRun, so
+    a repository that could not be read never reads clean.
+    """
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo or "") is None:
+        raise CannotRun(f"{repo!r} is not an OWNER/REPO name")
+    if not isinstance(github_json(contents_url(repo, ""), token), list):
+        raise CannotRun(
+            f"{repo}: no such repository, or its contents are not visible to "
+            "this token"
+        )
+    files = {}
+    config = read_contents(repo, fullsend_ownership.CONFIG_PATH, token)
+    if config is not None:
+        files[fullsend_ownership.CONFIG_PATH] = config
+    for directory, suffixes in (
+        (HEALTH_HARNESS, HEALTH_HARNESS_SUFFIXES),
+        (HEALTH_WORKFLOWS, check_fleet_pin.WORKFLOW_SUFFIXES),
+    ):
+        listing = github_json(contents_url(repo, directory), token)
+        if listing is None:
+            continue
+        if not isinstance(listing, list):
+            raise CannotRun(f"{repo}: {directory} is not a directory")
+        if len(listing) >= HEALTH_LISTING_LIMIT:
+            raise CannotRun(
+                f"{repo}: {directory} lists {len(listing)} entries; the "
+                "contents API stops at 1000, so it cannot be read in full"
+            )
+        for entry in listing:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not name.endswith(suffixes):
+                continue
+            path = f"{directory}/{name}"
+            text = read_contents(repo, path, token)
+            if text is None:
+                raise CannotRun(f"{repo}: {path} was listed but not readable")
+            files[path] = text
+    return files
+
+
+def cmd_health(
+    manifest,
+    repos=None,
+    run=run_command,
+    operator=operator,
+    out=print,
+    read=read_unmanaged,
+):
+    """The three unmanaged-file checks for one manifest's repositories."""
+    try:
+        doc = check_status.parse_manifest(read_text(manifest), "the manifest")
+        declared = check_status.declared_entries(doc, "the manifest")
+        read_manifest_ref(manifest)
+    except (check_status.CannotCheck, CannotRun) as exc:
+        out(f"problem: {exc}")
+        return EXIT_CANNOT_CHECK
+    named = bool(repos)
+    token = authenticate(run, operator, out)
+    findings = 0
+    unreadable = False
+    for repo in list(repos) if named else sorted(declared):
+        if not named and any(char in repo for char in "*?["):
+            out(
+                f"problem: {repo} is a pattern in {manifest}; name the "
+                "repositories it covers"
+            )
+            out(f"health: repo={repo} could-not-check")
+            unreadable = True
+            continue
+        try:
+            entry = check_status.match_entry(repo, declared, "the manifest")
+        except check_status.CannotCheck as exc:
+            out(f"problem: {exc}")
+            return EXIT_CANNOT_CHECK
+        if entry is None:
+            out(f"problem: {repo} is not declared in {manifest}")
+            return EXIT_CANNOT_CHECK
+        forge = declared[entry][0]
+        if forge != "github":
+            out(f"problem: {repo} is declared for {forge}; health reads GitHub")
+            out(f"health: repo={repo} could-not-check")
+            unreadable = True
+            continue
+        try:
+            found = health_findings(read(repo, token))
+        except (CannotRun, yaml.YAMLError) as exc:
+            out(f"problem: {exc}")
+            out(f"health: repo={repo} could-not-check")
+            unreadable = True
+            continue
+        if not found:
+            out(f"health: repo={repo} clean")
+        else:
+            items = []
+            for finding in found:
+                item = f"file={finding.path} reason={finding.reason}"
+                if finding.detail:
+                    item += f" {finding.detail}"
+                items.append(item)
+            out(
+                f"health: repo={repo} problems={len(found)} " + "; ".join(items)
+            )
+        findings += len(found)
+    if unreadable:
+        return EXIT_CANNOT_CHECK
+    return EXIT_FAIL if findings else EXIT_PASS
+
+
 FULLSEND_REMOTE = "https://github.com/fullsend-ai/fullsend.git"
 TAG_KEY_RE = re.compile(
     r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$"
@@ -2655,6 +2906,13 @@ def main(argv):
     preview.add_argument(
         "--write", help="write the deliverable into DIR; never commits"
     )
+    health = commands.add_parser(
+        "health", help="the three checks over files fullsend does not manage"
+    )
+    health.add_argument("manifest")
+    health.add_argument(
+        "repos", nargs="*", help="defaults to every repository the manifest declares"
+    )
     fleet_review = commands.add_parser(
         "review", help="render two revisions and classify the change"
     )
@@ -2695,6 +2953,8 @@ def main(argv):
             return cmd_preview(
                 args.manifest, args.repo, write=args.write
             )
+        if args.command == "health":
+            return cmd_health(args.manifest, args.repos)
         if args.command == "review":
             return cmd_review(args.base, args.head, fmt=args.format)
         return cmd_fixup(args.manifest, args.repo, args.checkout)
