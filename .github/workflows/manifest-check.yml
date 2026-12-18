@@ -3,23 +3,39 @@ name: Manifest Check
 # Every manifest in the repo is validated and gated: the fleet manifest and one
 # nested manifest per team. Team manifests are authoritative for the repos they
 # list, so a repo declared twice is a hard failure.
+#
+# The review job below is the exception: it runs for a pull request that
+# touches manifests/, a dispatch naming one, or a `/fleet-review` comment from
+# a maintainer. The path cannot be filtered at the trigger, because fleet-pin
+# and validate must keep checking every pull request — including one that
+# changes only hack/ or .github/ — so the review decides its own scope after
+# checkout.
 on:
   pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
   push:
     branches: [main]
   merge_group:
   workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to review
+        required: true
+        type: number
 
 permissions:
   contents: read
 
 concurrency:
-  group: manifest-check-${{ github.event.pull_request.number || github.ref }}
+  group: manifest-check-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   discover:
     runs-on: ubuntu-26.04
+    if: github.event_name != 'issue_comment'
     outputs:
       manifests: ${{ steps.list.outputs.manifests }}
     steps:
@@ -35,6 +51,43 @@ jobs:
           cat manifests.json
           echo "manifests=$(cat manifests.json)" >> "$GITHUB_OUTPUT"
 
+  # One place decides whether this event asks for a review. A pull request and
+  # a dispatch always do; a comment does only when it is a `/fleet-review`
+  # command at the start of a line from a maintainer who is not a bot, on a
+  # pull request. The command lives here rather than in the review job so any
+  # other comment skips the toolchain instead of building one. GitHub runs an
+  # issue_comment workflow from the default branch, so this gate is trusted
+  # even when the pull request it names is not.
+  request:
+    name: fleet-request
+    runs-on: ubuntu-26.04
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request != null &&
+      (github.event.comment.author_association == 'OWNER' ||
+      github.event.comment.author_association == 'MEMBER' ||
+      github.event.comment.author_association == 'COLLABORATOR') &&
+      github.event.comment.user.type != 'Bot')
+    steps:
+      - name: Is this a fleet-review request?
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = "issue_comment" ]; then
+            if printf '%s\n' "$COMMENT_BODY" | grep -qE '^/fleet-review([[:space:]]|$)'; then
+              run=true
+            else
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   # The fleet runs one Fullsend release, so this job proves every manifest
   # names the same fullsend_ref, then produces one toolchain from it: the
   # release's cosign-verified CLI, the validator, and the probes, all at that
@@ -42,6 +95,8 @@ jobs:
   # resolve to a release commit fails here, before any manifest is judged.
   pin:
     name: fleet-pin
+    needs: request
+    if: needs.request.outputs.run == 'true' && github.event_name != 'issue_comment'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -92,10 +147,12 @@ jobs:
             .github
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'issue_comment'
         with:
           name: fullsend-bin
-          # Only the programs the validate jobs run; the source checkout,
-          # archive and probes stay in the fleet-pin runner's cache.
+          # Only the programs the validate jobs run. The review job builds
+          # its own toolchain from its trusted checkout: an artifact built
+          # from this pull-request checkout must never run with its token.
           path: |
             ${{ steps.build.outputs.destination }}/fullsend
             ${{ steps.build.outputs.destination }}/validate-manifest
@@ -118,6 +175,7 @@ jobs:
   validate:
     name: validate-manifest (${{ matrix.manifest }})
     needs: [discover, pin]
+    if: github.event_name != 'issue_comment'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
@@ -155,6 +213,190 @@ jobs:
           set -euo pipefail
           python3 hack/check_shim_policy.py --manifest "${{ matrix.manifest }}"
 
+  # The review attaches what `hack/fleet.py review` prints to the manifest pull
+  # request, so the change arrives explained. It is advisory: the driver exits 2
+  # when a repository could not be checked, and that is a comment, never a
+  # failed check: a bump legitimately changes every rendered repository, and
+  # two repositories are known to be uncheckable today, so the review must not
+  # withhold it. It holds nothing but this repository's own GITHUB_TOKEN, so a
+  # fork pull request, whose token is read-only, is skipped rather than failed.
+  #
+  # A pull request trigger never fires for a pull request that already exists,
+  # so a dispatch naming one and a `/fleet-review` comment resolve this same
+  # job: every entry point produces the same outputs and differs only in how
+  # they are read. `request` has already accepted a comment's command, author
+  # and bot check, and is always the same pull request's number.
+  review:
+    name: fleet-review
+    needs: [request]
+    if: >-
+      needs.request.outputs.run == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'issue_comment' ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    # A rebase supersedes the review it invalidates: cancel-in-progress is
+    # keyed on the pull request, so a pushed head replaces an in-flight
+    # review instead of racing it.
+    concurrency:
+      group: fleet-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      cancel-in-progress: true
+    steps:
+      # One resolution for all entry points: the number as the event names it
+      # (the pull request, the issue behind a comment, or the dispatch input),
+      # and the pull request's base from the event or the API. The revision
+      # that runs is the workflow's own: the base branch on a pull request, and
+      # the dispatch or default branch on the other two. A pull request's base
+      # can predate the tooling this job calls, so neither of those may check
+      # it out. The head is whatever the fetched pull/N/head ref names.
+      - name: Resolve the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            # The job's if already skipped a fork pull request.
+            base=$EVENT_BASE
+            checkout=$EVENT_BASE
+          else
+            # A dispatch and a comment ask the API; neither may run the pull
+            # request's branch or its old base revision.
+            pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+            base=$(jq -r '.base.sha' <<<"$pull")
+            checkout=$WORKFLOW_SHA
+          fi
+          if [ -z "$PR" ] || [ -z "$base" ] || [ -z "$checkout" ]; then
+            echo "cannot resolve the pull request or its base" >&2
+            exit 1
+          fi
+          {
+            echo "number=$PR"
+            echo "base=$base"
+            echo "checkout=$checkout"
+          } >> "$GITHUB_OUTPUT"
+
+      # The pull request is data: the revision the workflow runs is what is
+      # checked out, and the head arrives as a ref that git reads and nothing
+      # executes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.pr.outputs.checkout }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request head as a ref
+        id: base
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "pull/${{ steps.pr.outputs.number }}/head:pr-head"
+          # The ref is mutable: a force push between resolution and this fetch
+          # must not leave the review labelled with a commit it did not read.
+          echo "head=$(git rev-parse pr-head)" >> "$GITHUB_OUTPUT"
+          # What is under review is the pull request's own change, so the base
+          # is where the branch forked, not wherever the base branch has moved
+          # since: two manifest pull requests in flight must not read as each
+          # other's reversal.
+          base=$(git merge-base "${{ steps.pr.outputs.base }}" pr-head)
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      # This workflow runs on every pull request, because the pin also checks
+      # the refs rendered into .github/. The review is only for a change under
+      # manifests/: anything else would post a comment saying nothing happened.
+      - name: Did this pull request touch manifests?
+        id: scope
+        run: |
+          set -euo pipefail
+          if git diff --name-only "${{ steps.base.outputs.sha }}" pr-head -- manifests/ | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The review verifies and builds every pin's toolchain here, from the
+      # revision the workflow runs: pull-request code never contributes an
+      # executable to the job that holds the write token.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.scope.outputs.changed == 'true'
+
+      - name: Review the two revisions
+        if: steps.scope.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: |
+          set -euo pipefail
+          # 0 every repository unchanged, 1 anything needs attention, 2 a
+          # repository could not be checked: each one is a review to post, and
+          # none of them fails the pull request. Anything else produced no
+          # report and is this job's own failure, not a verdict.
+          status=0
+          python3 -B hack/fleet.py review "${{ steps.base.outputs.sha }}" pr-head \
+            --format md > "$RUNNER_TEMP/review.md" || status=$?
+          case $status in
+            0 | 1 | 2) echo "review exited $status" ;;
+            *)
+              echo "review produced no report (exit $status)" >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -s "$RUNNER_TEMP/review.md" ]; then
+            echo "review produced an empty report" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/review.md"
+
+      # github-actions[bot] authors every workflow's comments, so the marker is
+      # what makes this job's comment its own; `--edit-last` would rewrite
+      # another job's. Renovate force-pushes on every rebase, so the marker
+      # names the head it reviewed while the lookup matches on the job alone:
+      # the next run updates that comment in place instead of stacking another.
+      - name: Post or update the review comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.base.outputs.head }}
+          CHANGED: ${{ steps.scope.outputs.changed }}
+          PR: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGED" = "true" ]; then
+            {
+              printf '<!-- fleet-review head=%s -->\n' "$HEAD_SHA"
+              printf 'Reviewed head %s.\n\n' "$HEAD_SHA"
+              cat "$RUNNER_TEMP/review.md"
+            } > "$RUNNER_TEMP/comment.md"
+          else
+            {
+              printf '<!-- fleet-review head=%s -->\n' "$HEAD_SHA"
+              printf 'Head %s has no changes under manifests/; the previous fleet review does not apply.\n' "$HEAD_SHA"
+            } > "$RUNNER_TEMP/comment.md"
+          fi
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]")
+                  | select(.body | startswith("<!-- fleet-review "))
+                  | .id' | awk 'NR == 1')
+          if [ -n "$id" ]; then
+            method=PATCH
+            url="repos/$GITHUB_REPOSITORY/issues/comments/$id"
+          elif [ "$CHANGED" = "true" ]; then
+            method=POST
+            url="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
+          else
+            echo "no manifest changes and no review comment to update"
+            exit 0
+          fi
+          jq -Rs '{body: .}' "$RUNNER_TEMP/comment.md" \
+            | gh api --method "$method" "$url" --input -
+
   # One stable name to require. `validate` is a matrix, so its checks carry a
   # per-manifest name and a manifest added later would not be required by
   # branch protection. This job turns every manifest check into a single
@@ -163,7 +405,7 @@ jobs:
   checked:
     name: manifests-checked
     needs: [pin, overlap, validate]
-    if: always()
+    if: always() && github.event_name != 'issue_comment'
     runs-on: ubuntu-26.04
     steps:
       - name: Fail if any manifest check failed or was cancelled

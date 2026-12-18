@@ -29,7 +29,7 @@ manifest edit here, reviewed as a pull request.
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
 | `hack/keep_drift.py` | Renders the managed set from the manifest's `fullsend_ref` and applies a `shim-policy.yaml` entry after install: the parameterised `runs-on:` slot takes `runs_on`, every `runner_image:` slot takes the optional `runner_image`, and the shim's `on:` keeps the declared events with the release's `types:`. Writes only the declared files that differ from the checkout; deletes nothing. |
 | `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
-| `.github/workflows/manifest-check.yml` | `fleet-pin` proves every manifest names the same `fullsend_ref` and produces one cosign-verified toolchain from it; `manifest-overlap` and `validate-manifest (<manifest>)` — which also check that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. |
+| `.github/workflows/manifest-check.yml` | `fleet-pin` proves every manifest names the same `fullsend_ref` and produces one cosign-verified toolchain from it; `manifest-overlap` and `validate-manifest (<manifest>)` — which also check that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. No credential, so fork pull requests are checked the same way. `fleet-review` posts `hack/fleet.py review`'s verdict as one comment on a pull request that changes `manifests/`, on one named by a `workflow_dispatch`, or on one a maintainer's `/fleet-review` comment names; it is advisory, holds only the workflow token, and is skipped on a fork pull request event. |
 | `docs/shim-policy.md` | How a repository declares a job-level `runs-on` or shim event list that fullsend cannot express yet, how the fix-up applies it after install, and how the expected-drift declaration pairs with it. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
@@ -50,6 +50,19 @@ manifest edit here, reviewed as a pull request.
 - `fleet-pin` also checks the rendered `# vX.Y.Z` comment on every reusable
   workflow reference in `.github/` against the agreed ref, so a hand-edited ref
   that no longer matches its tag fails.
+- `fleet-review` renders both revisions of every repository the change touches
+  and posts `hack/fleet.py review --format md` verbatim as one comment, updated
+  in place when a rebase moves the head. It is advisory: a repository it could
+  not check is reported in the comment, never a failed check. It runs on a
+  same-repository pull request whose diff touches `manifests/`, and on a
+  `workflow_dispatch` or a `/fleet-review` comment from an owner, member or
+  collaborator that names an open pull request. It builds and verifies every
+  pin's toolchain from the revision the workflow runs, never from the
+  pull-request checkout, so pull-request code never runs with its write token.
+  When a head no longer changes `manifests/`, it updates any existing review to
+  say so instead of leaving a stale verdict. A comment that is not that command
+  skips the toolchain, and a bot's comment is ignored so the posted review
+  cannot trigger another.
 - All of it is rolled up into `manifests-checked`, which is the name to require:
   the matrix gives each manifest its own `validate-manifest (...)` check, so
   requiring those by name would leave a manifest added later unrequired.
