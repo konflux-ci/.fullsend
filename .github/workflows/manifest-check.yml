@@ -397,6 +397,139 @@ jobs:
           jq -Rs '{body: .}' "$RUNNER_TEMP/comment.md" \
             | gh api --method "$method" "$url" --input -
 
+  # The last piece of the gate: does the live fleet match the entries this
+  # change touches? One `repos status` per changed manifest, with the
+  # read-only gate app, judged by the same driver the local loop runs
+  # (`skills/fullsend-fleet`). The payload is published as an artifact so the
+  # review comment (KFLUXDP-1520) reads it instead of asking the fleet a
+  # second time; `hack/fleet.py status --write` is what fills it in.
+  status:
+    name: status-gate
+    needs: pin
+    # A comment runs the review job alone; here there is no toolchain to judge
+    # with, so the gate stays out of that event rather than failing without one.
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    # `GITHUB_TOKEN`, not the app token minted below: enough to check out the
+    # repository and no more.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # `status` judges the manifest against its base at the merge base
+          # with origin/main, so that base and origin/main must be present.
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: fullsend-bin
+          path: ${{ runner.temp }}/fullsend-bin
+      - name: Put the shared CLI on PATH
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/fullsend-bin/fullsend"
+          echo "$RUNNER_TEMP/fullsend-bin" >> "$GITHUB_PATH"
+
+      - name: List the manifests this change touches
+        id: changed
+        run: |
+          set -euo pipefail
+          # Three dots: the entries added or changed since the merge base,
+          # which is the base the driver judges against, and the same two
+          # layouts `discover` validates. A git failure fails the step rather
+          # than leaving nothing to check.
+          # `--diff-filter=d` drops a manifest the change deletes: there is no
+          # head version of it to query, and the manifests that remain still
+          # carry the check. Uninstalling what a removal orphans is apply's
+          # business, not this gate's.
+          git diff --name-only --diff-filter=d origin/main...HEAD \
+            -- 'manifests/*/repos.yaml' > "$RUNNER_TEMP/changed.txt"
+          jq -R -s -c 'split("\n") | map(select(length > 0))' \
+            "$RUNNER_TEMP/changed.txt" > "$RUNNER_TEMP/changed.json"
+          cat "$RUNNER_TEMP/changed.json"
+          echo "manifests=$(cat "$RUNNER_TEMP/changed.json")" >> "$GITHUB_OUTPUT"
+
+      # A missing credential is a could-not-check naming the variable, never
+      # a pass: without it the fleet cannot be asked, and the run must fail.
+      - name: Require the gate credential
+        if: steps.changed.outputs.manifests != '[]'
+        env:
+          APP_ID: ${{ vars.FULLSEND_GATE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.FULLSEND_GATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$APP_ID" ] || missing+=("FULLSEND_GATE_APP_ID")
+          [ -n "$PRIVATE_KEY" ] || missing+=("FULLSEND_GATE_PRIVATE_KEY")
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::cannot check the live fleet: ${missing[*]} is not available to this run"
+            exit 2
+          fi
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: gate
+        if: steps.changed.outputs.manifests != '[]'
+        with:
+          app-id: ${{ vars.FULLSEND_GATE_APP_ID }}
+          private-key: ${{ secrets.FULLSEND_GATE_PRIVATE_KEY }}
+          owner: konflux-ci
+          # Reading a target's managed files is contents:read. No write scope
+          # is requested, and the app holds none to narrow to.
+          permission-contents: read
+          permission-metadata: read
+
+      # The token lives in this step alone, and this step runs no code from
+      # the checkout: `fullsend` is the verified release binary. The driver runs
+      # in the step below, without it.
+      - name: Query the fleet for every changed manifest
+        if: steps.changed.outputs.manifests != '[]'
+        env:
+          GH_TOKEN: ${{ steps.gate.outputs.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/payload"
+          while IFS= read -r manifest; do
+            # `repos status` prints the whole payload and then exits 1 when
+            # anything in the fleet is drifted, not installed or errored, so its
+            # exit status says nothing about this change; `|| true` keeps that
+            # expected status from aborting the step. A query that printed
+            # nothing usable is the driver's could-not-check, next.
+            fullsend repos status --json -f "$manifest" \
+              > "$RUNNER_TEMP/payload/${manifest//\//-}.json" || true
+          done < <(jq -r '.[]' "$RUNNER_TEMP/changed.json")
+
+      - name: Judge the payloads with the driver
+        if: steps.changed.outputs.manifests != '[]'
+        run: |
+          set -euo pipefail
+          # No token in this step: it runs the checkout's own Python, and the
+          # verdict comes from `hack/fleet.py` alone.
+          failed=0
+          while IFS= read -r manifest; do
+            stem="${manifest//\//-}"
+            directory="$RUNNER_TEMP/status/$stem"
+            mkdir -p "$directory"
+            code=0
+            python3 hack/fleet.py status "$manifest" \
+              --payload "$RUNNER_TEMP/payload/$stem.json" \
+              --write "$directory" || code=$?
+            # Could-not-check (2) outranks fail (1) when several manifests ran.
+            if [ "$code" -gt "$failed" ]; then
+              failed="$code"
+            fi
+          done < <(jq -r '.[]' "$RUNNER_TEMP/changed.json")
+          exit "$failed"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && steps.changed.outputs.manifests != '[]'
+        with:
+          name: status-gate
+          path: ${{ runner.temp }}/status
+          retention-days: 7
+
   # One stable name to require. `validate` is a matrix, so its checks carry a
   # per-manifest name and a manifest added later would not be required by
   # branch protection. This job turns every manifest check into a single
@@ -404,7 +537,7 @@ jobs:
   # skipped job cannot be mistaken for a passed one.
   checked:
     name: manifests-checked
-    needs: [pin, overlap, validate]
+    needs: [pin, overlap, validate, status]
     if: always() && github.event_name != 'issue_comment'
     runs-on: ubuntu-26.04
     steps:
@@ -412,4 +545,4 @@ jobs:
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
       - name: Report
-        run: echo "fleet-pin, manifest-overlap and every validate-manifest job passed"
+        run: echo "fleet-pin, manifest-overlap, every validate-manifest job and status-gate passed"

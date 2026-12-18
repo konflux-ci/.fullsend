@@ -20,7 +20,7 @@ the token; only the token's presence is required.
 
 usage:
   fleet.py validate [MANIFEST ...]
-  fleet.py status MANIFEST
+  fleet.py status MANIFEST [--payload FILE] [--write DIR]
   fleet.py plan BASE HEAD
   fleet.py apply MANIFEST
   fleet.py drift MANIFEST [--issues FILE] [--run-url URL]
@@ -1088,20 +1088,89 @@ def cmd_validate(manifest_paths, run=run_command, out=print):
     return verdict.exit_status
 
 
-def cmd_status(manifest, run=run_command, operator=operator, out=print):
-    code, payload = live_status(manifest, run, operator, out)
-    if code:
-        return code
+def head_revision(run):
+    """The revision `status` judges the working tree against: the checkout."""
+    result = git(run, "rev-parse", "HEAD")
+    if result.returncode != EXIT_PASS:
+        raise CannotRun(f"cannot resolve HEAD: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def write_status_artifact(directory, manifest, base, head, payload, table):
+    """Persist the table, the raw payload and both revisions for the next job.
+
+    The pull-request gate writes this and KFLUXDP-1520 reads it instead of
+    asking the fleet a second time, so the file names and shapes are a
+    contract: `table.txt` is what the driver printed, `payload.json` is the
+    bytes `repos status --json` produced, and `revisions.json` names the
+    manifest and the two revisions the verdict was made from. `head` is the
+    checkout's `HEAD`: on a pull request that is GitHub's merge commit, which
+    is the content the table describes, not the branch's last commit.
+    """
+    _, relative = repo_relative(manifest)
+    revisions = {"manifest": relative, "base": base, "head": head}
+    contents = {
+        "table.txt": table + "\n",
+        "payload.json": payload,
+        "revisions.json": json.dumps(revisions, indent=2) + "\n",
+    }
     try:
-        base = committed_manifest(default_base(run), manifest, run)
+        os.makedirs(directory, exist_ok=True)
+        for name, body in contents.items():
+            with open(os.path.join(directory, name), "w", encoding="utf-8") as fh:
+                fh.write(body)
+    except OSError as exc:
+        raise CannotRun(f"cannot write {directory}: {exc}") from exc
+
+
+def cmd_status(
+    manifest,
+    run=run_command,
+    operator=operator,
+    out=print,
+    payload_path=None,
+    write=None,
+):
+    """Judge one manifest change, from a saved payload or a live query."""
+    if payload_path is None:
+        code, payload_text = live_status(manifest, run, operator, out)
+        if code:
+            return code
+    else:
+        try:
+            payload_text = read_text(payload_path)
+        except CannotRun as exc:
+            out(f"problem: {exc}")
+            return EXIT_CANNOT_CHECK
+    try:
+        base_revision = default_base(run)
+        base = committed_manifest(base_revision, manifest, run)
         expected = expected_drift_map(manifest)
     except CannotRun as exc:
         out(f"problem: {exc}")
         return EXIT_CANNOT_CHECK
+    lines = []
     if base is None:
-        out("note: the manifest is new against origin/main; judged as an addition")
-    verdict = judge_status(read_text(manifest), base, payload, expected)
-    out(verdict.text)
+        lines.append(
+            "note: the manifest is new against origin/main; judged as an addition"
+        )
+    verdict = judge_status(read_text(manifest), base, payload_text, expected)
+    lines.append(verdict.text)
+    table = "\n".join(lines)
+    out(table)
+    if write is not None:
+        try:
+            write_status_artifact(
+                write,
+                manifest,
+                base_revision,
+                head_revision(run),
+                payload_text,
+                table,
+            )
+        except CannotRun as exc:
+            out(f"problem: {exc}")
+            return EXIT_CANNOT_CHECK
     return verdict.exit_status
 
 
@@ -2563,6 +2632,15 @@ def main(argv):
         "status", help="repos status --json, rendered as drift"
     )
     status.add_argument("manifest")
+    status.add_argument(
+        "--payload",
+        help="judge a saved `repos status --json` instead of querying the fleet",
+    )
+    status.add_argument(
+        "--write",
+        metavar="DIR",
+        help="persist table.txt, payload.json and revisions.json in DIR",
+    )
     plan = commands.add_parser("plan", help="what a branch would touch")
     plan.add_argument("base")
     plan.add_argument("head")
@@ -2627,7 +2705,9 @@ def main(argv):
         if args.command == "validate":
             return cmd_validate(args.manifests)
         if args.command == "status":
-            return cmd_status(args.manifest)
+            return cmd_status(
+                args.manifest, payload_path=args.payload, write=args.write
+            )
         if args.command == "plan":
             return cmd_plan(args.base, args.head)
         if args.command == "apply":
