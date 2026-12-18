@@ -7,8 +7,10 @@ the expected verdicts are written from KFLUXDP-1504's rules, not from running
 the classifier again.
 """
 
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -581,6 +583,284 @@ class DetailTests(unittest.TestCase):
         )
         self.assertEqual(review.exit_status(report), 2)
         self.assertEqual(report["summary"][review.VERDICT_CANNOT_CHECK], 1)
+
+
+PIN_COMMENT = "abc123"
+
+
+def row(name, drifts=(), installed=True, error="", current=PIN, expected=PIN):
+    owner, repo = name.split("/")
+    return {
+        "owner": owner,
+        "repo": repo,
+        "installed": installed,
+        "error": error,
+        "current_ref": current,
+        "expected_ref": expected,
+        "drifts": [
+            {"field": field, "expected": "", "actual": ""} for field in drifts
+        ],
+    }
+
+
+def payload(*rows):
+    return json.dumps({"repos": list(rows), "summary": {}})
+
+
+def report(table="verdict: pass\n", manifest=FLEET, payload_text=None, issue=""):
+    return review.ArtifactReport(manifest, payload_text, table, issue)
+
+
+def health(exit_code=0, findings=None, unchecked=()):
+    return review.Health(exit_code, findings or {}, tuple(unchecked))
+
+
+class CommentTests(unittest.TestCase):
+    """The comment reads the gate's artifact; nothing here re-renders."""
+
+    def pin_comment(self):
+        artifact = [
+            report(
+                table=(
+                    "problem: konflux-ci/a has drifted: fullsend_ref\n"
+                    "verdict: fail\n"
+                ),
+                payload_text=payload(
+                    row(
+                        "konflux-ci/a",
+                        ["fullsend_ref"],
+                        current="v0.57.1",
+                        expected="v0.59.0",
+                    ),
+                    row("konflux-ci/b", current="v0.57.1", expected="v0.59.0"),
+                ),
+            )
+        ]
+        return review.compose_comment(artifact, health(), review.AXIS_PIN, PIN_COMMENT)
+
+    def test_a_pin_bump_leads_with_what_the_release_changes(self):
+        comment = self.pin_comment()
+        self.assertIn("pin bump (v0.59.0)", comment)
+        self.assertIn("Axis: pin", comment)
+        self.assertIn("## What the release changes", comment)
+        self.assertIn("moves to v0.59.0", comment)
+        self.assertIn("| konflux-ci/a | changes | fullsend_ref |", comment)
+        self.assertIn("| konflux-ci/b | same | - |", comment)
+
+    def test_a_config_change_leads_with_what_the_edit_renders(self):
+        artifact = [
+            report(
+                payload_text=payload(row("konflux-ci/a", ["runner_tags"])),
+            )
+        ]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("config change (pin v0.57.1)", comment)
+        self.assertIn("Axis: config", comment)
+        self.assertIn("## What this edit changes", comment)
+        self.assertIn("reports drift on `konflux-ci/a`", comment)
+        self.assertNotEqual(comment, self.pin_comment())
+
+    def test_a_not_installed_repository_keeps_that_verdict(self):
+        artifact = [
+            report(payload_text=payload(row("konflux-ci/a", installed=False)))
+        ]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("| konflux-ci/a | not installed | - | - |", comment)
+
+    def test_a_converged_config_change_says_there_is_no_drift(self):
+        artifact = [report(payload_text=payload(row("konflux-ci/a")))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("`repos status` reports no drift", comment)
+
+    def test_an_errored_repository_is_not_reported_as_converged(self):
+        artifact = [
+            report(payload_text=payload(row("konflux-ci/a", error="boom")))
+        ]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertNotIn("already matches", comment)
+        self.assertIn("could not read `konflux-ci/a`", comment)
+        self.assertIn("| konflux-ci/a | error | - | - |", comment)
+
+    def test_a_not_installed_repository_is_not_reported_as_converged(self):
+        artifact = [
+            report(payload_text=payload(row("konflux-ci/a", installed=False)))
+        ]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertNotIn("already matches", comment)
+        self.assertIn("`konflux-ci/a` is not installed", comment)
+
+    def test_a_missing_payload_is_not_reported_as_converged(self):
+        artifact = [report(payload_text=None, issue="no payload")]
+        comment = review.compose_comment(
+            artifact,
+            health(0, {"konflux-ci/a": []}),
+            review.AXIS_CONFIG,
+            PIN_COMMENT,
+        )
+        self.assertNotIn("already matches", comment)
+        self.assertIn("no readable payload", comment)
+
+    def test_an_exit_one_with_no_finding_is_not_clean(self):
+        artifact = [report(payload_text=payload(row("konflux-ci/a")))]
+        comment = review.compose_comment(
+            artifact,
+            review.parse_health("Traceback (most recent call last):\n", 1),
+            review.AXIS_CONFIG,
+            PIN_COMMENT,
+        )
+        self.assertNotIn("no findings", comment)
+        self.assertIn("could not be checked", comment)
+
+    def test_a_health_finding_gets_its_own_section_and_keeps_the_row(self):
+        artifact = [
+            report(
+                payload_text=payload(
+                    row("konflux-ci/a"),
+                    row("konflux-ci/b"),
+                )
+            )
+        ]
+        found = {
+            "konflux-ci/a": [],
+            "konflux-ci/b": [
+                {
+                    "file": ".github/workflows/prioritize.yaml",
+                    "reason": "unattributable-ref",
+                    "detail": "line=36 ref=@main",
+                }
+            ],
+        }
+        comment = review.compose_comment(
+            artifact, health(1, found), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("## Health (unmanaged files)", comment)
+        self.assertIn(".github/workflows/prioritize.yaml", comment)
+        self.assertIn("unattributable-ref", comment)
+        self.assertIn("| konflux-ci/b | same | - | 1 finding |", comment)
+        self.assertIn("Clean: `konflux-ci/a`.", comment)
+
+    def test_an_empty_artifact_says_it_could_not_read(self):
+        comment = review.compose_comment(
+            [], health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("could not read", comment.lower())
+        self.assertNotIn("Traceback", comment)
+        self.assertTrue(comment.startswith("<!-- fleet-review head=abc123 -->"))
+
+    def test_a_missing_payload_says_it_could_not_read(self):
+        artifact = [report(payload_text=None, issue="the gate published no payload")]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_PIN, PIN_COMMENT
+        )
+        self.assertIn("could not read", comment.lower())
+        self.assertNotIn("Traceback", comment)
+
+    def test_health_exit_two_says_could_not_check_not_clean(self):
+        comment = review.compose_comment(
+            [report(payload_text=payload(row("konflux-ci/a")))],
+            health(2, {}, ("konflux-ci/a",)),
+            review.AXIS_CONFIG,
+            PIN_COMMENT,
+        )
+        self.assertIn("could not check", comment)
+        self.assertNotIn("No findings", comment)
+        self.assertIn("| konflux-ci/a | same | - | could not check |", comment)
+
+    def test_the_sticky_marker_is_exact(self):
+        comment = self.pin_comment()
+        self.assertTrue(comment.startswith("<!-- fleet-review head=abc123 -->"))
+        self.assertIn("Reviewed head abc123.", comment)
+
+    def test_the_gate_problem_lines_name_the_repository(self):
+        comment = self.pin_comment()
+        self.assertIn("problem: konflux-ci/a has drifted: fullsend_ref", comment)
+        self.assertIn("verdict: fail", comment)
+
+
+class HealthParseTests(unittest.TestCase):
+    """`fleet health` prints one line per repository; the comment reads them."""
+
+    def test_clean_problem_and_could_not_check_lines_parse(self):
+        text = (
+            "authenticated as someone\n"
+            "health: repo=konflux-ci/a clean\n"
+            "health: repo=konflux-ci/b problems=1 "
+            "file=.github/workflows/prioritize.yaml "
+            "reason=unattributable-ref line=36 ref=@main\n"
+            "problem: konflux-ci/c is declared for gitlab; health reads GitHub\n"
+            "health: repo=konflux-ci/c could-not-check\n"
+        )
+        found = review.parse_health(text, 2)
+        self.assertEqual(found.exit, 2)
+        self.assertEqual(found.findings["konflux-ci/a"], [])
+        self.assertEqual(
+            found.findings["konflux-ci/b"],
+            [
+                {
+                    "file": ".github/workflows/prioritize.yaml",
+                    "reason": "unattributable-ref",
+                    "detail": "line=36 ref=@main",
+                }
+            ],
+        )
+        self.assertEqual(found.unchecked, ("konflux-ci/c",))
+        self.assertEqual(
+            found.problems,
+            ("konflux-ci/c is declared for gitlab; health reads GitHub",),
+        )
+
+    def test_real_health_text_reaches_the_comment(self):
+        text = (
+            "health: repo=konflux-ci/a clean\n"
+            "health: repo=konflux-ci/b problems=1 "
+            "file=.github/workflows/prioritize.yaml "
+            "reason=unattributable-ref line=36 ref=@main\n"
+        )
+        comment = review.compose_comment(
+            [report(payload_text=payload(row("konflux-ci/a"), row("konflux-ci/b")))],
+            review.parse_health(text, 1),
+            review.AXIS_CONFIG,
+            PIN_COMMENT,
+        )
+        self.assertIn(
+            "konflux-ci/b: `.github/workflows/prioritize.yaml` "
+            "unattributable-ref (line=36 ref=@main)",
+            comment,
+        )
+        self.assertIn("Clean: `konflux-ci/a`.", comment)
+
+
+class ArtifactTests(unittest.TestCase):
+    def test_a_missing_directory_reads_as_no_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(review.read_artifact(os.path.join(root, "absent")), [])
+
+    def test_a_manifest_without_a_payload_carries_an_issue(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = os.path.join(root, "manifests-konflux-ci-repos.yaml")
+            os.makedirs(directory)
+            with open(os.path.join(directory, "revisions.json"), "w") as fh:
+                fh.write(
+                    '{"manifest": "manifests/konflux-ci/repos.yaml", '
+                    '"base": "a", "head": "b"}'
+                )
+            with open(os.path.join(directory, "table.txt"), "w") as fh:
+                fh.write("verdict: cannot check\n")
+            readings = review.read_artifact(root)
+        self.assertEqual(len(readings), 1)
+        self.assertEqual(readings[0].manifest, "manifests/konflux-ci/repos.yaml")
+        self.assertIsNone(readings[0].payload)
+        self.assertIn("no payload", readings[0].issue)
 
 
 if __name__ == "__main__":

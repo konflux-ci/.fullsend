@@ -59,6 +59,7 @@ Linux (a macOS host stops with that reason before downloading).
 | `fixup MANIFEST OWNER/REPO CHECKOUT` | apply the shim policy and report the kept-drift verdict | `hack/keep_drift.py` |
 | `preview MANIFEST OWNER/REPO [--write DIR]` | render what converge would deliver for one repository, into a throwaway clone | `hack/keep_drift.py`'s renderer, `hack/rewrite_pins.py`, and the kept-drift fix-up |
 | `review BASE HEAD [--format md\|json]` | render two revisions and classify the change per repository | `hack/plan_apply.py`, `preview`, and `hack/review.py` |
+| `review-comment --status DIR --base BASE --head HEAD --head-sha SHA [--health FILE] [--health-exit N]` | compose the pull-request comment from a downloaded `status-gate` artifact and `health` output, with no second render | `hack/review.py` |
 | `health MANIFEST [OWNER/REPO ...]` | the three checks over files fullsend does not manage: an orphan harness, a comment-only workflow, an un-attributed `uses:` ref | `hack/fleet.py` reads them through the GitHub API; nothing is cloned and no toolchain is built |
 | `toolchain MANIFEST` | produce (or reuse) the manifest's ref toolchain and print where it is | the verified release CLI, the validator, and the renderer |
 

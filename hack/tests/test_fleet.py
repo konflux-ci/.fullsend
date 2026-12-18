@@ -2646,6 +2646,55 @@ class PreviewTests(LocalFixture):
         self.assertIn("harness bases are moved", reason)
 
 
+class ReviewCommentDriverTests(unittest.TestCase):
+    """`review-comment` is the job's entry point; it must never traceback."""
+
+    def test_a_missing_artifact_and_health_still_prints_a_comment(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = io.StringIO()
+            with mock.patch.object(fleet, "read_git_revision", return_value={}):
+                code = fleet.cmd_review_comment(
+                    os.path.join(root, "missing-status"),
+                    "base",
+                    "head",
+                    "abc123",
+                    health_path=os.path.join(root, "missing-health"),
+                    health_exit="2",
+                    out=out.write,
+                )
+        self.assertEqual(code, fleet.EXIT_PASS)
+        text = out.getvalue()
+        self.assertIn("could not read", text.lower())
+        self.assertNotIn("Traceback", text)
+        self.assertTrue(text.startswith("<!-- fleet-review head=abc123 -->"))
+
+    def test_a_dispatch_artifact_from_another_revision_is_not_shown(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = os.path.join(root, "stem")
+            os.makedirs(directory)
+            with open(os.path.join(directory, "revisions.json"), "w") as fh:
+                json.dump({"manifest": RELATIVE, "base": "a", "head": "other"}, fh)
+            with open(os.path.join(directory, "payload.json"), "w") as fh:
+                fh.write('{"repos": []}')
+            with open(os.path.join(directory, "table.txt"), "w") as fh:
+                fh.write("verdict: pass\n")
+            out = io.StringIO()
+            with mock.patch.object(fleet, "read_git_revision", return_value={}):
+                code = fleet.cmd_review_comment(
+                    root,
+                    "base",
+                    "head",
+                    "abc123",
+                    event="workflow_dispatch",
+                    gate_sha="other",
+                    out=out.write,
+                )
+        self.assertEqual(code, fleet.EXIT_PASS)
+        text = out.getvalue()
+        self.assertIn("could not read", text.lower())
+        self.assertIn("other", text)
+        self.assertIn("abc123", text)
+
 
 if __name__ == "__main__":
     unittest.main()

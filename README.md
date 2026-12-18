@@ -29,11 +29,11 @@ manifest edit here, reviewed as a pull request.
 | `hack/release-facts/` | Answers what the pinned release says: `managed-paths`, `install-file`, `sandbox-image`, `schema-fields`. Built in the same checkout and cache entry as the validator and renderer. |
 | `hack/README.md` | Those helpers: the preview, the kept-drift fix-up, the commit standardiser, and each one's lifetime. |
 | `hack/plan_apply.py` | Plans which repositories a manifest change touches, from the base and head revisions: one record per repository with how it changed, or exit 2 when it cannot plan. The job that consumes the plan is KFLUXDP-1462. |
-| `hack/review.py` | Classifies a fleet review: the axis from whether the diff moves `github.fullsend_ref`, and per repository `same` / `changes` / `breaks` / `could-not-check`, plus the pin-only `regression` / `repaired` / `both-fail`. Inputs are two parsed manifest (and shim-policy) sets and two render sets; it reads no forge. |
+| `hack/review.py` | Classifies a fleet review: the axis from whether the diff moves `github.fullsend_ref`, and per repository `same` / `changes` / `breaks` / `could-not-check`, plus the pin-only `regression` / `repaired` / `both-fail`. An input to the classifier is two parsed manifest (and shim-policy) sets and two render sets, and the classifier reads no forge. `compose_comment` builds the pull-request comment from the `status-gate` artifact, the `fleet health` findings and the axis, so the comment path reads a forge and a network but still no clone. |
 | `hack/rewrite_pins.py` | Moves the fullsend pins `repos install` does not write — a repo-owned workflow's `uses:` ref and its tag comment, an action step's `version:`, and the sandbox `image:` of a harness with no base — found in the files, never from a list. Harness `base:` pins are reported for `fullsend agent update`, never edited. A managed path is refused. Prints a unified diff; exit 0 nothing to do (or only base reports), 1 changed, 2 could not check. |
 | `hack/keep_drift.py` | Renders the managed set from the manifest's `fullsend_ref` and applies a `shim-policy.yaml` entry after install: the parameterised `runs-on:` slot takes `runs_on`, every `runner_image:` slot takes the optional `runner_image`, and the shim's `on:` keeps the declared events with the release's `types:`. Writes only the declared files that differ from the checkout; deletes nothing. |
 | `hack/fleet.py` | The shared local/CI driver for the operator loop. `skills/fullsend-fleet/` holds the `SKILL.md` and a shim that calls it. It does not replace the pull-request gate or the nightly report. |
-| `.github/workflows/manifest-check.yml` | `fleet-pin` proves every manifest names the same `fullsend_ref` and produces one cosign-verified toolchain from it; `manifest-overlap` and `validate-manifest (<manifest>)` — which also check that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. Those need no credential, so fork pull requests are checked the same way. `fleet-review` posts `hack/fleet.py review`'s verdict as one comment on a pull request that changes `manifests/`, on one named by a `workflow_dispatch`, or on one a maintainer's `/fleet-review` comment names; it is advisory, holds only the workflow token, and is skipped on a fork pull request event. `status-gate` runs `repos status` once for each changed manifest, judges the payload with `hack/fleet.py status` on a token minted from the read-only gate app, fails on a fail verdict or a could-not-check, and publishes the table, the payload and both revisions as the `status-gate` artifact. A fork pull request cannot mint that token, so it fails this check rather than passing it unchecked. |
+| `.github/workflows/manifest-check.yml` | `fleet-pin` proves every manifest names the same `fullsend_ref` and produces one cosign-verified toolchain from it; `manifest-overlap` and `validate-manifest (<manifest>)` — which also check that manifest's expected drift and shim-policy pair — run on every pull request, reported as one `manifests-checked` check. Those need no credential, so fork pull requests are checked the same way. `fleet-review` posts one comment on a pull request that changes `manifests/`, on one named by a `workflow_dispatch`, or on one a maintainer's `/fleet-review` comment names: the table and verdict come from the `status-gate` artifact, `fleet health` adds the unmanaged-file findings, and the axis shapes the lead. It never asks `repos status` a second time; it is advisory, holds only the workflow token, and is skipped on a fork pull request event. `status-gate` runs `repos status` once for each changed manifest, judges the payload with `hack/fleet.py status` on a token minted from the read-only gate app, fails on a fail verdict or a could-not-check, and publishes the table, the payload and both revisions as the `status-gate` artifact. A fork pull request cannot mint that token, so it fails this check rather than passing it unchecked. |
 | `docs/shim-policy.md` | How a repository declares a job-level `runs-on` or shim event list that fullsend cannot express yet, how the fix-up applies it after install, and how the expected-drift declaration pairs with it. |
 | `MIGRATION.md` | The ordered plan for retiring the legacy org-config mode. |
 
@@ -54,19 +54,25 @@ manifest edit here, reviewed as a pull request.
 - `fleet-pin` also checks the rendered `# vX.Y.Z` comment on every reusable
   workflow reference in `.github/` against the agreed ref, so a hand-edited ref
   that no longer matches its tag fails.
-- `fleet-review` renders both revisions of every repository the change touches
-  and posts `hack/fleet.py review --format md` verbatim as one comment, updated
-  in place when a rebase moves the head. It is advisory: a repository it could
-  not check is reported in the comment, never a failed check. It runs on a
+- `fleet-review` posts one comment, updated in place when a rebase moves the
+  head. It reads the table from the `status-gate` artifact instead of running
+  `repos status` a second time, runs `fleet health` for the repositories the
+  change declares, and shapes the lead by the axis: a pin bump leads with what
+  the release changes per repository, a config edit with what the edit
+  re-renders. It is advisory: a repository the gate could not check and a
+  health finding are reported in the comment, never a failed check, and a
+  missing artifact is a sentence rather than a second query. It runs on a
   same-repository pull request whose diff touches `manifests/`, and on a
   `workflow_dispatch` or a `/fleet-review` comment from an owner, member or
-  collaborator that names an open pull request. It builds and verifies every
-  pin's toolchain from the revision the workflow runs, never from the
-  pull-request checkout, so pull-request code never runs with its write token.
-  When a head no longer changes `manifests/`, it updates any existing review to
-  say so instead of leaving a stale verdict. A comment that is not that command
-  skips the toolchain, and a bot's comment is ignored so the posted review
-  cannot trigger another.
+  collaborator that names an open pull request. Nothing is built from the pull
+  request -- its manifests are read as data only -- so pull-request code never
+  runs with this job's write token. When a head no longer changes
+  `manifests/`, it updates any existing review to say so instead of leaving a
+  stale verdict. A comment that is not that command skips the review, and a
+  bot's comment is ignored so the posted review cannot trigger another.
+  The gate only sees a changed manifest on a run of the change itself, so a
+  dispatch from the default branch has no artifact to read: dispatch the pull
+  request's own branch when you want the table.
 - `status-gate` answers "does the live fleet match the entries this change
   touches". For each manifest the pull request changes it runs
   `fullsend repos status --json` once, on a token minted from the read-only

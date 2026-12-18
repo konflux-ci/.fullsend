@@ -18,17 +18,27 @@ additional verdicts `regression` / `repaired` / `both-fail`.
 A render set is the deliverable `fleet.py preview` would print for one side:
 `parsed` says the manifest was valid at that side's pin, `ok` says the render,
 pins and fix-up completed, and `files` maps every path whose bytes differ from
-the repository's default branch to its resulting text. Nothing here reads a
-forge, a network connection or a clone, so the classifier is tested from the
-rules, not from itself.
+the repository's default branch to its resulting text. The classifier itself
+still reaches no forge, no network connection and no clone, so it is tested
+from the rules, not from itself.
+
+The pull-request comment is not a render set. `compose_comment` writes it from
+two things a job already has: the `status-gate` artifact (the `repos status
+--json` payload and table the gate published) and the findings `fleet health`
+printed. Producing those inputs is the driver's work and does read a forge and
+a network connection -- `health` asks each repository's contents API -- but it
+still reads no clone; nothing here renders a revision a second time.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 from typing import NamedTuple
 
 import check_shim_policy
+import check_status
 import plan_apply
 
 AXIS_PIN = "pin"
@@ -415,3 +425,386 @@ def exit_status(report):
     ):
         return 1
     return 0
+
+
+class ArtifactReport(NamedTuple):
+    """One changed manifest as the `status-gate` artifact recorded it.
+
+    The gate writes `table.txt` (its verdict text), `payload.json` (the raw
+    `repos status --json`) and `revisions.json`; `manifest` is the path from
+    the last. `issue` says why this record cannot be read, so a missing
+    payload is a sentence in the comment, never a traceback.
+    """
+
+    manifest: str
+    payload: str | None
+    table: str = ""
+    issue: str = ""
+    base: str = ""
+    head: str = ""
+
+
+class Health(NamedTuple):
+    """What `fleet health` printed, and the status it exited with.
+
+    `exit` is 0 clean, 1 findings, 2 could not check, or None when the
+    command did not run. A repository in `unchecked` was not read, which is
+    not the same as clean.
+    """
+
+    exit: int | None
+    findings: dict
+    unchecked: tuple = ()
+    problems: tuple = ()
+
+    @property
+    def checked(self):
+        return self.exit is not None
+
+
+HEALTH_LINE = re.compile(r"^health: repo=(\S+) (.*)$")
+HEALTH_ITEM = re.compile(r"file=(\S+) reason=(\S+)(?: (.*))?$")
+HEALTH_PROBLEMS = re.compile(r"^problems=\d+ (.*)$")
+
+
+def parse_health(text, exit_code):
+    """The `health:` and `problem:` lines `fleet health` prints, as a Health."""
+    findings = {}
+    unchecked = []
+    problems = []
+    for line in text.splitlines():
+        if line.startswith("problem: "):
+            problems.append(line[len("problem: "):])
+            continue
+        match = HEALTH_LINE.match(line)
+        if not match:
+            continue
+        repo, rest = match.groups()
+        if rest == "could-not-check":
+            unchecked.append(repo)
+            continue
+        match = HEALTH_PROBLEMS.match(rest)
+        if match is None:
+            if rest == "clean":
+                findings.setdefault(repo, [])
+            continue
+        items = []
+        for item in match.group(1).split("; "):
+            found = HEALTH_ITEM.match(item)
+            if found:
+                items.append(
+                    {
+                        "file": found.group(1),
+                        "reason": found.group(2),
+                        "detail": found.group(3) or "",
+                    }
+                )
+        findings[repo] = items
+    return Health(exit_code, findings, tuple(unchecked), tuple(problems))
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def read_artifact(root):
+    """The `status-gate` artifact: one directory per changed manifest.
+
+    A directory the gate never wrote, or a manifest directory with no
+    `payload.json`, yields a record that says so instead of stopping the
+    comment. The comment reads this and never asks the fleet a second time.
+    """
+    if not os.path.isdir(root):
+        return []
+    reports = []
+    for name in sorted(os.listdir(root)):
+        directory = os.path.join(root, name)
+        if not os.path.isdir(directory):
+            continue
+        manifest = name
+        base = head = ""
+        revisions = _read(os.path.join(directory, "revisions.json"))
+        if revisions is not None:
+            try:
+                recorded = json.loads(revisions)
+                manifest = recorded.get("manifest") or name
+                base = recorded.get("base") or ""
+                head = recorded.get("head") or ""
+            except (AttributeError, ValueError, TypeError):
+                pass
+        payload = _read(os.path.join(directory, "payload.json"))
+        table = _read(os.path.join(directory, "table.txt")) or ""
+        issue = "" if payload is not None else (
+            f"the gate published no payload for {manifest}"
+        )
+        reports.append(
+            ArtifactReport(manifest, payload, table, issue, base, head)
+        )
+    return reports
+
+
+def _gate_lines(table):
+    """The gate's own notes, problems and verdict, without its fixed-width table."""
+    return [
+        line
+        for line in table.splitlines()
+        if line.startswith(("note:", "problem:", "verdict:"))
+    ]
+
+
+def _expected_ref(docs):
+    """The one `expected_ref` the payload reports, or None.
+
+    Not `current_ref`: the live fleet records the commit it installed, so a
+    repository that already runs this tag still reports a SHA there. The
+    manifest's own `expected_ref` is the ref this change moves the fleet to.
+    """
+    refs = set()
+    for doc in docs:
+        for row in doc.get("repos") or []:
+            expected = row.get("expected_ref") if isinstance(row, dict) else None
+            if isinstance(expected, str) and expected:
+                refs.add(expected)
+    return refs.pop() if len(refs) == 1 else None
+
+
+def _health_cell(name, health):
+    if name in health.unchecked:
+        return "could not check"
+    found = health.findings.get(name)
+    if not found:
+        return "-"
+    return f"{len(found)} finding" + ("" if len(found) == 1 else "s")
+
+
+def _report_rows(reports):
+    """The payload's repositories, the parsed payloads, and what was unreadable."""
+    rows = {}
+    docs = []
+    issues = []
+    for report in reports:
+        if report.payload is None:
+            if report.issue:
+                issues.append(report.issue)
+            continue
+        try:
+            parsed = check_status.parse_payload(report.payload)
+        except check_status.CannotCheck as exc:
+            issues.append(
+                f"the payload for {report.manifest} could not be read: {exc}"
+            )
+            continue
+        docs.append(json.loads(report.payload))
+        for row in parsed:
+            if row["error"]:
+                verdict = "error"
+            elif row["fields"]:
+                verdict = VERDICT_CHANGES
+            elif not row["installed"]:
+                verdict = "not installed"
+            else:
+                verdict = VERDICT_SAME
+            rows[row["name"]] = {
+                "name": row["name"],
+                "verdict": verdict,
+                "drift": ", ".join(row["fields"]) or "-",
+            }
+    return rows, docs, issues
+
+
+def _health_summary(health):
+    finding_count = sum(len(items) for items in health.findings.values())
+    repos = sum(1 for items in health.findings.values() if items)
+    if not health.checked:
+        return "`fleet health` was not run for this change."
+    if health.exit == 2:
+        if health.unchecked:
+            sentence = (
+                "`fleet health` exited 2: could not check "
+                f"{len(health.unchecked)} "
+                f"repositor{'y' if len(health.unchecked) == 1 else 'ies'}. "
+                "A repository it could not read is not clean."
+            )
+        else:
+            sentence = (
+                "`fleet health` exited 2: could not check this change. A "
+                "repository it could not read is not clean."
+            )
+        if finding_count:
+            sentence += (
+                f" It also found {finding_count} problem"
+                f"{'' if finding_count == 1 else 's'} in {repos}."
+            )
+        return sentence
+    if health.exit == 1 and not finding_count:
+        return (
+            "`fleet health` exited 1 without printing a finding; that is not "
+            "a clean result, so the unmanaged files could not be checked."
+        )
+    if not finding_count:
+        return f"`fleet health` exited {health.exit}: no findings."
+    return (
+        f"`fleet health` exited {health.exit}: {finding_count} "
+        f"finding{'' if finding_count == 1 else 's'} in {repos} "
+        f"repositor{'y' if repos == 1 else 'ies'}."
+    )
+
+
+def _config_lead(rows, docs):
+    """What a config edit re-renders, or why the gate cannot say."""
+    sentences = ["The edit re-renders the repositories whose declaration moved."]
+    errored = sorted(
+        name for name, row in rows.items() if row["verdict"] == "error"
+    )
+    missing = sorted(
+        name for name, row in rows.items() if row["verdict"] == "not installed"
+    )
+    drifted = sorted(
+        name for name, row in rows.items() if row["verdict"] == VERDICT_CHANGES
+    )
+    if errored:
+        sentences.append(
+            "`repos status` could not read "
+            + ", ".join(f"`{name}`" for name in errored)
+            + "; "
+            + ("the repository's state is unknown" if len(errored) == 1
+               else "their state is unknown")
+            + "."
+        )
+    if missing:
+        sentences.append(
+            " ".join(f"`{name}`" for name in missing)
+            + (" is not installed." if len(missing) == 1 else " are not installed.")
+        )
+    if drifted:
+        sentences.append(
+            "`repos status` reports drift on "
+            + ", ".join(f"`{name}`" for name in drifted)
+            + "; the apply after the merge converges it, or the gate names "
+            "what it will not."
+        )
+    if len(sentences) == 1:
+        if docs and all(row["verdict"] == VERDICT_SAME for row in rows.values()):
+            sentences.append(
+                "`repos status` reports no drift, so the fleet already "
+                "matches this revision."
+            )
+        else:
+            sentences.append(
+                "The gate published no readable payload, so whether the fleet "
+                "matches this revision is not shown here."
+            )
+    return " ".join(sentences)
+
+
+def compose_comment(artifact, health, axis, head_sha):
+    """The sticky pull-request comment, from the gate's artifact and health.
+
+    The marker is the one the job already posts, so the next run updates that
+    comment in place. The axis decides the lead: a pin bump leads with what
+    the release changes per repository, a config edit with what the edit
+    re-renders. A missing artifact says so; it never becomes a second query.
+    """
+    rows, docs, issues = _report_rows(artifact)
+    for name in list(health.findings) + list(health.unchecked):
+        rows.setdefault(
+            name, {"name": name, "verdict": "-", "drift": "-"}
+        )
+    ref = _expected_ref(docs)
+
+    lines = [
+        f"<!-- fleet-review head={head_sha} -->",
+        f"Reviewed head {head_sha}.",
+        "",
+    ]
+    if axis == AXIS_PIN:
+        heading = "# Fleet review: pin bump" + (f" ({ref})" if ref else "")
+        axis_line = "Axis: pin — the CLIs vary; the manifests are held constant."
+        lead = "## What the release changes"
+        movement = (
+            f"`github.fullsend_ref` moves to {ref}. "
+            "Per repository, `repos status` reports:"
+            if ref
+            else "Per repository, `repos status` reports:"
+        )
+    elif axis == AXIS_CONFIG:
+        heading = "# Fleet review: config change" + (
+            f" (pin {ref})" if ref else ""
+        )
+        axis_line = "Axis: config — the manifests vary; the pin is held constant."
+        lead = "## What this edit changes"
+        movement = _config_lead(rows, docs)
+    else:
+        heading = "# Fleet review"
+        axis_line = (
+            "Axis: could not be read from the two revisions; the gate's table "
+            "is below."
+        )
+        lead = "## What the gate reports"
+        movement = ""
+    lines += [heading, "", axis_line, "", lead]
+    if movement:
+        lines.append(movement)
+    lines.append("")
+    lines.append("| repository | status | drift | health |")
+    lines.append("|---|---|---|---|")
+    order = {
+        "error": 0,
+        VERDICT_CHANGES: 1,
+        "not installed": 2,
+        VERDICT_SAME: 3,
+    }
+    for name in sorted(
+        rows, key=lambda name: (order.get(rows[name]["verdict"], 3), name)
+    ):
+        row = rows[name]
+        lines.append(
+            f"| {row['name']} | {row['verdict']} | {row['drift']} "
+            f"| {_health_cell(name, health)} |"
+        )
+
+    lines += ["", "## Status gate"]
+    if not artifact:
+        lines += [
+            "**Could not read the status gate artifact.** The gate published "
+            "no payload for this change, so this comment has no table of its "
+            "own. The gate's check is the authority; this review does not ask "
+            "the fleet a second time."
+        ]
+    else:
+        for report in artifact:
+            gate = _gate_lines(report.table)
+            lines.append(f"- `{report.manifest}`")
+            if gate:
+                lines += [f"  - {line}" for line in gate]
+            else:
+                lines.append("  - the gate published no verdict for this manifest.")
+    if issues:
+        lines.append("")
+        lines += [f"> Could not read: {issue}" for issue in issues]
+
+    lines += ["", "## Health (unmanaged files)", _health_summary(health)]
+    lines += [f"- {problem}" for problem in health.problems]
+    for name in sorted(set(health.findings) | set(health.unchecked)):
+        if name in health.unchecked:
+            lines.append(f"- {name}: could not check")
+            continue
+        for finding in health.findings[name]:
+            detail = f" ({finding['detail']})" if finding["detail"] else ""
+            lines.append(
+                f"- {name}: `{finding['file']}` {finding['reason']}{detail}"
+            )
+    clean = sorted(
+        name
+        for name, items in health.findings.items()
+        if not items and name not in health.unchecked
+    )
+    if clean:
+        lines.append(
+            "Clean: " + ", ".join(f"`{name}`" for name in clean) + "."
+        )
+    return "\n".join(lines).rstrip() + "\n"
