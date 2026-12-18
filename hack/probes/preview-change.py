@@ -143,10 +143,21 @@ def require_probe_revision(ref: str) -> None:
         raise SystemExit(f"the probes record {built}, not {wanted}")
 
 
+def failure_message(cmd: list[str], out: subprocess.CompletedProcess) -> str:
+    """What a failed probe invocation records: its whole stderr.
+
+    The probe names the file and the cause, and it names them last, after the
+    command and usage lines, so any fixed prefix keeps only a symptom. A
+    shorter note, if one is ever wanted, belongs where the note is printed:
+    the record is the whole stderr.
+    """
+    return f"{cmd[0]} failed: {out.stderr.strip()}"
+
+
 def run(cmd: list[str]) -> str:
     out = subprocess.run(cmd, capture_output=True, text=True)
     if out.returncode != 0:
-        raise SystemExit(f"{cmd[0]} failed: {out.stderr.strip()[:200]}")
+        raise SystemExit(failure_message(cmd, out))
     return out.stdout
 
 

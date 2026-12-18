@@ -2032,6 +2032,76 @@ def _clone_checkout(repo, run, token):
     finally:
         shutil.rmtree(parent, ignore_errors=True)
 
+
+def _mapping_value(node, key):
+    """The value node a mapping node gives `key`, or None."""
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    for name, value in node.value:
+        if isinstance(name, yaml.ScalarNode) and name.value == key:
+            return value
+    return None
+
+
+def _pin_scalar(pin, style):
+    """`pin` as a YAML scalar, quoted in the style the manifest already uses."""
+    if style == '"':
+        return json.dumps(pin)
+    if style == "'":
+        return "'" + pin.replace("'", "''") + "'"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+-]*", pin):
+        return pin
+    return json.dumps(pin)
+
+
+def _only_the_pin_changed(text, variant, pin):
+    """Whether `variant` loads as `text` with only `github.fullsend_ref` moved.
+
+    A scalar's byte span can carry an anchor or a block style the splice
+    cannot keep, and the variant is the file the probe reads: an edit that
+    changes anything else is refused, so the report never judges a manifest
+    the operator did not write.
+    """
+    try:
+        before = yaml.safe_load(text)
+        after = yaml.safe_load(variant)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(before, dict):
+        return False
+    github = before.get("github")
+    if not isinstance(github, dict):
+        return False
+    github["fullsend_ref"] = pin
+    return after == before
+
+
+def _pin_variant_text(text, pin):
+    """`text` with only the value of `github.fullsend_ref` replaced by `pin`.
+
+    The scalar's own byte span is spliced, so every comment, every key order
+    and every other value survives byte for byte: the variant is the manifest
+    under review with one value changed, not this program's re-serialisation
+    of it. Raises ValueError with what is wrong when the text cannot be
+    re-pinned that way.
+    """
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"does not parse as YAML: {exc}") from exc
+    ref = _mapping_value(_mapping_value(root, "github"), "fullsend_ref")
+    if not isinstance(ref, yaml.ScalarNode):
+        raise ValueError("has no github.fullsend_ref scalar")
+    variant = (
+        text[: ref.start_mark.index]
+        + _pin_scalar(pin, ref.style)
+        + text[ref.end_mark.index :]
+    )
+    if not _only_the_pin_changed(text, variant, pin):
+        raise ValueError("cannot be re-pinned without changing another value")
+    return variant
+
+
 def _pin_variant(manifest, pin):
     """A temporary manifest whose only change is `github.fullsend_ref`.
 
@@ -2039,22 +2109,26 @@ def _pin_variant(manifest, pin):
     the head manifest is rendered once at each side's pin. The variant and its
     sidecars live in a throwaway directory, so overriding a pin never writes
     beside the manifest it was given.
+
+    The managed config header cannot make the variant incomparable with the
+    repository manifest. In v0.57.1, `fullsend repos` writes the
+    `# Source manifest:` line only for a manifest loaded from an HTTPS URL
+    (internal/repos/managed_config.go, `sanitizeManifestSource`), and the
+    render probe is handed a local path on both sides, so both render the
+    ownership marker alone: the variant identifies itself by the bytes it
+    keeps, not by a path.
     """
     if read_manifest_ref(manifest) == pin:
         return manifest, None
     try:
-        doc = yaml.safe_load(read_text(manifest))
-    except yaml.YAMLError as exc:
-        raise CannotRun(f"{manifest} does not parse as YAML: {exc}") from exc
-    github = doc.get("github") if isinstance(doc, dict) else None
-    if not isinstance(github, dict):
-        raise CannotRun(f"{manifest} has no github mapping")
-    github["fullsend_ref"] = pin
+        body = _pin_variant_text(read_text(manifest), pin)
+    except ValueError as exc:
+        raise CannotRun(f"{manifest} {exc}") from exc
     directory = tempfile.mkdtemp(prefix="review-pin-")
     path = os.path.join(directory, os.path.basename(manifest))
     try:
         with open(path, "w", encoding="utf-8") as output:
-            yaml.safe_dump(doc, output, sort_keys=False)
+            output.write(body)
         source_dir = os.path.dirname(os.path.abspath(manifest))
         for name in (keep_drift.EXPECTED_FILE, keep_drift.POLICY_FILE):
             source = os.path.join(source_dir, name)

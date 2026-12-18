@@ -4,12 +4,17 @@ The seam is `plan(managed, rendered_config, present)`, which returns one
 `(path, action)` entry per path the preview must act on. Actions are
 `render`, `remove`, and `leave alone`. Expected plans come from the release's
 rules, never from running the planner again.
+
+`failure_message(cmd, out)` is the other seam: the record of a failed probe
+run, which keeps every byte of stderr.
 """
 
 import importlib.util
 import os
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 HACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HACK)
@@ -93,6 +98,23 @@ class PlanTests(unittest.TestCase):
             preview.plan(PRE_FORK, POLL_OFF, {}),
             [(CONFIG, "render"), (SHIM, "render"), (PRIORITIZE, "render")],
         )
+
+
+class ProbeFailureTests(unittest.TestCase):
+    def test_a_failed_probe_keeps_every_character_of_stderr(self):
+        stderr = (
+            "probes: rendering konflux-ci/x: cannot render the managed "
+            "configuration: " + "x" * 300 + "\n"
+            "  .fullsend/config.yaml: tracker.jira.poll: unknown field poll\n"
+        )
+        failed = subprocess.CompletedProcess(["probes"], 1, "", stderr)
+        with mock.patch.object(preview.subprocess, "run", return_value=failed):
+            with self.assertRaises(SystemExit) as raised:
+                preview.run(["probes", "render"])
+        self.assertIn(
+            "tracker.jira.poll: unknown field poll", str(raised.exception.code)
+        )
+        self.assertIn(stderr.strip(), str(raised.exception.code))
 
 
 if __name__ == "__main__":

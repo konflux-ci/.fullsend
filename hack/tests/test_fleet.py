@@ -2082,6 +2082,74 @@ class FixupTests(LocalFixture):
 
 
 
+PINNED_MANIFEST = """\
+# Fleet manifest for one team.
+# Every repository below is rendered from the pin, never from a local build.
+version: 1
+github:
+    # The release every managed file in these repositories comes from.
+    mint_url: https://mint.fullsend.sh
+    fullsend_ref: v0.57.1  # moved only by the bump review
+    repos:
+        - name: konflux-ci/x
+"""
+
+
+class PinVariantTests(unittest.TestCase):
+    def test_a_variant_changes_only_the_ref_value(self):
+        variant = fleet._pin_variant_text(PINNED_MANIFEST, "v0.58.0")
+        before = PINNED_MANIFEST.splitlines()
+        after = variant.splitlines()
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(
+            [(old, new) for old, new in zip(before, after) if old != new],
+            [
+                (
+                    "    fullsend_ref: v0.57.1  "
+                    "# moved only by the bump review",
+                    "    fullsend_ref: v0.58.0  "
+                    "# moved only by the bump review",
+                )
+            ],
+        )
+
+    def test_a_flow_style_manifest_keeps_every_other_value(self):
+        text = manifest()
+        variant = fleet._pin_variant_text(text, "v0.58.0")
+        self.assertEqual(variant, text.replace('"v0.57.1"', '"v0.58.0"'))
+
+    def test_a_manifest_without_a_github_mapping_is_refused(self):
+        with self.assertRaises(ValueError):
+            fleet._pin_variant_text("version: 1\n", "v0.58.0")
+
+    def test_a_pin_that_cannot_be_spliced_is_refused(self):
+        anchored = (
+            "version: 1\n"
+            "github:\n"
+            "    fullsend_ref: &pin v0.57.1\n"
+            "    mirror: *pin\n"
+        )
+        with self.assertRaises(ValueError):
+            fleet._pin_variant_text(anchored, "v0.58.0")
+
+
+class PinVariantFileTests(unittest.TestCase):
+    def test_the_file_the_probe_reads_differs_by_exactly_one_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "repos.yaml")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(PINNED_MANIFEST)
+            variant, directory = fleet._pin_variant(path, "v0.58.0")
+            try:
+                with open(variant, encoding="utf-8") as handle:
+                    text = handle.read()
+            finally:
+                shutil.rmtree(directory, ignore_errors=True)
+        self.assertEqual(
+            text, PINNED_MANIFEST.replace("v0.57.1", "v0.58.0")
+        )
+
+
 class PreviewTests(LocalFixture):
     @contextlib.contextmanager
     def fake_clone(self, repo, run, token):
@@ -2287,6 +2355,34 @@ class PreviewTests(LocalFixture):
         self.assertFalse(result.ok)
         self.assertFalse(result.checked)
         self.assertIn("cannot add", result.error)
+
+    def test_a_long_probe_failure_reaches_the_review_intact(self):
+        cause = 'line 25: unknown field "unknown_j"'
+        message = "probes failed: loading manifest: " + "x" * 200 + "\n" + cause
+        with mock.patch.object(
+            fleet.keep_drift,
+            "render_managed",
+            side_effect=SystemExit(message),
+        ):
+            result = fleet.preview_tree(
+                self.repo_manifest,
+                NAME,
+                self.tmp.name,
+                run=self.run_fake([]),
+            )
+        self.assertIn(cause, result.error)
+        verdict = fleet.review.classify(
+            fleet.review.AXIS_CONFIG,
+            fleet.review.RenderSet(True, True, {}),
+            fleet.review.RenderSet(
+                result.parsed,
+                result.ok,
+                result.files,
+                result.error,
+                checked=result.checked,
+            ),
+        )
+        self.assertIn(cause, verdict.detail)
 
     def test_a_probe_failure_is_a_render_rejection(self):
         with mock.patch.object(
