@@ -213,13 +213,23 @@ jobs:
           set -euo pipefail
           python3 hack/check_shim_policy.py --manifest "${{ matrix.manifest }}"
 
-  # The review attaches what `hack/fleet.py review` prints to the manifest pull
-  # request, so the change arrives explained. It is advisory: the driver exits 2
-  # when a repository could not be checked, and that is a comment, never a
-  # failed check: a bump legitimately changes every rendered repository, and
-  # two repositories are known to be uncheckable today, so the review must not
-  # withhold it. It holds nothing but this repository's own GITHUB_TOKEN, so a
-  # fork pull request, whose token is read-only, is skipped rather than failed.
+  # The review posts one comment on a manifest pull request, so the change
+  # arrives explained: the table the gate already produced (read from the
+  # `status-gate` artifact, never a second `repos status`), the repository
+  # health `fleet health` reports, and a lead shaped by the axis the change is
+  # on. It is advisory: a repository the gate could not check and a health
+  # finding are sentences in the comment, never a failed check. It holds
+  # nothing but this repository's own GITHUB_TOKEN, so a fork pull request,
+  # whose token is read-only, is skipped rather than failed.
+  #
+  # It needs the gate, which #82 did not: the table is the gate's artifact,
+  # and a job cannot read one its run has not produced. `always()` keeps the
+  # review advisory despite that dependency -- the gate uploads its artifact
+  # even when its check failed, so the comment still names the repositories
+  # the gate reported. A run with no gate of its own -- a `/fleet-review`
+  # comment, or a dispatch from the default branch, where the gate sees no
+  # changed manifest -- gets a comment that says the artifact is missing,
+  # never a second query.
   #
   # A pull request trigger never fires for a pull request that already exists,
   # so a dispatch naming one and a `/fleet-review` comment resolve this same
@@ -228,8 +238,9 @@ jobs:
   # and bot check, and is always the same pull request's number.
   review:
     name: fleet-review
-    needs: [request]
+    needs: [request, status]
     if: >-
+      always() &&
       needs.request.outputs.run == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       github.event_name == 'issue_comment' ||
@@ -322,37 +333,70 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # The review verifies and builds every pin's toolchain here, from the
-      # revision the workflow runs: pull-request code never contributes an
-      # executable to the job that holds the write token.
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # The gate publishes its payload, table and revisions as the
+      # `status-gate` artifact. The review reads it instead of asking the
+      # fleet a second time; when there is no artifact -- the gate could not
+      # run, or a comment run has no gate -- the comment says it could not
+      # read one. The download is the same-run form `status` already uses, so
+      # it needs no permission this job does not hold.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: steps.scope.outputs.changed == 'true'
+        continue-on-error: true
+        with:
+          name: status-gate
+          path: ${{ runner.temp }}/status-gate
 
-      - name: Review the two revisions
+      # The files fullsend does not manage are repository health, not an
+      # effect of this change, so they get their own section. `fleet health`
+      # exits 0 clean, 1 findings, 2 could not check; none of the three
+      # withholds the comment. The head manifests are read from `pr-head` as
+      # data: this job executes the workflow revision, not the pull request.
+      - name: Check the unmanaged files
         if: steps.scope.outputs.changed == 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          XDG_CACHE_HOME: ${{ runner.temp }}/cache
         run: |
           set -euo pipefail
-          # 0 every repository unchanged, 1 anything needs attention, 2 a
-          # repository could not be checked: each one is a review to post, and
-          # none of them fails the pull request. Anything else produced no
-          # report and is this job's own failure, not a verdict.
-          status=0
-          python3 -B hack/fleet.py review "${{ steps.base.outputs.sha }}" pr-head \
-            --format md > "$RUNNER_TEMP/review.md" || status=$?
-          case $status in
-            0 | 1 | 2) echo "review exited $status" ;;
-            *)
-              echo "review produced no report (exit $status)" >&2
-              exit 1
-              ;;
-          esac
-          if [ ! -s "$RUNNER_TEMP/review.md" ]; then
-            echo "review produced an empty report" >&2
-            exit 1
-          fi
+          code=0
+          : > "$RUNNER_TEMP/health.txt"
+          while IFS= read -r manifest; do
+            [ -n "$manifest" ] || continue
+            head="$RUNNER_TEMP/head/$manifest"
+            mkdir -p "$(dirname "$head")"
+            git show "pr-head:$manifest" > "$head"
+            one=0
+            python3 -B hack/fleet.py health "$head" \
+              >> "$RUNNER_TEMP/health.txt" || one=$?
+            if [ "$one" -gt "$code" ]; then
+              code="$one"
+            fi
+          done < <(git diff --name-only --diff-filter=d \
+                     "${{ steps.base.outputs.sha }}" pr-head -- \
+                     'manifests/*/repos.yaml')
+          echo "$code" > "$RUNNER_TEMP/health.exit"
+          cat "$RUNNER_TEMP/health.txt"
+
+      # The comment is composed, not rendered: the axis from the two
+      # revisions, the table from the gate's payload, and the health findings
+      # above. It exits 0 even when an input is missing; the comment says so.
+      - name: Compose the review comment
+        if: steps.scope.outputs.changed == 'true'
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ steps.base.outputs.head }}
+        run: |
+          set -euo pipefail
+          health_exit=$(cat "$RUNNER_TEMP/health.exit" 2>/dev/null || true)
+          python3 -B hack/fleet.py review-comment \
+            --status "$RUNNER_TEMP/status-gate" \
+            --base "${{ steps.base.outputs.sha }}" \
+            --head pr-head \
+            --head-sha "$HEAD_SHA" \
+            --health "$RUNNER_TEMP/health.txt" \
+            --health-exit "$health_exit" \
+            --event "${{ github.event_name }}" \
+            --gate-sha "${{ github.sha }}" > "$RUNNER_TEMP/review.md"
           cat "$RUNNER_TEMP/review.md"
 
       # github-actions[bot] authors every workflow's comments, so the marker is
@@ -361,6 +405,11 @@ jobs:
       # names the head it reviewed while the lookup matches on the job alone:
       # the next run updates that comment in place instead of stacking another.
       - name: Post or update the review comment
+        # The comment is the deliverable, so it posts even when a step above
+        # could not read its input; those steps already said so in the body.
+        if: >-
+          always() && steps.scope.outcome == 'success' &&
+          steps.pr.outputs.number != '' && steps.base.outputs.head != ''
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.base.outputs.head }}
@@ -369,11 +418,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$CHANGED" = "true" ]; then
-            {
-              printf '<!-- fleet-review head=%s -->\n' "$HEAD_SHA"
-              printf 'Reviewed head %s.\n\n' "$HEAD_SHA"
-              cat "$RUNNER_TEMP/review.md"
-            } > "$RUNNER_TEMP/comment.md"
+            if [ -s "$RUNNER_TEMP/review.md" ]; then
+              cat "$RUNNER_TEMP/review.md" > "$RUNNER_TEMP/comment.md"
+            else
+              {
+                printf '<!-- fleet-review head=%s -->\n' "$HEAD_SHA"
+                printf 'Reviewed head %s.\n\n' "$HEAD_SHA"
+                printf 'The review produced no report.\n'
+              } > "$RUNNER_TEMP/comment.md"
+            fi
           else
             {
               printf '<!-- fleet-review head=%s -->\n' "$HEAD_SHA"

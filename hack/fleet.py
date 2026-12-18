@@ -30,6 +30,7 @@ usage:
   fleet.py fixup MANIFEST OWNER/REPO CHECKOUT
   fleet.py preview MANIFEST OWNER/REPO [--write DIR]
   fleet.py review BASE HEAD [--format md|json]
+  fleet.py review-comment --status DIR --base BASE --head HEAD --head-sha SHA [--health FILE] [--health-exit N]
   fleet.py health MANIFEST [OWNER/REPO ...]
 
 Exit status: 0 pass or nothing to do, 1 fail, changed or refused,
@@ -2832,6 +2833,65 @@ def cmd_review(
     return review.exit_status(report)
 
 
+def cmd_review_comment(
+    status,
+    base,
+    head,
+    head_sha,
+    health_path=None,
+    health_exit=None,
+    event=None,
+    gate_sha=None,
+    run=run_command,
+    out=print,
+):
+    """Compose the pull-request comment from the gate's artifact.
+
+    The gate already ran `repos status` for this change, so this reads what
+    it published and what `fleet health` found instead of rendering a second
+    time. An input it cannot read is a sentence in the comment, never a
+    traceback and never a second query.
+    """
+    try:
+        artifact = review.read_artifact(status)
+    except OSError:
+        artifact = []
+    # A pull request's gate reads its merge commit, which the review labels
+    # with the branch head on purpose. Every other event runs the gate on
+    # whatever revision the workflow checked out, so a dispatch from another
+    # branch would post that branch's table under this pull request's head.
+    if event and event != "pull_request" and gate_sha and gate_sha != head_sha:
+        artifact = [
+            report._replace(
+                payload=None,
+                table="",
+                issue=(
+                    f"the gate read {gate_sha}, not the reviewed head "
+                    f"{head_sha}; dispatch the pull request's own branch to "
+                    "review it"
+                ),
+            )
+            for report in artifact
+        ]
+    try:
+        axis = review.detect_axis(
+            read_git_revision(base, run), read_git_revision(head, run)
+        )
+    except (CannotRun, review.CannotReview):
+        axis = None
+    try:
+        text = read_text(health_path) if health_path else ""
+    except CannotRun:
+        text = ""
+    code = None if health_exit in (None, "") else int(health_exit)
+    out(
+        review.compose_comment(
+            artifact, review.parse_health(text, code), axis, head_sha
+        )
+    )
+    return EXIT_PASS
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Run the local fullsend operator loop."
@@ -2921,6 +2981,30 @@ def main(argv):
     fleet_review.add_argument(
         "--format", choices=("md", "json"), default="md"
     )
+    review_comment = commands.add_parser(
+        "review-comment",
+        help="compose the pull-request comment from the status gate artifact",
+    )
+    review_comment.add_argument(
+        "--status", required=True, help="the downloaded status-gate artifact"
+    )
+    review_comment.add_argument("--base", required=True, help="the base revision")
+    review_comment.add_argument("--head", required=True, help="the head revision")
+    review_comment.add_argument(
+        "--head-sha", required=True, help="the head the comment names"
+    )
+    review_comment.add_argument("--health", help="`fleet health` output")
+    review_comment.add_argument(
+        "--health-exit", help="the status `fleet health` exited with"
+    )
+    review_comment.add_argument(
+        "--event",
+        help="the event that runs the review; a pull request gate reads its "
+        "merge commit, every other event reads what was checked out",
+    )
+    review_comment.add_argument(
+        "--gate-sha", help="the revision the gate checked out"
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -2957,6 +3041,17 @@ def main(argv):
             return cmd_health(args.manifest, args.repos)
         if args.command == "review":
             return cmd_review(args.base, args.head, fmt=args.format)
+        if args.command == "review-comment":
+            return cmd_review_comment(
+                args.status,
+                args.base,
+                args.head,
+                args.head_sha,
+                health_path=args.health,
+                health_exit=args.health_exit,
+                event=args.event,
+                gate_sha=args.gate_sha,
+            )
         return cmd_fixup(args.manifest, args.repo, args.checkout)
     except CannotRun as exc:
         print(f"problem: {exc}")
