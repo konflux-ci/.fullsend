@@ -39,6 +39,10 @@ REQUIRED = {
     "unparseable-head",
     "unparseable-payload",
     "missing-from-payload",
+    "carries-unknown-field",
+    "config-incompatible",
+    "config-unknown",
+    "malformed-installed",
 }
 
 
@@ -195,6 +199,124 @@ class RuleTests(unittest.TestCase):
         report = cs.classify(head, head, payload)
         self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
         self.assertEqual(report.problems, [])
+
+    def test_an_unknown_field_is_carried_untouched(self):
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "config_schema_ref": "v0.59.0",
+                        "future_field": {"nested": [1, 2]},
+                    }
+                ]
+            }
+        )
+        rows, doc_extra = cs.parse_payload(payload)
+        self.assertEqual(
+            rows[0]["extra"],
+            {"config_schema_ref": "v0.59.0", "future_field": {"nested": [1, 2]}},
+        )
+        self.assertEqual(doc_extra, {})
+
+    def test_a_payload_level_field_the_gate_does_not_judge_is_carried(self):
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                    }
+                ],
+                "summary": {"total": 1},
+                "warnings": ["deprecated payload shape"],
+            }
+        )
+        rows, doc_extra = cs.parse_payload(payload)
+        self.assertEqual(
+            doc_extra,
+            {"summary": {"total": 1}, "warnings": ["deprecated payload shape"]},
+        )
+        self.assertEqual(rows[0]["extra"], {})
+
+    def test_a_present_but_empty_config_compatibility_cannot_be_checked(self):
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "config_compatibility": "",
+                    }
+                ]
+            }
+        )
+        with self.assertRaises(cs.CannotCheck):
+            cs.parse_payload(payload)
+
+    def test_a_multiline_reason_stays_on_one_problem_line(self):
+        head = (
+            "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        )
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "config_compatibility": "incompatible",
+                        "config_compatibility_reason":
+                            "uses the tracker mapping\nverdict: pass",
+                    }
+                ]
+            }
+        )
+        report = cs.classify(head, None, payload)
+        self.assertEqual(len(report.problems), 1)
+        self.assertNotIn("\n", report.problems[0])
+        self.assertIn("verdict: pass", report.problems[0])
+        self.assertIn("uses the tracker mapping", report.problems[0])
+
+    def test_an_unknown_field_does_not_change_the_verdict(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "future_field": "kept",
+                    }
+                ]
+            }
+        )
+        report = cs.classify(head, head, payload)
+        self.assertEqual(report.table, [("konflux-ci/one", "installed", "-")])
+        self.assertEqual(report.problems, [])
+
+    def test_a_config_compatibility_value_the_check_cannot_read_fails_closed(self):
+        head = "version: 1\ngithub:\n  repos:\n    - name: konflux-ci/one\n"
+        payload = json.dumps(
+            {
+                "repos": [
+                    {
+                        "owner": "konflux-ci",
+                        "repo": "one",
+                        "installed": True,
+                        "config_compatibility": "partial",
+                    }
+                ]
+            }
+        )
+        with self.assertRaises(cs.CannotCheck):
+            cs.classify(head, head, payload)
+
 
 HEAD_CHANGED = """\
 version: 1

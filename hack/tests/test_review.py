@@ -776,6 +776,75 @@ class CommentTests(unittest.TestCase):
         self.assertNotIn("No findings", comment)
         self.assertIn("| konflux-ci/a | same | - | could not check |", comment)
 
+    def test_a_fixture_field_the_review_does_not_judge_is_displayed(self):
+        path = os.path.join(
+            HACK, "tests", "fixtures", "status", "carries-unknown-field"
+        )
+        with open(os.path.join(path, "status.json"), encoding="utf-8") as fh:
+            carried = fh.read()
+        artifact = [report(payload_text=carried)]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("<details>", comment)
+        self.assertIn("does not judge", comment)
+        self.assertIn("config_schema_ref", comment)
+        self.assertIn('"v0.59.0"', comment)
+        self.assertIn("future_field", comment)
+        self.assertIn("| konflux-ci/one | same | - | - |", comment)
+        self.assertNotIn("problem:", comment)
+
+    def test_an_incompatible_repository_is_not_reported_as_converged(self):
+        incompatible = row("konflux-ci/a")
+        incompatible["config_compatibility"] = "incompatible"
+        incompatible["config_compatibility_reason"] = "uses the tracker mapping"
+        artifact = [report(payload_text=payload(incompatible))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("| konflux-ci/a | cannot read config | - | - |", comment)
+        self.assertIn("cannot read the installed config of `konflux-ci/a`", comment)
+        self.assertNotIn("already matches", comment)
+
+    def test_a_payload_level_warning_is_displayed_without_judging(self):
+        carrier = payload(row("konflux-ci/a"))
+        doc = json.loads(carrier)
+        doc["warnings"] = ["deprecated payload shape"]
+        artifact = [report(payload_text=json.dumps(doc))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("<details>", comment)
+        self.assertIn("payload (", comment)
+        self.assertIn("warnings", comment)
+        self.assertIn("deprecated payload shape", comment)
+        self.assertIn("| konflux-ci/a | same | - | - |", comment)
+
+    def test_an_oversized_carried_value_is_clipped(self):
+        big = row("konflux-ci/a")
+        big["future_field"] = "x" * 5000
+        artifact = [report(payload_text=payload(big))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("<details>", comment)
+        self.assertNotIn("x" * 5000, comment)
+        self.assertIn("...", comment)
+
+    def test_an_unknown_compatibility_is_not_reported_as_converged(self):
+        unknown = row("konflux-ci/a")
+        unknown["config_compatibility"] = "unknown"
+        unknown["config_compatibility_reason"] = "the ref cannot be resolved"
+        artifact = [report(payload_text=payload(unknown))]
+        comment = review.compose_comment(
+            artifact, health(), review.AXIS_CONFIG, PIN_COMMENT
+        )
+        self.assertIn("| konflux-ci/a | cannot check | - | - |", comment)
+        self.assertIn(
+            "cannot determine config compatibility for `konflux-ci/a`", comment
+        )
+        self.assertNotIn("already matches", comment)
+
     def test_the_sticky_marker_is_exact(self):
         comment = self.pin_comment()
         self.assertTrue(comment.startswith("<!-- fleet-review head=abc123 -->"))

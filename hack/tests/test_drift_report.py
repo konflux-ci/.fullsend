@@ -122,13 +122,15 @@ def payload(*repos):
     return json.dumps({"repos": list(repos)})
 
 
-def row(name, installed=True, drifts=None, error=None):
+def row(name, installed=True, drifts=None, error=None, compatibility=None):
     owner, repo = name.split("/")
     record = {"owner": owner, "repo": repo, "installed": installed}
     if drifts is not None:
         record["drifts"] = drifts
     if error is not None:
         record["error"] = error
+    if compatibility is not None:
+        record["config_compatibility"] = compatibility
     return record
 
 
@@ -300,6 +302,73 @@ class ErrorTests(unittest.TestCase):
                     row(
                         "konflux-ci/one",
                         error="boom",
+                        drifts=[drift(".github/workflows/fullsend.yml")],
+                    )
+                ),
+                issues=[issue(3, "konflux-ci/one", "open")],
+            ),
+            [
+                {
+                    "repo": "konflux-ci/one",
+                    "action": "none",
+                    "issue": None,
+                    "title": "fullsend drift: konflux-ci/one",
+                    "body": None,
+                }
+            ],
+        )
+
+
+class CompatibilityTests(unittest.TestCase):
+    def test_an_incompatible_row_does_not_close_an_open_issue(self):
+        self.assertEqual(
+            report(
+                manifest("konflux-ci/one"),
+                payload(row("konflux-ci/one", compatibility="incompatible")),
+                issues=[issue(3, "konflux-ci/one", "open")],
+            ),
+            [
+                {
+                    "repo": "konflux-ci/one",
+                    "action": "none",
+                    "issue": None,
+                    "title": "fullsend drift: konflux-ci/one",
+                    "body": None,
+                }
+            ],
+        )
+
+    def test_an_unknown_row_does_not_open_an_issue(self):
+        self.assertEqual(
+            report(
+                manifest("konflux-ci/one"),
+                payload(
+                    row(
+                        "konflux-ci/one",
+                        compatibility="unknown",
+                        drifts=[drift(".github/workflows/fullsend.yml")],
+                    )
+                ),
+            ),
+            [
+                {
+                    "repo": "konflux-ci/one",
+                    "action": "none",
+                    "issue": None,
+                    "title": "fullsend drift: konflux-ci/one",
+                    "body": None,
+                }
+            ],
+        )
+
+    def test_an_incompatible_row_does_not_update_an_open_issue(self):
+        self.assertEqual(
+            report(
+                manifest("konflux-ci/one"),
+                payload(
+                    row(
+                        "konflux-ci/one",
+                        compatibility="incompatible",
                         drifts=[drift(".github/workflows/fullsend.yml")],
                     )
                 ),

@@ -1,0 +1,6 @@
+{
+  "exit": 1,
+  "problems": [
+    "problem: konflux-ci/one cannot read its installed config: uses the tracker mapping"
+  ]
+}

@@ -155,6 +155,15 @@ These are not advice; the driver refuses without them:
   must be executable. Render calls run that binary directly, never a wrapper
   script.
 
+## Adding to `hack/`
+
+Consume the release's output whole. One parser per output type, shared by
+every caller. Display what you do not understand; judge only what you do, and
+fail closed on a known field you cannot read.
+
+It exists because four defects in one week shared a shape: three refused input
+the release accepts, and one silently discarded a field it provides.
+
 ## Known limitations
 
 Two are the pinned installer's:

@@ -65,11 +65,16 @@ Assumed status payload (internal/repos/status.go, pinned release):
     "warnings": ["..."]
   }
 
-This check reads only repos[].owner, repo, installed, error and
-drifts[].field; each drift's expected and actual are carried for the drift
-report. Every other field, including summary and the forge-specific
-blocks, is ignored. A payload that is not JSON, omits a declared repo,
-mentions an undeclared repo, or carries a drift without a field cannot be
+This check judges repos[].owner, repo, installed, error, drifts[].field and
+config_compatibility; each drift's expected and actual are carried for the
+drift report, and config_compatibility_reason explains an incompatible or
+unknown result. Every other field is carried untouched: row fields such as
+config_schema_ref and the forge-specific blocks ride in each row's `extra`,
+and the payload-level fields such as summary and warnings ride in the `extra`
+returned alongside the rows, so a consumer can display them without editing
+this parser. A payload that is
+not JSON, omits a declared repo, mentions an undeclared repo, carries a drift
+without a field, or carries a known field this check cannot read cannot be
 checked.
 
 Exit status: 0 pass, 1 fail, 2 could not check. On 2 no verdict is printed.
@@ -88,6 +93,23 @@ EXIT_FAIL = 1
 EXIT_CANNOT_CHECK = 2
 
 FORGES = ("github", "gitlab")
+
+# The row fields this check reads. Everything else is carried in `extra`.
+KNOWN = frozenset(
+    {
+        "owner",
+        "repo",
+        "installed",
+        "error",
+        "drifts",
+        "config_compatibility",
+        "config_compatibility_reason",
+    }
+)
+CONFIG_COMPATIBILITY = ("compatible", "incompatible", "unknown")
+
+# The payload-level fields this check reads. Everything else it carries.
+DOC_KNOWN = frozenset({"repos"})
 
 # Fields apply rewrites, so a change to one of them does not block drift.
 REPAIRED_FIELDS = (
@@ -179,7 +201,11 @@ def declared_entries(doc, label):
 
 
 def parse_payload(text):
-    """Read only the status fields this check judges, failing closed on the rest."""
+    """Judge the known fields and carry the rest untouched.
+
+    Returns (rows, extra): rows is one dict per repository; extra carries the
+    payload-level fields this check does not judge.
+    """
     try:
         doc = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -208,6 +234,26 @@ def parse_payload(text):
             raise CannotCheck(
                 f"status payload entry {name} has an error that is not text"
             )
+        if "config_compatibility" in row:
+            compatibility = row["config_compatibility"]
+            if not isinstance(compatibility, str):
+                raise CannotCheck(
+                    f"status payload entry {name} has a config compatibility "
+                    "that is not text"
+                )
+            if compatibility not in CONFIG_COMPATIBILITY:
+                raise CannotCheck(
+                    f"status payload entry {name} has config compatibility "
+                    f"{compatibility!r}, which this check cannot read"
+                )
+        else:
+            compatibility = ""
+        compatibility_reason = row.get("config_compatibility_reason", "")
+        if not isinstance(compatibility_reason, str):
+            raise CannotCheck(
+                f"status payload entry {name} has a config compatibility "
+                "reason that is not text"
+            )
         drifts = row.get("drifts")
         if drifts is None:
             drifts = []
@@ -234,9 +280,15 @@ def parse_payload(text):
                 "error": error,
                 "fields": [entry["field"] for entry in reported],
                 "drifts": reported,
+                "config_compatibility": compatibility,
+                "config_compatibility_reason": compatibility_reason,
+                "extra": {
+                    key: value for key, value in row.items() if key not in KNOWN
+                },
             }
         )
-    return rows
+    doc_extra = {k: v for k, v in doc.items() if k not in DOC_KNOWN}
+    return rows, doc_extra
 
 
 def name_matches(pattern, name):
@@ -443,7 +495,7 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
     """
     head = parse_manifest(head_text, "the head manifest")
     base = None if base_text is None else parse_manifest(base_text, "the base manifest")
-    rows = parse_payload(payload_text)
+    rows, _doc_extra = parse_payload(payload_text)
     declared = declared_entries(head, "the head manifest")
     base_entries = (
         declared_entries(base, "the base manifest") if base is not None else {}
@@ -455,6 +507,15 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
     problems = []
     for row, entry_name in pairs:
         name = row["name"]
+        if row["config_compatibility"] == "unknown":
+            reason = " ".join(row["config_compatibility_reason"].split())
+            raise CannotCheck(
+                f"config compatibility is unknown for {name}"
+                + (f": {reason}" if reason else "")
+                + "; the release and the manifest come from the same ref, so "
+                "this is a schema disagreement, not a repository problem, and "
+                "the change cannot be judged"
+            )
         forge, entry = declared[entry_name]
         table.append((name, state_of(row), ", ".join(row["fields"]) or "-"))
 
@@ -475,6 +536,13 @@ def classify(head_text, base_text, payload_text, expected_drift=None):
             scrubbed_changed = not same_document(
                 declaration(base, base_forge, base_entry),
                 declaration(head, forge, entry),
+            )
+
+        if row["config_compatibility"] == "incompatible":
+            reason = " ".join(row["config_compatibility_reason"].split())
+            problems.append(
+                f"problem: {name} cannot read its installed config"
+                + (f": {reason}" if reason else "")
             )
 
         if row["error"]:
