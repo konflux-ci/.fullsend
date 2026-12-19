@@ -1,4 +1,17 @@
-# Shim policy
+---
+title: shim
+type: concept
+description: A declared, deliberate difference from the render that the fix-up enforces after install.
+---
+
+# shim — a declared difference fullsend cannot express yet
+
+One job: explain what a repository declares when it must keep a runner or
+event value the render cannot produce, and how the fix-up enforces it.
+
+The steps for adding or changing a declaration
+are in [Hold a shim difference](../runbooks/hold-a-shim-difference.md).
+
 
 Two things fullsend renders into a managed repository cannot be declared in the
 fleet manifest: the GitHub runner image and the shim's event list. A repository
@@ -12,6 +25,7 @@ repos install -> pins -> keep-drift -> merge
 
 `expected-drift.yaml` records the resulting difference so the gate and the
 nightly report treat it as structural. A validator keeps the two files paired.
+Expected drift is a separate concept: [expected drift](expected-drift.md).
 
 ## The two files are not the same
 
@@ -20,7 +34,7 @@ nightly report treat it as structural. A validator keeps the two files paired.
 | `shim-policy.yaml` | the values to put in the managed file | `hack/keep_drift.py` |
 | `expected-drift.yaml` | which drift field to forgive | `hack/check_status.py`, `hack/drift_report.py` |
 
-For one repository:
+For one repository, the policy entry is:
 
 ```yaml
 # manifests/konflux-ci/integration/shim-policy.yaml
@@ -31,33 +45,12 @@ repos:
       runs_on: ubuntu-26.04
 ```
 
-```yaml
-# manifests/konflux-ci/integration/expected-drift.yaml
-version: 1
-repos:
-    - name: konflux-ci/image-rbac-proxy
-      fields:
-          - field: .github/workflows/fullsend.yaml
-            reason: >-
-              Runner is ubuntu-26.04; declared in shim-policy.yaml and enforced
-              after install. The field covers the whole shim, so it also
-              forgives a stale uses: ref there.
-```
-
-`field` is **not** a configuration key. It is the drift field name that
-`fullsend repos status --json` reports. For scaffold and template files that
-name is the file path (see `hack/check_expected_drift.py`). There is no
+Its paired declaration lives in [expected drift](expected-drift.md), which also
+states the pair invariant: enforcement without a declaration is drift the gate
+reports every night, and forgiveness without a policy is a silent revert. Its
+`field` is a `repos status --json` field, not a configuration key. There is no
 `runs_on` drift field, so the reporting layer can only forgive "drift in this
-file"; the values to enforce live in `shim-policy.yaml`.
-
-The pair invariant, checked in CI:
-
-- every policy entry needs an expected-drift declaration for
-  `.github/workflows/fullsend.yaml` for the same repository;
-- every shim declaration needs a policy entry.
-
-Enforcement without a declaration is drift the gate reports every night;
-forgiveness without a policy is a silent revert.
+file", while the values to enforce live in `shim-policy.yaml`.
 
 ## What the fix-up changes
 
@@ -118,61 +111,6 @@ if: >-
 
 `events` only selects the subscription. Routing is untouched.
 
-## Adding a repository
-
-1. Add the repository to the **one** manifest that owns it.
-2. Add its values to `shim-policy.yaml` beside that manifest, one entry per
-   managed file.
-3. Add the shim field to `expected-drift.yaml` beside it, with a reason.
-4. Run both validators for the manifest.
-5. Converge the repository; the fix-up runs on the install branch.
-
-```yaml
-# shim-policy.yaml
-- name: konflux-ci/example-repo
-  file: .github/workflows/fullsend.yaml
-  runs_on: ubuntu-26.04
-  runner_image: ubuntu-26.04   # only when the agent caller differs
-  events: [issue_comment]
-```
-
-```yaml
-# expected-drift.yaml
-- name: konflux-ci/example-repo
-  fields:
-      - field: .github/workflows/fullsend.yaml
-        reason: Runner is ubuntu-26.04 and events are narrowed to issue_comment.
-```
-
-## Commands
-
-```bash
-# apply one repository's declaration to an install checkout
-hack/keep_drift.py <manifest> <owner/repo> <checkout>
-
-# through the driver
-skills/fullsend-fleet/fleet fixup <manifest> <owner/repo> <checkout>
-skills/fullsend-fleet/fleet converge <manifest> <owner/repo> <checkout>
-
-# check the declaration and its pair
-python3 hack/check_shim_policy.py --manifest <manifest>
-python3 hack/check_expected_drift.py --manifest <manifest>
-```
-
-`keep_drift.py` exits 0 when it reaches a verdict (`close` or `leave-open`) and
-2 when it cannot map the declaration. `fixup` reports the decision line:
-
-```
-fixup: repo=OWNER/REPO decision=close reason=nothing-to-deliver
-fixup: repo=OWNER/REPO decision=leave-open reason=kept-differences
-```
-
-`keep_drift.py` also prints its own line before exiting:
-
-```
-keep-drift: repo=OWNER/REPO decision=close reason=nothing-to-deliver
-```
-
 ## The verdict
 
 `close` means the install checkout's tree equals the **remote default branch's
@@ -204,12 +142,26 @@ repository or is dirty, before it reads the release ref or builds.
 - a duplicate repository, or a pattern instead of one repository;
 - a `runs_on` that is not one runner label;
 - an `events` list that is empty or names a non-event;
-- an entry that declares neither `runs_on` nor `events`;
+- an entry that declares none of `runs_on`, `runner_image` or `events`;
 - a policy without a shim declaration, or a shim declaration without a policy.
 
 The `validate-manifest` CI job runs this check and
 `check_expected_drift.py --manifest` for every manifest. The local driver's
 `validate` runs the same checks.
+
+## Where the declarations live
+
+The declarations are not copied here. Each manifest's values live in the
+`shim-policy.yaml` beside it, with the paired `expected-drift.yaml`:
+
+- [`manifests/konflux-ci/build/shim-policy.yaml`](../../manifests/konflux-ci/build/shim-policy.yaml)
+- [`manifests/konflux-ci/integration/shim-policy.yaml`](../../manifests/konflux-ci/integration/shim-policy.yaml)
+- [`manifests/konflux-ci/release-team/shim-policy.yaml`](../../manifests/konflux-ci/release-team/shim-policy.yaml)
+- [`manifests/konflux-ci/vanguard/shim-policy.yaml`](../../manifests/konflux-ci/vanguard/shim-policy.yaml)
+
+Those files are authoritative. A table of their contents here would be a
+second home for the same facts and would drift from them; read them, or run the
+validators above.
 
 ## Operating notes
 
@@ -226,29 +178,6 @@ The `validate-manifest` CI job runs this check and
   and runs that binary directly.
 - **Checkout trust.** The checkout must carry an `origin` naming the same
   repository; `fixup` and `converge` check this before reading or writing.
-
-## Current declarations
-
-| manifest | repository | file | runs_on | runner_image | events |
-|---|---|---|---|---|---|
-| `build/` | build-service | `fullsend.yaml` | — | — | `issue_comment` |
-| `build/` | image-controller | `fullsend.yaml` | — | — | `issue_comment` |
-| `build/` | konflux-build-cli | `fullsend.yaml` | — | — | `issue_comment` |
-| `integration/` | image-rbac-proxy | `fullsend.yaml` | 26.04 | — | — |
-| `integration/` | integration-service | `fullsend.yaml` | 26.04 | — | — |
-| `integration/` | konflux-clamav | `fullsend.yaml` | 26.04 | 26.04 | — |
-| `integration/` | konflux-clamav | `prioritize.yml` | — | 24.04 | — |
-| `release-team/` | release-service | `fullsend.yaml` | 26.04 | — | — |
-| `vanguard/` | konflux-ci/konflux-ci | `fullsend.yaml` | 26.04 | 26.04 | — |
-| `vanguard/` | konflux-ci/konflux-ci | `prioritize.yml` | — | 26.04 | — |
-
-Five repositories hold `ubuntu-26.04` on `runs-on:`. `konflux-clamav` and
-`konflux-ci/konflux-ci` also run their agent callers on 26.04 and declare
-`runner_image` for the shim; their prioritize callers declare their own values
-(24.04 for clamav, 26.04 for konflux-ci). Every other repository leaves
-`runner_image:` at the release default (24.04). `build-service`,
-`image-controller` and `konflux-build-cli` declare only the `issue_comment`
-narrowing; `build-service` stays at 24.04.
 
 ## Why declarations, not snapshots
 

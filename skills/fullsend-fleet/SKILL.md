@@ -171,7 +171,7 @@ Two are the pinned installer's:
 - The renderer compiles in the default GitHub runner (`ubuntu-24.04`) and the
   shim's full event list. A repository that keeps another image or a narrower
   `on:` block declares it in `shim-policy.yaml` beside its manifest, paired
-  with the shim field in `expected-drift.yaml` (see `docs/shim-policy.md`),
+  with the shim field in `expected-drift.yaml` (see `docs/concepts/shim.md`),
   and `fixup`/`converge` applies the declaration after install. To review the
   bytes before publishing, declare it in `shim-policy.yaml`, then `preview`
   shows the result.

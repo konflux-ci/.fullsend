@@ -61,7 +61,7 @@ the optional `runner_image`, and the shim's `on:` keeps only the declared
 that differ. A repository with no entry is left untouched, a template literal
 is never rewritten, and a slot or event the render cannot map exits 2. It is
 the module `hack/fleet.py` imports for the fix-up; see
-[Shim policy](../docs/shim-policy.md).
+[Shim policy](../docs/concepts/shim.md).
 
 ## Message standardising (`commit-message.py`, `standardize-commits.sh`)
 
